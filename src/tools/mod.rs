@@ -67,6 +67,7 @@ pub struct ToolCtx {
     pub filter_env: bool,
     pub sandbox: Option<crate::sandbox::Policy>,
     pub credential_vars: Vec<String>,
+    pub(crate) permission_target: Option<PathBuf>,
     pub(crate) screen_output: bool,
     counter: AtomicU64,
 }
@@ -84,6 +85,7 @@ impl ToolCtx {
             sandbox: None,
             credential_vars: vec![],
             screen_output: false,
+            permission_target: None,
             counter: AtomicU64::new(0),
         }
     }

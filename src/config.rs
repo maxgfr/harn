@@ -22,6 +22,7 @@ pub(crate) fn private_file(file: &fs::File) -> io::Result<()> {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub permissions: crate::permissions::Permissions,
     pub hooks: crate::hooks::HookConfig,
     pub hooks_import: Vec<crate::hooks::Import>,
     pub providers: BTreeMap<String, ProviderConfig>,

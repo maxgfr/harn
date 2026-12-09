@@ -34,7 +34,7 @@ fn optional_positive(v: &Value, k: &str, max: u64) -> Result<()> {
 pub(crate) struct Call {
     pub name: String,
     pub native: Value,
-    claude_name: &'static str,
+    pub(crate) claude_name: &'static str,
     claude: Value,
 }
 impl Call {

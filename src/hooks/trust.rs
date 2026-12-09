@@ -62,10 +62,10 @@ pub struct Snapshot {
     pub root: PathBuf,
     pub fingerprint: Fingerprint,
     pub files: Vec<PathBuf>,
-    pub(super) configs: BTreeMap<PathBuf, Vec<u8>>,
+    pub(crate) contents: BTreeMap<PathBuf, Vec<u8>>,
 }
 
-fn open(dir: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+pub(crate) fn open(dir: &File, name: &OsStr, directory: bool) -> io::Result<File> {
     let mut flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
     if directory {
         flags |= OFlag::O_DIRECTORY;
@@ -168,7 +168,7 @@ impl Snapshot {
         }
         let mut digest = Sha256::new();
         let mut files = vec![];
-        let mut configs = BTreeMap::new();
+        let mut contents = BTreeMap::new();
         for (path, data) in walker.files {
             let name = path.as_os_str().as_bytes();
             digest.update((name.len() as u64).to_be_bytes());
@@ -178,20 +178,24 @@ impl Snapshot {
                 digest.update((bytes.len() as u64).to_be_bytes());
                 digest.update(&bytes);
                 files.push(path.clone());
-                if CONFIGS.iter().any(|s| path == Path::new(s)) {
-                    configs.insert(path, bytes);
+                if CONFIGS.iter().any(|s| path == Path::new(s))
+                    || (path.extension() == Some("md".as_ref())
+                        && (path.starts_with(".harn/commands")
+                            || path.starts_with(".claude/commands")))
+                {
+                    contents.insert(path, bytes);
                 }
             } else {
                 digest.update([0]);
             }
         }
-        let config = configs
+        let config = contents
             .get(Path::new(".harn/config.json"))
             .map(|b| hex(&Sha256::digest(b)));
         Ok(Self {
             root: root.into(),
             files,
-            configs,
+            contents,
             fingerprint: Fingerprint {
                 config,
                 manifest: hex(&digest.finalize()),

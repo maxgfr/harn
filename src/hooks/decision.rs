@@ -31,7 +31,7 @@ pub(crate) struct ToolEvent<'a> {
 pub(crate) struct Outcome {
     pub halt: Option<String>,
     pub block: Option<String>,
-    pub ask: bool,
+    pub ask: Option<String>,
     pub rewrite: Option<Value>,
     pub context: String,
     message: Option<String>,
@@ -67,7 +67,7 @@ impl Outcome {
         if let Some(reason) = other.block.take() {
             self.block.get_or_insert(reason);
         }
-        self.ask |= other.ask;
+        self.ask = self.ask.take().or(other.ask);
         if let Some(v) = other.rewrite {
             if self.rewrite.as_ref().is_some_and(|old| *old != v) {
                 self.block = Some("[harn] conflicting hook replacements".into());
@@ -295,7 +295,14 @@ fn decision(
                             CONTEXT_LIMIT,
                         ))
                     }
-                    Some("ask") if d != Dialect::Codex => vote.ask = true,
+                    Some("ask") if d != Dialect::Codex => {
+                        vote.ask = Some(bounded(
+                            s["permissionDecisionReason"]
+                                .as_str()
+                                .unwrap_or("requested by hook"),
+                            CONTEXT_LIMIT,
+                        ))
+                    }
                     Some("allow") if d != Dialect::Codex || s.get("updatedInput").is_some() => {}
                     _ => return Err(invalid()),
                 },

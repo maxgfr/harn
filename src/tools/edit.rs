@@ -196,9 +196,12 @@ impl Tool for Edit {
             if edits.is_empty() {
                 return Err("edits must not be empty".into());
             }
-            let original = super::atomic::read_text(&path).map_err(|e| e.to_string())?;
+            let target = super::atomic::Target::new(&path, ctx.permission_target.as_deref(), false)
+                .map_err(|e| e.to_string())?;
+            let original = target.read_text().map_err(|e| e.to_string())?;
             let (result, diff) = apply(&original, &edits)?;
-            super::atomic::replace(&path, result.as_bytes(), Some(original.as_bytes()))
+            target
+                .replace(result.as_bytes(), Some(original.as_bytes()))
                 .map_err(|e| e.to_string())?;
             Ok(format!(
                 "Edited {} ({} replacements)\n{diff}",

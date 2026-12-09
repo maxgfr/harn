@@ -224,3 +224,55 @@ pub(super) fn doctor(config: &Config, cwd: &Path) -> bool {
     ));
     ok
 }
+
+pub(super) fn approval(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<harn::agent::ApprovalCallback> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt, sync::atomic::Ordering, time::Duration};
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open("/dev/tty")
+        .ok()?;
+    Some(Box::new(move |req| {
+        if write!(
+            tty,
+            "[harn] allow {}: {}? ({}) [y/N] ",
+            req.name, req.summary, req.reason
+        )
+        .and_then(|_| tty.flush())
+        .is_err()
+        {
+            return false;
+        }
+        let mut answer = Vec::new();
+        let mut bytes = [0; 128];
+        while !cancel.load(Ordering::Acquire) {
+            match tty.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    answer.extend_from_slice(&bytes[..n]);
+                    if answer.ends_with(b"\n") {
+                        return matches!(
+                            String::from_utf8_lossy(&answer)
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "y" | "yes"
+                        );
+                    }
+                    if answer.len() >= 4096 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(30))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        false
+    }))
+}

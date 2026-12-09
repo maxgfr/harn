@@ -22,14 +22,21 @@ const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 End a line with \\ to continue onto the next line.
 Ctrl-C cancels a turn; twice within two seconds at the prompt exits.";
 
-fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
+pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
     let (name, arg) = text
         .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim()))
         .unwrap_or((text, ""));
     match name {
         "/quit" => return Ok(false),
-        "/help" => eprintln!("{HELP}"),
+        "/help" => {
+            eprintln!("{HELP}");
+            if app.model.provider != "claude-code" {
+                for line in app.native_hooks()?.customization.help() {
+                    eprintln!("{}", harn::terminal::Filter::default().push(&line));
+                }
+            }
+        }
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
         "/model" => eprintln!(
             "Model: {} (use /model PROVIDER/MODEL to switch)",
@@ -84,6 +91,11 @@ fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
                 eprintln!("Claude Code manages its own tools.");
             }
         }
+        _ if app.model.provider != "claude-code"
+            && app.native_hooks()?.customization.contains(name) =>
+        {
+            *failed |= app.turn(text, false)? != ExitCode::SUCCESS;
+        }
         _ => return Err("Unknown command. Type /help for commands.".into()),
     }
     Ok(true)
@@ -131,7 +143,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             continue;
         }
         if text.starts_with('/') {
-            match command(app, text.trim(), &mut failed) {
+            match command(app, &text, &mut failed) {
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(e) => {

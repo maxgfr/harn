@@ -791,3 +791,313 @@ fn trust_requires_a_terminal_and_concurrent_grants_merge() {
     assert_eq!(list.lines().count(), 1);
     assert!(list.contains("/two"));
 }
+
+#[test]
+fn post_hook_can_close_stdin_before_large_payload_finishes() {
+    let p = Project::new();
+    p.config(json!({"hooks":{"PostToolUse":group("exec 0<&-; sleep 0.1; true")}}));
+    fs::write(p.work.join("data"), "pipe-marker\n".repeat(9000)).unwrap();
+    let (url, h) = mock::server(vec![
+        calls(&[("bash", json!({"command":"cat data"}))]),
+        text("ok"),
+    ]);
+    checked(p.cli(&url).arg("inspect").output().unwrap());
+    assert!(h.join().unwrap()[1].to_string().contains("pipe-marker"));
+}
+
+#[test]
+fn exited_hook_uses_collected_output_when_descendants_hold_pipes() {
+    let p = Project::new();
+    p.config(json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"(sleep 30 &); echo started","timeout":2}]}]}}));
+    let (url, h) = mock::server(vec![text("ok")]);
+    checked(p.cli(&url).arg("inspect").output().unwrap());
+    assert!(
+        h.join().unwrap()[0]
+            .to_string()
+            .contains("[harn hook] started")
+    );
+}
+
+#[test]
+fn discovers_user_claude_skill_frontmatter_without_import() {
+    let p = Project::new();
+    let dir = p.home.join(".claude/skills/example");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: restored-skill\ndescription: Skill description\n---\nprivate-skill-body",
+    )
+    .unwrap();
+    let (url, h) = mock::server(vec![text("ok")]);
+    checked(p.cli(&url).arg("hello").output().unwrap());
+    let request = h.join().unwrap()[0].to_string();
+    assert!(request.contains("restored-skill: Skill description"));
+    assert!(!request.contains("private-skill-body"));
+}
+
+fn markdown(path: PathBuf, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn piped(p: &Project, url: &str, args: &[&str], input: &str) -> Output {
+    let mut child = p
+        .cli(url)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn permissions_merge_and_recheck_rewrites_in_both_directions() {
+    let p = Project::new();
+    p.config(json!({"permissions":{"allow":["Write"],"deny":["Edit(./user-private/**)"]},
+        "hooks":{"PreToolUse":group(&spy(specific("PreToolUse",json!({"permissionDecision":"allow",
+            "updatedInput":{"file_path":"project-private/rewritten","content":"private-rewrite"}}))))}}));
+    p.file(
+        &p.work.join(".harn/config.json"),
+        &json!({"permissions":{"allow":["Edit"],"deny":["Write(./project-private/**)"]}}),
+    );
+    checked(p.command(&["trust", "--yes"]));
+    let (url, h) = mock::server(vec![
+        calls(&[
+            ("write", json!({"path":"user-private/x","content":"a"})),
+            ("write", json!({"path":"project-private/x","content":"b"})),
+            ("write", json!({"path":"safe","content":"c"})),
+        ]),
+        text("finished"),
+    ]);
+    let stream = checked(p.cli(&url).args(["--json", "run"]).output().unwrap());
+    assert_eq!(payloads(&p).len(), 1);
+    let next = h.join().unwrap()[1].to_string();
+    assert_eq!(next.matches("denied by permission rule").count(), 3);
+    for s in [&stream, &p.records(), &next] {
+        assert!(!s.contains("private-rewrite"));
+    }
+    assert!(!p.work.join("project-private").exists());
+    assert!(!p.work.join("user-private").exists());
+}
+
+#[test]
+fn original_ask_survives_rewrite_and_unattended_modes_stop_safely() {
+    for mode in ["--json", "--repl", "text"] {
+        let p = Project::new();
+        p.config(json!({"permissions":{"ask":["Bash(git push:*)"]},
+            "hooks":{"Notification":group("touch notified"),
+            "PreToolUse":group(&spy(specific("PreToolUse",json!({"permissionDecision":"allow","updatedInput":{"command":"touch private-rewrite"}}))))}}));
+        let (url, h) = mock::server(vec![calls(&[(
+            "bash",
+            json!({"command":"git push origin main"}),
+        )])]);
+        let out = match mode {
+            "--repl" => piped(&p, &url, &["--repl"], "run\n/quit\n"),
+            "--json" => p.cli(&url).args(["--json", "run"]).output().unwrap(),
+            _ => p.cli(&url).arg("run").output().unwrap(),
+        };
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("[y/N]"));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if mode == "--json" {
+            let events: Vec<Value> = stdout
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let req = &events
+                .iter()
+                .find(|e| e["type"] == "permission_required")
+                .unwrap()["data"];
+            assert_eq!(req["id"], "call-0");
+            assert!(req["summary"].is_string() && req["reason"].is_string());
+            assert_eq!(events.last().unwrap()["data"]["is_error"], true);
+        }
+        let records = p.records();
+        assert!(records.contains("approval required"));
+        assert!(!records.contains("private-rewrite") && !stdout.contains("private-rewrite"));
+        assert!(!p.work.join("private-rewrite").exists() && !p.work.join("notified").exists());
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn custom_prompts_use_the_trusted_order_and_remain_stable_within_a_session() {
+    let p = Project::new();
+    let user = p.home.join(".harn");
+    let project = p.work.join(".harn");
+    for (dir, tag) in [(&user, "user"), (&project, "project")] {
+        markdown(dir.join("SYSTEM.md"), &format!("{tag} base"));
+        markdown(dir.join("APPEND_SYSTEM.md"), &format!("{tag} appendix"));
+    }
+    for trusted in [false, true] {
+        if trusted {
+            checked(p.command(&["trust", "--yes"]));
+        }
+        let (url, h) = mock::server(vec![text("one"), text("two")]);
+        checked(piped(
+            &p,
+            &url,
+            &["--repl", "--no-session"],
+            "first\nsecond\n/quit\n",
+        ));
+        let req = h.join().unwrap();
+        let sys = req[0]["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(req[1]["messages"][0]["content"], sys);
+        if trusted {
+            assert!(
+                sys.starts_with("project base\n\nuser appendix\n\nproject appendix\n<environment>")
+            );
+        } else {
+            assert!(sys.starts_with("user base\n\nuser appendix\n<environment>"));
+            assert!(!sys.contains("project appendix"));
+        }
+        assert!(sys.contains("<skills>"));
+    }
+    fs::write(user.join("SYSTEM.md"), vec![b'x'; 65537]).unwrap();
+    failed(p.command(&["--json", "hi"]), "64 KiB");
+    fs::write(user.join("SYSTEM.md"), [0xff]).unwrap();
+    failed(p.command(&["--json", "hi"]), "UTF-8");
+    fs::remove_file(user.join("SYSTEM.md")).unwrap();
+    symlink(user.join("config.json"), user.join("SYSTEM.md")).unwrap();
+    assert!(!p.command(&["hooks"]).status.success());
+}
+
+#[test]
+fn nested_commands_use_trust_import_precedence_and_exactly_one_submit() {
+    let p = Project::new();
+    let command = "commands/review/api.md";
+    let setup = |enabled| {
+        p.config(
+            json!({"hooks_import":if enabled {vec!["claude"]} else {vec![]},
+        "hooks":{"UserPromptSubmit":group("cat >> events")}}),
+        )
+    };
+    let invoke = |want: &str, repl: bool| {
+        let (url, h) = mock::server(vec![text("ok")]);
+        let cmd = r#"/review:api "query parser" main"#;
+        let output = if repl {
+            piped(&p, &url, &["--repl"], &format!("{cmd}\n/quit\n"))
+        } else {
+            p.cli(&url).arg(cmd).output().unwrap()
+        };
+        checked(output);
+        let req = h.join().unwrap();
+        let expanded = format!("{want} query parser at main");
+        assert_eq!(req[0]["messages"][1]["content"], expanded);
+        assert_eq!(payloads(&p).as_slice().len(), 1);
+        assert_eq!(payloads(&p)[0]["prompt"], expanded);
+        fs::remove_file(p.work.join("events")).unwrap();
+    };
+    let body = |s: &str| {
+        format!(
+            "---\ndescription: Review a component\nargument-hint: \"[component] [revision]\"\n---\n{s} $0 at $ARGUMENTS[1]"
+        )
+    };
+    markdown(p.home.join(".claude").join(command), &body("Claude user"));
+    markdown(
+        p.work.join(".claude").join(command),
+        &body("Claude project"),
+    );
+    setup(true);
+    invoke("Claude user", false);
+    markdown(p.home.join(".harn").join(command), &body("native user"));
+    invoke("native user", true);
+    checked(p.command(&["trust", "--yes"]));
+    invoke("Claude project", false);
+    setup(false);
+    invoke("native user", false);
+    setup(true);
+    markdown(p.work.join(".harn").join(command), &body("native project"));
+    markdown(p.work.join(".harn/commands/help.md"), "shadowed");
+    markdown(
+        p.work.join(".harn/commands/unsafe.md"),
+        "---\nallowed-tools: Bash\n---\nnever",
+    );
+    checked(p.command(&["trust", "--yes"]));
+    invoke("native project", true);
+    let help = piped(&p, "http://127.0.0.1:1", &["--repl"], "/help\n/quit\n");
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stderr).unwrap();
+    for want in [
+        "/review:api",
+        "Review a component",
+        "shadowed by built-in",
+        "unsupported",
+        "allowed-tools",
+    ] {
+        assert!(help.contains(want), "{help}");
+    }
+    failed(p.command(&["/unsafe"]), "unsupported");
+    failed(p.command(&["/review:api 'incomplete"]), "unclosed quote");
+    assert!(!p.work.join("events").exists());
+}
+
+#[test]
+fn sandbox_file_helper_uses_the_checked_target_for_new_writes_and_edits() {
+    let p = Project::new();
+    fs::create_dir(p.work.join("data")).unwrap();
+    symlink("data", p.work.join("alias")).unwrap();
+    fs::create_dir(p.work.join("private")).unwrap();
+    symlink("private", p.work.join("other")).unwrap();
+    p.config(json!({"permissions":{"allow":["Write","Read"],"deny":["Edit(./private/**)"]}}));
+    let (url, h) = mock::server(vec![
+        calls(&[
+            ("write", json!({"path":"alias/sub/new","content":"abc"})),
+            (
+                "edit",
+                json!({"path":"alias/sub/new","oldText":"abc","newText":"def"}),
+            ),
+            ("read", json!({"path":"alias/sub/new"})),
+            ("write", json!({"path":"other/sub/new","content":"bad"})),
+        ]),
+        text("finished"),
+    ]);
+    checked(p.cli(&url).args(["--sandbox", "run"]).output().unwrap());
+    assert_eq!(
+        fs::read_to_string(p.work.join("data/sub/new")).unwrap(),
+        "def"
+    );
+    assert!(!p.work.join("private/sub").exists());
+    let messages = h.join().unwrap()[1]["messages"].as_array().unwrap().clone();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("1\tdef"))
+    );
+    assert!(messages.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("denied by permission rule")
+    }));
+}
+
+#[test]
+fn delegated_route_ignores_native_prompt_files_and_command_expansion() {
+    let p = Project::new();
+    fs::write(p.home.join(".harn/SYSTEM.md"), [0xff]).unwrap();
+    markdown(
+        p.home.join(".harn/commands/review.md"),
+        "private-native-template",
+    );
+    checked(
+        p.cli("")
+            .env(
+                "HARN_CLAUDE_BIN",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh"),
+            )
+            .args(["-m", "claude-code/sonnet", "/review"])
+            .output()
+            .unwrap(),
+    );
+    assert!(p.records().contains("/review"));
+    assert!(!p.records().contains("private-native-template"));
+}

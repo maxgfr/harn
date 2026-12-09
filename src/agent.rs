@@ -1,5 +1,7 @@
 mod event;
-pub use event::AgentEvent;
+pub use event::{AgentEvent, ApprovalRequest};
+/// Present a single approval request. Returning true approves this call only.
+pub type ApprovalCallback = Box<dyn FnMut(&ApprovalRequest) -> bool>;
 mod compaction;
 mod hooks;
 use crate::hooks::{Event as HookEvent, Hooks};
@@ -36,6 +38,7 @@ pub struct Agent {
     pub tool_ctx: ToolCtx,
     pub hooks: Hooks,
     pub hook_interactive: bool,
+    pub approval: Option<ApprovalCallback>,
     pub hook_source: String,
     hook_started: bool,
     hook_turn: String,
@@ -256,6 +259,7 @@ impl Agent {
             reasoning: None,
             hooks: Hooks::default(),
             hook_interactive: false,
+            approval: None,
             hook_source: "startup".into(),
             hook_started: false,
             hook_turn: String::new(),
@@ -379,6 +383,11 @@ impl Agent {
                 .map_or(system.len(), |pos| pos + 1);
             let network = if policy.network { "on" } else { "off" };
             system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
+        }
+        if let Some(base) = &self.hooks.customization.base
+            && system.starts_with(context::PROMPT)
+        {
+            system.replace_range(..context::PROMPT.len(), base);
         }
         let mut req = Request {
             system,
@@ -556,7 +565,10 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
-            if self.hooks.has(HookEvent::PreToolUse) || self.hooks.has(HookEvent::PostToolUse) {
+            if !self.hooks.rules.is_empty()
+                || self.hooks.has(HookEvent::PreToolUse)
+                || self.hooks.has(HookEvent::PostToolUse)
+            {
                 let mut halt = None;
                 for call in &calls {
                     let started = halt.is_none() && !self.cancel.load(Ordering::Acquire);

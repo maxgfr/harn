@@ -142,7 +142,9 @@ fn discover_skills(dirs: &[&Path]) -> Vec<Skill> {
     let mut skills = BTreeMap::new();
     let mut roots = vec![];
     if let Ok(home) = home_dir() {
-        roots.push((home.clone(), home.join(".agents/skills")));
+        for name in [".claude/skills", ".agents/skills"] {
+            roots.push((home.clone(), home.join(name)));
+        }
     }
     if let Some(project) = dirs.first() {
         roots.extend(

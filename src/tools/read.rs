@@ -33,11 +33,15 @@ fn read(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let path = ctx.resolve(arg(args, "path")?)?;
     let offset = number(args, "offset", 1)?.max(1);
     let limit = number(args, "limit", 2000)?.clamp(1, 2000);
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let file = if let Some(bound) = ctx.permission_target.as_deref() {
+        super::atomic::Target::new(&path, Some(bound), false).and_then(|t| t.reader())
+    } else {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)
+    }
+    .map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("read requires a regular file".into());
     }

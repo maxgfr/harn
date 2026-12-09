@@ -1,7 +1,6 @@
 use super::{Tool, ToolCtx, ToolOutput, arg, spec};
 use crate::provider::ToolSpec;
 use serde_json::{Value, json};
-use std::fs;
 
 pub struct Write;
 
@@ -21,10 +20,10 @@ impl Tool for Write {
         (|| -> Result<ToolOutput, String> {
             let path = ctx.resolve(arg(args, "path")?)?;
             let content = arg(args, "content")?;
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let created = super::atomic::replace(&path, content.as_bytes(), None)
+            let target = super::atomic::Target::new(&path, ctx.permission_target.as_deref(), true)
+                .map_err(|e| e.to_string())?;
+            let created = target
+                .replace(content.as_bytes(), None)
                 .map_err(|e| e.to_string())?;
             let mut out = ToolOutput::ok(format!(
                 "Wrote {} bytes to {}",

@@ -647,3 +647,130 @@ fn notification_from_library_uses_permission_payload() {
     assert_eq!(notice["title"], "harn");
     assert_eq!(notice["message"], "Approve this call?");
 }
+
+#[test]
+fn approval_is_per_call_shows_safe_arguments_and_fires_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ["first", "second"].map(|id| Block::ToolCall {
+        id: id.into(),
+        name: "write".into(),
+        arguments: json!({"path":"file","content":"original"}),
+    });
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, calls.into()),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    let rewrite = json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"review change","updatedInput":{"file_path":"file","content":"private-rewrite"}}});
+    agent.hooks = Hooks::from_config(dir.path(),&serde_json::from_value(json!({
+        "Notification":[{"matcher":"permission_prompt","hooks":[{"type":"command","command":"cat >> notices"}]}],
+        "PreToolUse":[{"hooks":[{"type":"command","command":format!("echo '{rewrite}'")}]}]
+    })).unwrap()).unwrap();
+    agent.approval = Some(Box::new(|r| {
+        assert_eq!(r.reason, "review change");
+        assert!(!r.summary.contains("private-rewrite"));
+        r.id == "first"
+    }));
+    let mut results = Vec::new();
+    agent
+        .prompt("write", &mut |event| {
+            if let AgentEvent::ToolEnd { id, is_error, .. } = event {
+                results.push((id, is_error));
+            }
+        })
+        .unwrap();
+    assert_eq!(results, [("first".into(), false), ("second".into(), true)]);
+    let notices = std::fs::read_to_string(dir.path().join("notices")).unwrap();
+    assert_eq!(notices.lines().count(), 2);
+    assert!(
+        notices
+            .lines()
+            .all(|l| serde_json::from_str::<Value>(l).unwrap()["permission_mode"] == "default")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("file")).unwrap(),
+        "private-rewrite"
+    );
+    assert!(
+        !serde_json::to_string(&agent.messages)
+            .unwrap()
+            .contains("private-rewrite")
+    );
+}
+
+#[test]
+fn swapping_checked_parent_for_link_during_approval_cannot_redirect_a_write() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    fs::create_dir(cwd.join("permitted")).unwrap();
+    fs::create_dir(cwd.join("private")).unwrap();
+    let call = Block::ToolCall {
+        id: "w".into(),
+        name: "write".into(),
+        arguments: json!({"path":"permitted/new","content":"test"}),
+    };
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, vec![call]),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    agent
+        .hooks
+        .rules
+        .add(
+            &serde_json::from_value(json!({"ask":["Write"],"deny":["Edit(./private/**)"]}))
+                .unwrap(),
+            &cwd,
+            &cwd.join("config.json"),
+        )
+        .unwrap();
+    let root = cwd.clone();
+    agent.approval = Some(Box::new(move |_| {
+        fs::rename(root.join("permitted"), root.join("old")).unwrap();
+        symlink(root.join("private"), root.join("permitted")).unwrap();
+        true
+    }));
+    let mut denied = false;
+    agent
+        .prompt("write", &mut |e| {
+            if let AgentEvent::ToolEnd { is_error, .. } = e {
+                denied = is_error
+            }
+        })
+        .unwrap();
+    assert!(denied);
+    assert!(!cwd.join("private/new").exists());
+}
+
+#[test]
+fn no_rules_or_hooks_never_request_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = Block::ToolCall {
+        id: "automatic".into(),
+        name: "bash".into(),
+        arguments: json!({"command":"printf ok > result && cat result"}),
+    };
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, vec![call]),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    agent.tool_ctx.spool_dir = dir.path().join("spool");
+    agent.approval = Some(Box::new(|_| panic!("unexpected approval prompt")));
+    agent
+        .prompt("go", &mut |e| {
+            assert!(!matches!(e, AgentEvent::PermissionRequired { .. }))
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("result")).unwrap(),
+        "ok"
+    );
+}

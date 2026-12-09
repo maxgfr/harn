@@ -1,5 +1,6 @@
 use super::*;
 use crate::hooks::{Event as HookEvent, HookSession, Outcome, ToolEvent, projection::Call};
+use crate::permissions::Decision;
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -19,7 +20,7 @@ impl Agent {
             transcript: self.session.as_ref().map(|s| s.path.clone()),
             model: self.model.to_string(),
             turn: self.hook_turn.clone(),
-            interactive: self.hook_interactive,
+            interactive: self.hook_interactive || self.approval.is_some(),
         };
         self.hooks
             .dispatch(&session, event, fields, call, &self.tool_ctx, on)
@@ -88,6 +89,11 @@ impl Agent {
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<String, ProviderError> {
         self.begin_native(on)?;
+        let text = self
+            .hooks
+            .customization
+            .expand(text)
+            .map_err(ProviderError::new)?;
         let vote = self.hook(
             HookEvent::UserPromptSubmit,
             json!({"prompt":text}),
@@ -189,6 +195,13 @@ impl Agent {
             Ok(c) => c,
             Err(e) => return Ok(ToolOutput::error(e)),
         };
+        let checked = match self.hooks.rules.check(&original, &self.tool_ctx) {
+            Ok(c) => c,
+            Err(e) => return Ok(ToolOutput::error(e)),
+        };
+        if checked.decision == Decision::Deny {
+            return Ok(ToolOutput::error("denied by permission rule"));
+        }
         let pre = self.hook(
             HookEvent::PreToolUse,
             json!({}),
@@ -205,18 +218,68 @@ impl Agent {
         if let Some(reason) = pre.block {
             return Ok(ToolOutput::error(reason));
         }
-        if pre.ask {
-            // TODO(9b): ask on the controlling terminal for this exact effective call.
-            on(AgentEvent::PermissionRequired {
+        let effective = pre.rewrite.as_ref().unwrap_or(args);
+        let updated = pre
+            .rewrite
+            .as_ref()
+            .map(|args| Call::new(name, args, &self.tool_ctx))
+            .transpose()
+            .map_err(ProviderError::new)?;
+        let projected = updated.as_ref().unwrap_or(&original);
+        let mut final_check = match self.hooks.rules.check(projected, &self.tool_ctx) {
+            Ok(c) => c,
+            Err(e) => return Ok(ToolOutput::error(e)),
+        };
+        let decision = checked.decision.max(final_check.decision);
+        if decision == Decision::Deny {
+            return Ok(ToolOutput::error("denied by permission rule"));
+        }
+        if decision == Decision::Ask || pre.ask.is_some() {
+            let key = if name == "bash" { "command" } else { "path" };
+            let original_summary = preview_line(args[key].as_str().unwrap_or(name));
+            let same_target = effective[key] == args[key]
+                || key == "path"
+                    && args[key]
+                        .as_str()
+                        .zip(effective[key].as_str())
+                        .is_some_and(|(a, b)| self.tool_ctx.resolve(a) == self.tool_ctx.resolve(b));
+            let request = ApprovalRequest {
                 id: id.clone(),
                 name: name.clone(),
-                reason: "approval required".into(),
-            });
-            return Err(ProviderError::new("approval required"));
+                summary: if same_target {
+                    original_summary
+                } else {
+                    format!("[rewritten by hook] original: {original_summary}")
+                },
+                reason: preview_line(pre.ask.as_deref().unwrap_or("permission rule")),
+            };
+            if self.approval.is_none() {
+                on(AgentEvent::PermissionRequired {
+                    id: request.id,
+                    name: request.name,
+                    summary: request.summary,
+                    reason: request.reason,
+                });
+                *halt = Some(ProviderError::new("approval required"));
+                return Ok(ToolOutput::error("approval required"));
+            }
+            if matches!(name.as_str(), "read" | "edit" | "write") && final_check.target.is_none() {
+                let target = self
+                    .tool_ctx
+                    .resolve(effective["path"].as_str().unwrap())
+                    .ok()
+                    .and_then(|path| crate::permissions::target(&path).ok());
+                if target.is_none() {
+                    return Ok(ToolOutput::error("cannot resolve approval target"));
+                }
+                final_check.target = target;
+            }
+            self.permission_notification(&format!("Approval requested for {name}"), on)?;
+            if self.cancel.load(Ordering::Acquire) || !self.approval.as_mut().unwrap()(&request) {
+                return Ok(ToolOutput::error("approval declined"));
+            }
         }
-        let effective = pre.rewrite.as_ref().unwrap_or(args);
-        let projected = Call::new(name, effective, &self.tool_ctx).map_err(ProviderError::new)?;
-        let screen = self.hooks.screens(&projected);
+        let screen = self.hooks.screens(projected);
         self.hooks
             .check_trust()
             .map_err(|e| ProviderError::new(e.to_string()))?;
@@ -226,9 +289,11 @@ impl Agent {
         if let Some(s) = &self.session {
             s.tool_started(id).map_err(storage_error)?;
         }
+        self.tool_ctx.permission_target = final_check.target;
         self.tool_ctx.screen_output = screen;
         let start = Instant::now();
         let mut output = self.tools[index].run(effective, &self.tool_ctx);
+        self.tool_ctx.permission_target = None;
         self.tool_ctx.screen_output = false;
         if screen {
             if self.cancel.load(Ordering::Acquire) {
@@ -236,7 +301,7 @@ impl Agent {
             }
             let call = ToolEvent {
                 id,
-                call: &projected,
+                call: projected,
                 result: Some((&output, start.elapsed().as_millis() as u64)),
             };
             let post = self.hook(HookEvent::PostToolUse, json!({}), Some(call), on)?;
@@ -253,4 +318,26 @@ impl Agent {
         pre.attach(&mut output.content);
         Ok(output)
     }
+}
+
+fn preview_line(text: &str) -> String {
+    let clean = crate::terminal::Filter::default().push(text);
+    let mut chars = clean.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(240)
+        .map(|c| match c {
+            '\n'
+            | '\t'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => ' ',
+            other => other,
+        })
+        .collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }

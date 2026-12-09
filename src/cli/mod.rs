@@ -175,6 +175,7 @@ struct App {
     sandbox: SandboxMode,
     network: bool,
     pending_session: Option<Session>,
+    pending_hooks: Option<harn::hooks::Hooks>,
     agent: Option<Agent>,
     signals: Arc<Signals>,
     hook_root: std::path::PathBuf,
@@ -185,14 +186,18 @@ struct App {
 }
 
 impl App {
-    fn ensure_agent(&mut self) -> Result<&mut Agent> {
-        let reload = self.model.provider != "claude-code"
-            && match &self.agent {
-                Some(agent) if self.user_hooks_only => agent.hooks.root.as_os_str().is_empty(),
-                Some(agent) => agent.hooks.needs_reload()?,
-                None => true,
-            };
-        let hooks = if reload {
+    fn native_hooks(&mut self) -> Result<&harn::hooks::Hooks> {
+        let current = self
+            .agent
+            .as_ref()
+            .map(|a| &a.hooks)
+            .or(self.pending_hooks.as_ref());
+        let reload = match current {
+            Some(set) if self.user_hooks_only => set.root.as_os_str().is_empty(),
+            Some(set) => set.needs_reload()?,
+            None => true,
+        };
+        if reload {
             let set = hooks::activate(
                 &self.config,
                 &self.hook_root,
@@ -211,10 +216,24 @@ impl App {
                     self.hook_notes.push(note);
                 }
             }
-            Some(set)
-        } else {
-            None
-        };
+            if let Some(agent) = &mut self.agent {
+                agent.hooks = set;
+            } else {
+                self.pending_hooks = Some(set);
+            }
+        }
+        Ok(self
+            .agent
+            .as_ref()
+            .map(|a| &a.hooks)
+            .or(self.pending_hooks.as_ref())
+            .unwrap())
+    }
+
+    fn ensure_agent(&mut self) -> Result<&mut Agent> {
+        if self.model.provider != "claude-code" {
+            self.native_hooks()?;
+        }
         if self.agent.is_none() {
             let backend = make_backend(&self.model, &self.config, &self.opts)?;
             let tools = match &self.opts.tools {
@@ -230,7 +249,10 @@ impl App {
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
                 agent.max_tokens = n.get();
             }
-            agent.hook_interactive = self.interactive;
+            if self.interactive {
+                agent.approval = hooks::approval(self.signals.cancel.clone());
+                agent.hook_interactive = agent.approval.is_some();
+            }
             agent.hook_source = self.hook_source.clone();
             agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
@@ -245,7 +267,7 @@ impl App {
             self.agent = Some(agent);
         }
         let agent = self.agent.as_mut().unwrap();
-        if let Some(set) = hooks {
+        if let Some(set) = self.pending_hooks.take() {
             agent.hooks = set;
         }
         Ok(agent)
@@ -512,7 +534,7 @@ pub fn run() -> Result<ExitCode> {
         "startup"
     }
     .into();
-    let interactive = repl && !opts.json && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let interactive = repl && !opts.json && io::stdin().is_terminal();
     let mut app = App {
         hook_root,
         hook_source,
@@ -528,28 +550,40 @@ pub fn run() -> Result<ExitCode> {
         sandbox,
         network,
         pending_session,
+        pending_hooks: None,
         agent: None,
         signals,
     };
-    let result = if repl {
-        let initial_failed =
-            !text.trim().is_empty() && app.turn(&text, false)? != ExitCode::SUCCESS;
-        let code = repl::run(&mut app)?;
-        Ok(if initial_failed {
-            ExitCode::FAILURE
-        } else {
-            code
-        })
-    } else {
-        app.turn(&text, false)
-    };
+    let mut code = ExitCode::SUCCESS;
+    let mut keep_reading = true;
+    if text.starts_with('/')
+        && app.model.provider != "claude-code"
+        && text
+            .split_whitespace()
+            .next()
+            .is_some_and(harn::customization::is_builtin)
+    {
+        let mut failed = false;
+        keep_reading = repl::command(&mut app, &text, &mut failed)?;
+        if failed {
+            code = ExitCode::FAILURE;
+        }
+    } else if !text.trim().is_empty() {
+        code = app.turn(&text, false)?;
+    }
+    if repl && keep_reading {
+        let repl_code = repl::run(&mut app)?;
+        if code == ExitCode::SUCCESS {
+            code = repl_code;
+        }
+    }
     if let Some(agent) = &mut app.agent {
         agent.end_hooks(
             if repl { "prompt_input_exit" } else { "other" },
             &mut hook_status,
         );
     }
-    result
+    Ok(code)
 }
 
 pub fn main() -> ExitCode {

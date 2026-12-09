@@ -42,6 +42,14 @@ Commands:
   logout chatgpt [--account EMAIL]
   models chatgpt [--account EMAIL]
 
+Native customization:
+  permissions.allow/ask/deny  Combine user and trusted project rules (deny > ask > allow)
+                              By default tools run automatically. Only a terminal REPL can ask.
+                              --json emits permission_required and exits nonzero on an ask.
+  SYSTEM.md, APPEND_SYSTEM.md Replace or extend the base prompt in ~/.harn or trusted .harn
+  commands/**/*.md            Invoke with harn '/name args' or in the REPL. /help lists commands.
+                              Claude imports also enable .claude/commands. Built-in names are reserved.
+
 Examples:
   harn                         Start an interactive session
   harn -c

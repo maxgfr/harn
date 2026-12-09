@@ -162,6 +162,8 @@ impl Handler {
 
 #[derive(Default, Debug)]
 pub struct Hooks {
+    pub(crate) rules: crate::permissions::Rules,
+    pub customization: crate::customization::Customization,
     pub(super) handlers: Vec<Handler>,
     pub diagnostics: Vec<String>,
     pub errors: Vec<String>,
@@ -258,6 +260,10 @@ impl Hooks {
     /// Build the exact set shown during trust review without executing commands.
     pub fn load(root: &Path, config: &Config, snapshot: Option<&Snapshot>) -> io::Result<Self> {
         let mut this = Self {
+            customization: crate::customization::Customization::load(
+                snapshot,
+                config.hooks_import.contains(&Import::Claude),
+            )?,
             root: root.into(),
             fingerprint: snapshot.map(|s| s.fingerprint.clone()),
             trust_state: if snapshot.is_some() {
@@ -276,6 +282,8 @@ impl Hooks {
         };
         let mut sources = vec![];
         let native = harn_home()?.join("config.json");
+        this.rules
+            .add(&config.permissions, native.parent().unwrap(), &native)?;
         this.add_source(&native, Dialect::Native, false, &config.hooks);
         let mut imports = Vec::new();
         for import in &config.hooks_import {
@@ -289,16 +297,19 @@ impl Hooks {
             }
             if project {
                 let name = Path::new(".harn/config.json");
-                if let Some(bytes) = snapshot.and_then(|s| s.configs.get(name)) {
+                if let Some(bytes) = snapshot.and_then(|s| s.contents.get(name)) {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
                     struct Project {
+                        #[serde(default)]
+                        permissions: crate::permissions::Permissions,
                         #[serde(default)]
                         hooks: HookConfig,
                     }
                     let file = root.join(name);
                     let settings: Project = serde_json::from_slice(bytes)
                         .map_err(|e| io::Error::other(format!("{}: {e}", file.display())))?;
+                    this.rules.add(&settings.permissions, root, &file)?;
                     sources.push(Source {
                         path: file,
                         dialect: Dialect::Native,
@@ -332,7 +343,7 @@ impl Hooks {
                     let bytes;
                     let data = if project {
                         let Some(value) =
-                            snapshot.and_then(|s| s.configs.get(file.strip_prefix(root).unwrap()))
+                            snapshot.and_then(|s| s.contents.get(file.strip_prefix(root).unwrap()))
                         else {
                             continue;
                         };

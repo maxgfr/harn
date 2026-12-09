@@ -201,8 +201,17 @@ pub(super) fn run(
         nonblocking(&stderr)?;
         let mut input = data;
         let (mut out, mut err) = (vec![], vec![]);
+        let mut exited = None;
         loop {
-            if envs.cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+            if exited.is_none()
+                && let Some(status) = child.try_wait()?
+            {
+                exited = Some((status, Instant::now()));
+                stdin = None;
+            }
+            if envs.cancel.load(Ordering::Acquire)
+                || (exited.is_none() && Instant::now() >= deadline)
+            {
                 return Err(Failure::Ordinary("hook cancelled or timed out"));
             }
             let mut progress = false;
@@ -217,6 +226,7 @@ pub(super) fn run(
                             e.kind(),
                             io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                         ) => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => stdin = None,
                     Err(e) => return Err(e.into()),
                 }
                 if input.is_empty() {
@@ -225,9 +235,10 @@ pub(super) fn run(
             }
             let (o, p) = drain(&mut stdout, &mut out, LIMIT)?;
             let (e, q) = drain(&mut stderr, &mut err, CONTEXT_LIMIT)?;
-            if o && e
-                && stdin.is_none()
-                && let Some(s) = child.try_wait()?
+            if let Some((s, when)) = exited
+                && ((o && e)
+                    || when.elapsed() >= Duration::from_millis(200)
+                    || Instant::now() >= deadline)
             {
                 return Ok(Output {
                     code: s.code(),

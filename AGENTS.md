@@ -16,6 +16,8 @@ Modules:
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
 - `src/agent.rs` owns the agent loop. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
 - `src/hooks/` owns command discovery, dialect projections, decisions, subprocess supervision and the project trust manifest. `src/cli/hooks.rs` handles trust review and hook listings.
+- `src/permissions.rs` evaluates native permission rules on original and effective calls. Bind file operations to the checked target in the tool process, including sandbox helpers.
+- `src/customization.rs` loads prompt files and slash templates from user sources and verified project bytes. Expand templates once before submission hooks.
 - `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
 - `src/session.rs` owns session persistence.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
@@ -28,8 +30,9 @@ Modules:
 3. Never implement or use Claude OAuth. Claude subscriptions are supported only through the unmodified official `claude` CLI. Never read Claude credentials from `~/.claude`, keychain entries, or call Anthropic with OAuth tokens.
 4. Maintain compatibility with Rust 1.89 or newer.
 5. Native routes own harn hooks. The delegated Claude CLI owns all of its lifecycle events and executes zero harn hooks.
-6. Claude hook discovery may select only `hooks` and `disableAllHooks` from the named settings files. Never read credentials or other configuration from the user's Claude directory.
-7. Screen submissions before history and executed tool results before ToolEnd, session storage and provider requests. Keep rewritten tool inputs private to execution and trusted hooks.
+6. Allowed reads under `~/.claude` are exactly the `hooks` and `disableAllHooks` keys of `settings.json` (Claude import only), `skills/*/SKILL.md` frontmatter, and `commands/**/*.md` (Claude import only). Never read credentials, tokens or keychain entries.
+7. Approve only one effective native call at a time. With no rule or hook requesting approval, keep the default automatic behavior.
+8. Screen submissions before history and executed tool results before ToolEnd, session storage and provider requests. Keep rewritten tool inputs private to execution and trusted hooks.
 
 ## Changing behavior
 

@@ -205,7 +205,14 @@ impl Policy {
     pub(crate) fn file_tool(&self, name: &str, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let run = || -> Result<ToolOutput, String> {
             let path = ctx.resolve(crate::tools::arg(args, "path")?)?;
-            let path = self.checked_target(&path)?;
+            let path = if let Some(bound) = &ctx.permission_target {
+                if self.checked_target(bound)? != *bound {
+                    return Err("permission target changed".into());
+                }
+                bound.clone()
+            } else {
+                self.checked_target(&path)?
+            };
             let mut args = args.clone();
             args["path"] = serde_json::to_value(path).map_err(|e| e.to_string())?;
             // The OS checks every actual write even if a directory is renamed
@@ -214,6 +221,7 @@ impl Policy {
                 .command(&self.helper)
                 .map_err(|e| e.to_string())?
                 .args(["__sandbox-file", name])
+                .args(ctx.permission_target.as_ref().map(|_| "--bound"))
                 .current_dir(&ctx.cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -268,8 +276,17 @@ pub fn helper() -> io::Result<bool> {
                 Some("edit") => &Edit,
                 _ => return Err(io::Error::other("invalid sandbox file tool")),
             };
-            let args = serde_json::from_reader(io::stdin().lock())?;
-            let ctx = ToolCtx::new(std::env::current_dir()?, Default::default());
+            let bound = args.next().as_deref() == Some(OsStr::new("--bound"));
+            let args: Value = serde_json::from_reader(io::stdin().lock())?;
+            let mut ctx = ToolCtx::new(std::env::current_dir()?, Default::default());
+            if bound {
+                ctx.permission_target = Some(
+                    args["path"]
+                        .as_str()
+                        .ok_or_else(|| io::Error::other("missing bound path"))?
+                        .into(),
+                );
+            }
             serde_json::to_writer(io::stdout().lock(), &tool.run(&args, &ctx))?;
             Ok(true)
         }
