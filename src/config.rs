@@ -1,0 +1,38 @@
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, env, fs, io, path::PathBuf};
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub api: String,
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+}
+
+pub fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn harn_home() -> PathBuf {
+    env::var_os("HARN_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".harn"))
+}
+
+impl Config {
+    pub fn load() -> io::Result<Self> {
+        match fs::read(harn_home().join("config.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+}

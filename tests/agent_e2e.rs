@@ -1,0 +1,170 @@
+use harn::{
+    agent::{Agent, AgentEvent},
+    message::{Block, Role},
+    provider::{Event, ModelRef, Provider, anthropic::Anthropic, openai_chat::OpenAiChat},
+    tools::default_tools,
+};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    thread,
+    time::Duration,
+};
+
+fn server(responses: Vec<Vec<Value>>) -> (String, thread::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            requests.push(serde_json::from_slice(&body).unwrap());
+            let mut sse = String::new();
+            for value in response {
+                if value == "[DONE]" {
+                    sse.push_str("data: [DONE]\n\n");
+                } else {
+                    sse.push_str(&format!("data: {value}\n\n"));
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+        }
+        requests
+    });
+    (base_url, handle)
+}
+
+fn run_agent(provider: Box<dyn Provider>, model: ModelRef) -> Vec<harn::message::Message> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = Agent::new(provider, model, default_tools(), dir.path().into());
+    agent.system = "Test prompt".into();
+    let mut text = String::new();
+    let mut turns = 0;
+    agent
+        .prompt("Write the file and say done.", &mut |e| match e {
+            AgentEvent::Provider(Event::TextDelta(delta)) => text.push_str(&delta),
+            AgentEvent::TurnEnd { .. } => turns += 1,
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(text, "done");
+    assert_eq!(turns, 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
+        "hello"
+    );
+    assert_eq!(agent.messages.last().unwrap().role, Role::Assistant);
+    assert_eq!(
+        agent.messages.last().unwrap().content,
+        vec![Block::Text {
+            text: "done".into()
+        }]
+    );
+    agent.messages
+}
+
+#[test]
+fn anthropic_tool_roundtrip() {
+    let (url, handle) = server(vec![
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":20,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"consider"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"write","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"hello.txt\","}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"content\":\"hello\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            json!({"type":"message_stop"}),
+        ],
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":110,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ],
+    ]);
+    let model: ModelRef = "anthropic/test".parse().unwrap();
+    let messages = run_agent(
+        Box::new(Anthropic::new(model.clone(), url, "test-key")),
+        model,
+    );
+    let usage = messages[1].usage.unwrap();
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (100, 20, 50, 20)
+    );
+    let requests = handle.join().unwrap();
+    assert_eq!(
+        requests[0]["system"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        requests[0]["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(requests[1]["messages"][1]["content"][0]["signature"], "sig");
+    assert_eq!(
+        requests[1]["messages"][2]["content"][0]["tool_use_id"],
+        "call_1"
+    );
+    assert_eq!(
+        requests[1]["messages"][2]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[test]
+fn openai_tool_roundtrip() {
+    let (url, handle) = server(vec![
+        vec![
+            json!({"choices":[{"delta":{"reasoning_content":"think"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\","}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hello\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":30}}}),
+            json!("[DONE]"),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"content":"do"}}]}),
+            json!({"choices":[{"delta":{"content":"ne"},"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ],
+    ]);
+    let model: ModelRef = "openai/test".parse().unwrap();
+    let messages = run_agent(Box::new(OpenAiChat::new(model.clone(), url, None)), model);
+    let usage = messages[1].usage.unwrap();
+    assert_eq!((usage.input, usage.output, usage.cache_read), (70, 20, 30));
+    let requests = handle.join().unwrap();
+    assert_eq!(requests[0]["stream_options"]["include_usage"], true);
+    assert_eq!(requests[1]["messages"][2]["reasoning_content"], "think");
+    assert_eq!(requests[1]["messages"][3]["role"], "tool");
+    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_1");
+}

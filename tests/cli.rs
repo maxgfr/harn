@@ -13,3 +13,17 @@ fn version() {
         format!("harn {}\n", harn::VERSION)
     );
 }
+
+#[test]
+fn help() {
+    let output = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("--model")
+    );
+}
