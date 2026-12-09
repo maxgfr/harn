@@ -168,3 +168,57 @@ fn openai_tool_roundtrip() {
     assert_eq!(requests[1]["messages"][3]["role"], "tool");
     assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_1");
 }
+
+#[test]
+fn responses_tool_and_reasoning_roundtrip() {
+    use harn::provider::openai_responses::OpenAiResponses;
+    let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"opaque-ciphertext"});
+    let (url, handle) = server(vec![
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"think"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"hello.txt\","}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"content\":\"hello\"}"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write"}}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":30}}}}),
+        ],
+        vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"do"}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"ne"}),
+            json!({"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":2}}}),
+        ],
+    ]);
+    let model: ModelRef = "openai/test".parse().unwrap();
+    let messages = run_agent(
+        Box::new(OpenAiResponses::new(model.clone(), url, None)),
+        model,
+    );
+    assert_eq!(messages[1].usage.unwrap().cache_read, 30);
+    assert_eq!(messages[1].usage.unwrap().input, 70);
+    let requests = handle.join().unwrap();
+    assert_eq!(requests[0]["instructions"], "Test prompt");
+    assert_eq!(requests[0]["tools"][0]["type"], "function");
+    assert_eq!(requests[0]["max_output_tokens"], 8192);
+    assert_eq!(
+        requests[0]["include"],
+        json!(["reasoning.encrypted_content"])
+    );
+    assert!(
+        requests[0]["prompt_cache_key"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(
+        requests[0]["prompt_cache_key"],
+        requests[1]["prompt_cache_key"]
+    );
+    let items = requests[1]["input"].as_array().unwrap();
+    assert_eq!(items[1]["encrypted_content"], "opaque-ciphertext");
+    assert_eq!(items[1]["summary"], reasoning["summary"]);
+    assert!(items[1].get("id").is_none());
+    assert_eq!(items[2]["call_id"], "call_1");
+    assert_eq!(items[3]["type"], "function_call_output");
+    assert_eq!(items[3]["call_id"], "call_1");
+}

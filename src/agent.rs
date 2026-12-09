@@ -1,4 +1,5 @@
 use crate::{
+    backend::Backend,
     context,
     message::{Block, Message, Role, StopReason, Usage, for_model},
     provider::{Event, ModelRef, Provider, ProviderError, Request, with_retry},
@@ -39,7 +40,8 @@ pub enum AgentEvent {
 }
 
 pub struct Agent {
-    pub provider: Box<dyn Provider>,
+    pub backend: Backend,
+    pub session_id: String,
     pub model: ModelRef,
     pub tools: Vec<Box<dyn Tool>>,
     pub system: String,
@@ -75,14 +77,31 @@ impl Agent {
         tools: Vec<Box<dyn Tool>>,
         cwd: PathBuf,
     ) -> Self {
+        Self::with_backend(Backend::Native(provider), model, tools, cwd)
+    }
+
+    pub fn with_backend(
+        backend: Backend,
+        model: ModelRef,
+        tools: Vec<Box<dyn Tool>>,
+        cwd: PathBuf,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
+        let tool_ctx = ToolCtx::new(cwd.clone(), cancel.clone());
+        let session_id = tool_ctx
+            .spool_dir
+            .file_name()
+            .expect("session spool directory")
+            .to_string_lossy()
+            .into_owned();
         Self {
-            provider,
+            backend,
+            session_id,
             model,
             tools,
             system: context::system_prompt(&cwd),
             messages: vec![],
-            tool_ctx: ToolCtx::new(cwd.clone(), cancel.clone()),
+            tool_ctx,
             cwd,
             max_turns: 100,
             cancel,
@@ -96,7 +115,45 @@ impl Agent {
         text: impl Into<String>,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
-        self.messages.push(Message::text(Role::User, text));
+        let text = text.into();
+        self.messages.push(Message::text(Role::User, &text));
+        if self.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let provider = match &mut self.backend {
+            Backend::Native(provider) => provider,
+            Backend::ClaudeCode(backend) => {
+                let turn = match backend.prompt(&self.model, &self.cwd, &text, &self.cancel, on) {
+                    Ok(turn) => turn,
+                    Err(e) => {
+                        on(AgentEvent::Error(e.to_string()));
+                        return Err(e);
+                    }
+                };
+                let usage = turn.message.usage.unwrap_or_default();
+                self.messages.push(turn.message);
+                let input = usage.input + usage.cache_read + usage.cache_write;
+                let context_tokens = input + usage.output;
+                let mut status = format!(
+                    "turn 1 · ctx {} · in {} (cache {}) · out {}",
+                    compact(context_tokens),
+                    compact(input),
+                    compact(usage.cache_read),
+                    compact(usage.output)
+                );
+                if let Some(cost) = turn.cost {
+                    status.push_str(&format!(" · ${cost:.4}"));
+                }
+                on(AgentEvent::TurnEnd {
+                    turn: 1,
+                    usage,
+                    cumulative: usage,
+                    context_tokens,
+                    status,
+                });
+                return Ok(());
+            }
+        };
         self.tool_ctx.cwd = self.cwd.clone();
         self.tool_ctx.cancel = self.cancel.clone();
         let mut cumulative = Usage::default();
@@ -107,13 +164,14 @@ impl Agent {
             }
             let req = Request {
                 system: self.system.clone(),
+                session_id: self.session_id.clone(),
                 messages: for_model(&self.messages, &self.model),
                 tools: self.tools.iter().map(|t| t.spec()).collect(),
                 max_tokens: self.max_tokens,
                 reasoning: self.reasoning.clone(),
             };
             let result = with_retry(&self.cancel, || {
-                self.provider.stream(
+                provider.stream(
                     &req,
                     &mut |event| on(AgentEvent::Provider(event.clone())),
                     &self.cancel,
@@ -131,13 +189,16 @@ impl Agent {
             cumulative += usage;
             let input = usage.input + usage.cache_read + usage.cache_write;
             let context_tokens = input + usage.output;
-            let status = format!(
+            let mut status = format!(
                 "turn {turn} · ctx {} · in {} (cache {}) · out {}",
                 compact(context_tokens),
                 compact(input),
                 compact(usage.cache_read),
                 compact(usage.output)
             );
+            if self.model.provider == "chatgpt" {
+                status.push_str(" · plan");
+            }
             let stop = assistant.stop_reason;
             let calls: Vec<_> = assistant
                 .content
@@ -228,243 +289,4 @@ impl Agent {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
-    struct Scripted(RefCell<VecDeque<Message>>);
-
-    impl Provider for Scripted {
-        fn stream(
-            &self,
-            req: &Request,
-            on: &mut dyn FnMut(&Event),
-            _: &AtomicBool,
-        ) -> Result<Message, ProviderError> {
-            // Like real providers, reject a transcript with unanswered tool calls.
-            for (index, message) in req.messages.iter().enumerate() {
-                for block in &message.content {
-                    if let Block::ToolCall { id, .. } = block {
-                        let answered = req.messages.get(index + 1).is_some_and(|next| {
-                            next.role == Role::User && next.content.iter().any(|block| {
-                                matches!(block, Block::ToolResult { call_id, .. } if call_id == id)
-                            })
-                        });
-                        if !answered {
-                            return Err(ProviderError::new("unanswered tool call"));
-                        }
-                    }
-                }
-            }
-            let message = self.0.borrow_mut().pop_front().expect("unexpected turn");
-            on(&Event::Done(message.clone()));
-            Ok(message)
-        }
-    }
-
-    fn assistant(stop_reason: StopReason, content: Vec<Block>) -> Message {
-        Message {
-            stop_reason: Some(stop_reason),
-            usage: Some(Usage {
-                input: 100,
-                output: 10,
-                cache_read: 0,
-                cache_write: 0,
-            }),
-            ..Message::new(Role::Assistant, content)
-        }
-    }
-
-    fn agent(dir: &tempfile::TempDir, messages: Vec<Message>) -> Agent {
-        Agent::new(
-            Box::new(Scripted(RefCell::new(messages.into()))),
-            "test/model".parse().unwrap(),
-            crate::tools::default_tools(),
-            dir.path().into(),
-        )
-    }
-
-    #[test]
-    fn invalid_arguments_and_unknown_tools() {
-        let dir = tempfile::tempdir().unwrap();
-        let calls = vec![
-            Block::ToolCall {
-                id: "a".into(),
-                name: "write".into(),
-                arguments: json!("invalid json"),
-            },
-            Block::ToolCall {
-                id: "b".into(),
-                name: "unknown".into(),
-                arguments: json!({}),
-            },
-        ];
-        let mut agent = agent(
-            &dir,
-            vec![
-                assistant(StopReason::ToolUse, calls),
-                assistant(StopReason::Stop, vec![]),
-            ],
-        );
-        let mut errors = 0;
-        let mut cumulative = Usage::default();
-        agent
-            .prompt("test", &mut |event| match event {
-                AgentEvent::ToolEnd { is_error: true, .. } => errors += 1,
-                AgentEvent::TurnEnd { cumulative: u, .. } => cumulative = u,
-                _ => {}
-            })
-            .unwrap();
-        assert_eq!(errors, 2);
-        assert_eq!(cumulative.input, 200);
-        assert!(matches!(&agent.messages[2].content[..], [
-            Block::ToolResult { call_id: a, is_error: true, .. },
-            Block::ToolResult { call_id: b, is_error: true, .. },
-        ] if a == "a" && b == "b"));
-    }
-
-    #[test]
-    fn length_continuations_are_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let responses = vec![
-            assistant(
-                StopReason::Length,
-                vec![Block::Text {
-                    text: "partial".into()
-                }]
-            );
-            3
-        ];
-        let mut agent = agent(&dir, responses);
-        agent.prompt("test", &mut |_| {}).unwrap();
-        assert_eq!(agent.messages.len(), 6);
-        for i in [2, 4] {
-            assert!(
-                matches!(&agent.messages[i].content[0], Block::Text { text } if text.contains("cut off"))
-            );
-        }
-    }
-
-    #[test]
-    fn max_turns_and_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut agent = agent(&dir, vec![assistant(StopReason::Length, vec![])]);
-        agent.max_turns = 1;
-        assert!(
-            agent
-                .prompt("test", &mut |_| {})
-                .unwrap_err()
-                .to_string()
-                .contains("maximum turns")
-        );
-        agent.cancel.store(true, Ordering::Relaxed);
-        assert!(agent.prompt("test", &mut |_| {}).is_ok());
-    }
-
-    fn write_calls() -> Vec<Block> {
-        ["first", "second"]
-            .into_iter()
-            .map(|id| Block::ToolCall {
-                id: id.into(),
-                name: "write".into(),
-                arguments: json!({"path": id, "content": "hello"}),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn cancel_at_turn_end_closes_every_call_and_can_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut agent = agent(
-            &dir,
-            vec![
-                assistant(StopReason::ToolUse, write_calls()),
-                assistant(
-                    StopReason::Stop,
-                    vec![Block::Text {
-                        text: "resumed".into(),
-                    }],
-                ),
-            ],
-        );
-        let cancel = agent.cancel.clone();
-        agent
-            .prompt("write files", &mut |event| {
-                if matches!(event, AgentEvent::TurnEnd { .. }) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                assert!(!matches!(event, AgentEvent::ToolStart { .. }));
-            })
-            .unwrap();
-        assert_eq!(agent.messages.len(), 3);
-        let results = agent.messages.last().unwrap();
-        assert_eq!(results.role, Role::User);
-        assert_eq!(
-            results.content,
-            vec![
-                Block::ToolResult {
-                    call_id: "first".into(),
-                    content: "[harn] cancelled".into(),
-                    is_error: true,
-                },
-                Block::ToolResult {
-                    call_id: "second".into(),
-                    content: "[harn] cancelled".into(),
-                    is_error: true,
-                },
-            ]
-        );
-        assert!(!dir.path().join("first").exists());
-        assert!(!dir.path().join("second").exists());
-
-        cancel.store(false, Ordering::Relaxed);
-        agent.prompt("resume", &mut |_| {}).unwrap();
-        assert_eq!(
-            agent.messages.last().unwrap().content,
-            vec![Block::Text {
-                text: "resumed".into()
-            }]
-        );
-    }
-
-    #[test]
-    fn aborted_response_closes_pending_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut agent = agent(&dir, vec![assistant(StopReason::Aborted, write_calls())]);
-        agent.prompt("write files", &mut |_| {}).unwrap();
-        let results = agent.messages.last().unwrap();
-        assert_eq!(results.role, Role::User);
-        assert_eq!(
-            results.content,
-            vec![
-                cancelled_tool_result("first".into()),
-                cancelled_tool_result("second".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn cancel_between_tools_preserves_completed_results() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut agent = agent(&dir, vec![assistant(StopReason::ToolUse, write_calls())]);
-        let cancel = agent.cancel.clone();
-        agent
-            .prompt("write files", &mut |event| {
-                if matches!(event, AgentEvent::ToolEnd { .. }) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            })
-            .unwrap();
-        let results = agent.messages.last().unwrap();
-        assert_eq!(results.role, Role::User);
-        assert_eq!(results.content.len(), 2);
-        assert!(
-            matches!(&results.content[0], Block::ToolResult { call_id, is_error: false, .. } if call_id == "first")
-        );
-        assert_eq!(results.content[1], cancelled_tool_result("second".into()));
-        assert!(dir.path().join("first").exists());
-        assert!(!dir.path().join("second").exists());
-    }
-}
+mod tests;

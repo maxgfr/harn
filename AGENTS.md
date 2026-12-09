@@ -20,7 +20,7 @@ Planned modules:
 
 1. Keep the dependency set tiny; prefer the standard library.
 2. Do not introduce an async runtime.
-3. Never implement or use Claude OAuth. Claude subscriptions are supported only through the unmodified official `claude` CLI.
+3. Never implement or use Claude OAuth. Claude subscriptions are supported only through the unmodified official `claude` CLI. Never read Claude credentials from `~/.claude`, keychain entries, or call Anthropic with OAuth tokens.
 4. Maintain compatibility with Rust 1.89 or newer.
 
 ## Changing behavior

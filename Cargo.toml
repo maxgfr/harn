@@ -6,7 +6,6 @@ rust-version = "1.89"
 license = "MIT"
 description = "Ultra-light coding agent harness: four tools, a short prompt, any model by API key, a ChatGPT plan or the official Claude Code CLI"
 repository = "https://github.com/maxgfr/harn"
-homepage = "https://github.com/maxgfr/harn"
 readme = "README.md"
 keywords = ["agent", "llm", "coding-agent", "cli", "harness"]
 categories = ["command-line-utilities", "development-tools"]

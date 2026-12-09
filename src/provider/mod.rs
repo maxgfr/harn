@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod openai_chat;
+pub mod openai_responses;
 pub mod sse;
 
 use crate::{
@@ -45,6 +46,8 @@ impl fmt::Display for ModelRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub system: String,
+    #[serde(default)]
+    pub session_id: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
@@ -82,8 +85,10 @@ pub struct ProviderError {
     pub status: Option<u16>,
     pub body: Option<String>,
     pub retry_after: Option<Duration>,
+    pub request_id: Option<String>,
     message: String,
     transient: bool,
+    no_retry: bool,
 }
 
 impl ProviderError {
@@ -92,13 +97,15 @@ impl ProviderError {
             status: None,
             body: None,
             retry_after: None,
+            request_id: None,
             message: message.into(),
             transient: false,
+            no_retry: false,
         }
     }
 
     pub fn retryable(&self) -> bool {
-        self.transient || matches!(self.status, Some(429 | 500..=599))
+        !self.no_retry && (self.transient || matches!(self.status, Some(429 | 500..=599)))
     }
 
     pub(crate) fn stream_error(value: &Value) -> Self {
@@ -267,6 +274,11 @@ pub(crate) fn http_post(
     if !response.status().is_success() {
         let mut err = ProviderError::new("provider request failed");
         err.status = Some(response.status().as_u16());
+        err.request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         err.retry_after = response
             .headers()
             .get("retry-after")
@@ -292,7 +304,23 @@ pub fn from_model_ref(
     model: &ModelRef,
     config: &Config,
 ) -> Result<Box<dyn Provider>, ProviderError> {
+    from_model_ref_with_account(model, config, None)
+}
+
+pub fn from_model_ref_with_account(
+    model: &ModelRef,
+    config: &Config,
+    account: Option<&str>,
+) -> Result<Box<dyn Provider>, ProviderError> {
     use std::env;
+    if model.provider == "chatgpt" {
+        let session = crate::auth::Store::default().session(account)?;
+        return Ok(Box::new(openai_responses::OpenAiResponses::chatgpt(
+            model.clone(),
+            crate::auth::api_base(),
+            session,
+        )));
+    }
     let (api, base, key_env) = if let Some(custom) = config.providers.get(&model.provider) {
         (
             custom.api.as_str(),
@@ -308,8 +336,8 @@ pub fn from_model_ref(
                 Some("ANTHROPIC_API_KEY"),
             ),
             "openai" => (
-                "openai-chat",
-                "https://api.openai.com/v1".into(),
+                "openai-responses",
+                crate::auth::api_base(),
                 Some("OPENAI_API_KEY"),
             ),
             "openrouter" => (
@@ -335,6 +363,11 @@ pub fn from_model_ref(
             model.clone(),
             base,
             key.unwrap_or_default(),
+        ))),
+        "openai-responses" => Ok(Box::new(openai_responses::OpenAiResponses::new(
+            model.clone(),
+            base,
+            key,
         ))),
         "openai-chat" => Ok(Box::new(openai_chat::OpenAiChat::new(
             model.clone(),

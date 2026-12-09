@@ -1,4 +1,6 @@
 pub mod agent;
+pub mod auth;
+pub mod backend;
 pub mod config;
 pub mod context;
 pub mod message;

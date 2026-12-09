@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, env, fs, io, path::PathBuf};
 pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub default_model: Option<String>,
+    pub claude_code: ClaudeCodeConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +34,22 @@ impl Config {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeCodeConfig {
+    pub permission_mode: String,
+    pub args: Vec<String>,
+}
+
+impl Default for ClaudeCodeConfig {
+    fn default() -> Self {
+        Self {
+            permission_mode: "acceptEdits".into(),
+            args: Vec::new(),
         }
     }
 }

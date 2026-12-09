@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args.txt
+cat > prompt.txt
+if [ "${ANTHROPIC_API_KEY+x}" = x ]; then
+  printf 'present' > api-key-state.txt
+else
+  printf 'absent' > api-key-state.txt
+fi
+if [ "$(cat prompt.txt)" = cancel ]; then
+  (sleep 2; touch survived) &
+  wait
+  exit 0
+fi
+if [ "$(cat prompt.txt)" = error ]; then
+  printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture error"],"session_id":"fixture-session"}'
+  exit 1
+fi
+cat <<'JSON'
+{"type":"system","subtype":"init","session_id":"fixture-session","model":"claude-sonnet","tools":["Read"]}
+{"type":"stream_event","session_id":"fixture-session","event":{"type":"message_start","message":{"id":"msg_1","content":[]}}}
+{"type":"stream_event","session_id":"fixture-session","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Checking."}}}
+{"type":"assistant","session_id":"fixture-session","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"sample.txt"}}]}}
+{"type":"user","session_id":"fixture-session","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"sample","is_error":false}]}}
+{"type":"stream_event","session_id":"fixture-session","event":{"type":"message_start","message":{"id":"msg_2","content":[]}}}
+{"type":"stream_event","session_id":"fixture-session","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}}
+{"type":"assistant","session_id":"fixture-session","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"Done."}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"fixture-session","result":"Done.","total_cost_usd":0.0123,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":30,"cache_creation_input_tokens":5}}
+JSON
