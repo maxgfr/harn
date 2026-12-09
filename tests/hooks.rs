@@ -59,6 +59,13 @@ impl Project {
     fn command(&self, args: &[&str]) -> Output {
         self.cli("http://127.0.0.1:1").args(args).output().unwrap()
     }
+    fn history(&self) -> Vec<Value> {
+        fs::read_to_string(self.home.join(".harn/history.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
     fn records(&self) -> String {
         let mut text = String::new();
         for dir in fs::read_dir(self.home.join(".harn/sessions")).unwrap() {
@@ -308,6 +315,13 @@ fn lifecycle_rewrites_stop_limit_and_compaction() {
         .unwrap();
     let out = child.wait_with_output().unwrap();
     failed(out, "keep history");
+    let saved = p.history();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["text"], "safe submission");
+    assert_eq!(saved[0]["session"], Value::Null);
+    assert_eq!(saved[0]["model"], "fixture/test");
+    assert_eq!(saved[0]["cwd"], json!(p.work.canonicalize().unwrap()));
+    assert!(saved[0]["ts"].as_u64().unwrap() > 0);
     let requests = handle.join().unwrap();
     assert!(!requests[0].to_string().contains("unsafe submission"));
     assert!(requests[0].to_string().contains("safe submission"));
@@ -358,6 +372,7 @@ fn runner_failures_and_environment() {
         p.config(json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":command,"timeout":1}]}]}}));
         failed(p.command(&["--json", "private-prompt"]), want);
         assert!(!p.records().contains("private-prompt"));
+        assert!(!p.home.join(".harn/history.jsonl").exists());
     }
     p.config(json!({"hooks":{"SessionStart":group("env > variables"),"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 1","onFailure":"continue"}]}]},
         "providers":{"unrelated":{"api":"openai-chat","base_url":"unused","api_key_env":"LANG"}}}));
@@ -413,6 +428,11 @@ fn delegated_route_leaves_hooks_to_claude() {
             .output()
             .unwrap(),
     );
+    let saved = p.history();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0]["text"], "hello");
+    assert_eq!(saved[0]["model"], "claude-code/sonnet");
+    assert!(saved[0]["session"].is_string());
     assert!(!p.work.join("native-hook-ran").exists());
 }
 
@@ -994,6 +1014,8 @@ fn nested_commands_use_trust_import_precedence_and_exactly_one_submit() {
         assert_eq!(req[0]["messages"][1]["content"], expanded);
         assert_eq!(payloads(&p).as_slice().len(), 1);
         assert_eq!(payloads(&p)[0]["prompt"], expanded);
+        assert!(p.history().iter().all(|e| e["text"] == cmd));
+        assert_eq!(p.history().last().unwrap()["text"], cmd);
         fs::remove_file(p.work.join("events")).unwrap();
     };
     let body = |s: &str| {
@@ -1100,4 +1122,91 @@ fn delegated_route_ignores_native_prompt_files_and_command_expansion() {
     );
     assert!(p.records().contains("/review"));
     assert!(!p.records().contains("private-native-template"));
+}
+
+#[test]
+fn disabling_prompt_history_and_running_host_commands_create_no_history() {
+    let p = Project::new();
+    for config in [true, false] {
+        p.config(json!({"history": !config}));
+        let (url, h) = mock::server(vec![text("ok")]);
+        let mut cli = p.cli(&url);
+        if !config {
+            cli.env("HARN_HISTORY", "0");
+        }
+        checked(cli.arg("accepted").output().unwrap());
+        h.join().unwrap();
+    }
+    let out = piped(
+        &p,
+        "",
+        &["--repl"],
+        "/model\n/history\n/help\n/new\n/quit\n",
+    );
+    checked(out);
+    checked(
+        p.cli("")
+            .env(
+                "HARN_CLAUDE_BIN",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh"),
+            )
+            .args(["-m", "claude-code/test", "/model"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(p.work.join("prompt.txt")).unwrap(),
+        "/model"
+    );
+    assert!(!p.home.join(".harn/history.jsonl").exists());
+    assert!(!p.home.join(".harn/history.lock").exists());
+}
+
+#[test]
+fn hook_ask_requires_explicit_allows_for_every_bash_segment() {
+    for (command, approved) in [
+        ("echo first | cat", true),
+        ("echo first | head -1", false),
+        ("bash -c 'echo first'", false),
+    ] {
+        let p = Project::new();
+        p.config(json!({"permissions":{"allow":["Bash(echo:*)", "Bash(cat)", "Bash(bash:*)"]},
+            "hooks":{"PreToolUse":group(&spy(specific("PreToolUse",json!({"permissionDecision":"ask"}))))}}));
+        let mut responses = vec![calls(&[("bash", json!({"command":command}))])];
+        if approved {
+            responses.push(text("done"));
+        }
+        let (url, h) = mock::server(responses);
+        let output = p.cli(&url).args(["--json", "run"]).output().unwrap();
+        if approved {
+            checked(output);
+        } else {
+            failed(output, "approval required");
+        }
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn one_shot_deny_only_bash_rules_leave_ordinary_pipelines_automatic() {
+    let p = Project::new();
+    p.config(json!({"permissions":{"deny":["Bash(rm:*)"]}}));
+    let (url, h) = mock::server(vec![
+        calls(&[
+            ("bash", json!({"command":"seq 1 60000 | tail -1"})),
+            ("bash", json!({"command":"cd . && rm -f unused"})),
+        ]),
+        text("done"),
+    ]);
+    checked(p.cli(&url).args(["--json", "run"]).output().unwrap());
+    let requests = h.join().unwrap();
+    let response: Vec<_> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert!(response[0].starts_with("60000\n"), "{response:?}");
+    assert!(response[1].contains("denied by permission rule"));
 }

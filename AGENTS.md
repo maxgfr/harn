@@ -19,7 +19,8 @@ Modules:
 - `src/permissions.rs` evaluates native permission rules on original and effective calls. Bind file operations to the checked target in the tool process, including sandbox helpers.
 - `src/customization.rs` loads prompt files and slash templates from user sources and verified project bytes. Expand templates once before submission hooks.
 - `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
-- `src/session.rs` owns session persistence.
+- `src/session.rs` owns conversation transcripts. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
+- `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard and terminal I/O.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
 - `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 

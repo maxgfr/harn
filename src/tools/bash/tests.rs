@@ -149,6 +149,8 @@ fn aggregate_quota_reserves_capacity_for_simultaneous_writers() {
     let (_last, limit) = reserve(&dir.path().join("2.txt"), None).unwrap();
     assert_eq!(limit, 9);
     assert!(reserve(&dir.path().join("3.txt"), None).is_err());
+    // A fork in another test can inherit the descriptor until exec.
+    let _inherited = active.0.try_clone().unwrap();
     drop(active);
     assert_eq!(reserve(&dir.path().join("4.txt"), None).unwrap().1, 9);
 }

@@ -1,17 +1,24 @@
 //! Literal shell-style words for command arguments and the restricted Bash matcher.
 
+pub(crate) struct Segment<'a> {
+    pub raw: &'a str,
+    pub argv: Vec<String>,
+}
+
 /// Split quotes and backslash escapes without evaluating the text. Bash rules opt into
 /// a stricter grammar and get one argv per simple pipeline/list component.
-pub(crate) fn words(text: &str, bash: bool) -> Result<Vec<Vec<String>>, &'static str> {
+pub(crate) fn words(text: &str, bash: bool) -> Result<Vec<Segment<'_>>, &'static str> {
     let mut commands = Vec::new();
     let mut argv = Vec::new();
     let mut word = String::new();
     let mut started = false;
     let mut quoted_name = false;
     let mut quote = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let escaped_equal = c == '\\' && quote != Some('\'') && chars.peek() == Some(&'=');
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let escaped_equal =
+            c == '\\' && quote != Some('\'') && matches!(chars.peek(), Some((_, '=')));
         if bash
             && (quoted_name && c == '=' || escaped_equal)
             && !word.contains('=')
@@ -24,7 +31,7 @@ pub(crate) fn words(text: &str, bash: bool) -> Result<Vec<Vec<String>>, &'static
             quote = None;
         } else if c == '\\' && quote != Some('\'') {
             quoted_name |= !word.contains('=');
-            let next = chars.next().ok_or("unfinished escape")?;
+            let (_, next) = chars.next().ok_or("unfinished escape")?;
             if next != '\n' {
                 if quote == Some('"') && !matches!(next, '$' | '`' | '"' | '\\') {
                     word.push('\\');
@@ -48,13 +55,17 @@ pub(crate) fn words(text: &str, bash: bool) -> Result<Vec<Vec<String>>, &'static
                 started = false;
                 quoted_name = false;
             }
-            if argv.is_empty() || (c == '&' && chars.peek() != Some(&'&')) {
+            if argv.is_empty() || (c == '&' && !matches!(chars.peek(), Some((_, '&')))) {
                 return Err("unsupported shell operator");
             }
-            if c != ';' && chars.peek() == Some(&c) {
+            if c != ';' && chars.peek().is_some_and(|(_, next)| *next == c) {
                 chars.next();
             }
-            commands.push(std::mem::take(&mut argv));
+            commands.push(Segment {
+                raw: &text[start..at],
+                argv: std::mem::take(&mut argv),
+            });
+            start = chars.peek().map_or(text.len(), |(i, _)| *i);
         } else {
             if bash
                 && ((quote != Some('\'') && matches!(c, '$' | '`'))
@@ -75,6 +86,9 @@ pub(crate) fn words(text: &str, bash: bool) -> Result<Vec<Vec<String>>, &'static
     if bash && argv.is_empty() {
         return Err("expected simple command");
     }
-    commands.push(argv);
+    commands.push(Segment {
+        raw: &text[start..],
+        argv,
+    });
     Ok(commands)
 }

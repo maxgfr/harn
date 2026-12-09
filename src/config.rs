@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env, fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -19,9 +19,38 @@ pub(crate) fn private_file(file: &fs::File) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
+#[derive(Debug)]
+pub(crate) struct LockedFile(pub(crate) fs::File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly inherit the open file description.
+        // Release the lease here even if that child has not reached exec yet.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn locked(path: &Path, write: bool) -> io::Result<LockedFile> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?;
+    if write {
+        f.lock()?;
+    } else {
+        f.lock_shared()?;
+    }
+    Ok(LockedFile(f))
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub history: Option<bool>,
     pub permissions: crate::permissions::Permissions,
     pub hooks: crate::hooks::HookConfig,
     pub hooks_import: Vec<crate::hooks::Import>,
@@ -58,6 +87,10 @@ pub fn harn_home() -> io::Result<PathBuf> {
 }
 
 impl Config {
+    pub fn history_enabled(&self) -> bool {
+        self.history != Some(false) && env::var_os("HARN_HISTORY").as_deref() != Some("0".as_ref())
+    }
+
     pub fn resolve_model(
         &self,
         name: &str,

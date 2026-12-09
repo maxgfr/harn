@@ -1,6 +1,6 @@
 # harn
 
-An ultra-light coding agent for your terminal. One ~3 MB Rust binary, four tools, a ~200-word system prompt. Use any model with a compatible API key, your ChatGPT plan, or your Claude plan through the official Claude Code CLI. Inspired by [Pi](https://github.com/earendil-works/pi) and [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
+An ultra-light coding agent for your terminal. One small Rust binary, four tools, a ~200-word system prompt. Use any model with a compatible API key, your ChatGPT plan, or your Claude plan through the official Claude Code CLI. Inspired by [Pi](https://github.com/earendil-works/pi) and [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
 
 ## Install
 
@@ -33,7 +33,20 @@ harn -m ollama/qwen3 --cwd ./project "Summarize this repository"
 cat task.txt | harn -q
 ```
 
-With no prompt on a terminal, harn starts a line-based REPL. Use `--repl` to read commands and multiline prompts from a pipe. Enter sends a message. End a line with a backslash to continue on the next line. Ctrl-C cancels a turn; at the prompt, press it twice within two seconds to exit, or use Ctrl-D.
+With no prompt on a terminal, harn starts the REPL. The editor runs when both stdin and stdout are terminals. Use `--repl` to read commands and backslash-continued prompts from a pipe.
+
+| REPL keys | Action |
+| --- | --- |
+| Enter | Submit the prompt. A trailing backslash continues on the next line. Bracketed paste inserts all lines for editing. |
+| Left / Right | Move one character. |
+| Home / End or Ctrl-A / Ctrl-E | Move to the start or end of the prompt. |
+| Backspace / Delete | Erase the previous or next character. |
+| Ctrl-U / Ctrl-K | Erase from the cursor to the start or end. |
+| Ctrl-W | Erase the previous word. |
+| Up / Down | Recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
+| Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
+| Ctrl-C | Clear the line or cancel a running turn. At an empty prompt, a second Ctrl-C within two seconds exits. |
+| Ctrl-D | Exit on an empty line. |
 
 ```sh
 harn
@@ -42,10 +55,11 @@ harn -r a1b2c3                   # resume by unique ID prefix or JSONL path
 harn --no-session "Explain the project"
 harn --json "Run the tests"      # one JSON object per line
 harn sessions
+harn history --all -n 10 "release"
 harn doctor
 ```
 
-A resumed session uses its original working directory and model unless you explicitly change the model with `-m`. Sessions are saved by default. `--no-session` disables harn transcript storage; it does not disable bash spools or Claude Code's own storage.
+A resumed session uses its original working directory and model unless you explicitly change the model with `-m`. Sessions are saved by default. `--no-session` disables harn transcript storage. Prompt history, Bash spools and Claude Code’s own storage are independent.
 
 | REPL command | Action |
 | --- | --- |
@@ -55,6 +69,7 @@ A resumed session uses its original working directory and model unless you expli
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
 | `/sessions` | List sessions in this directory. |
+| `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands. |
@@ -67,6 +82,24 @@ Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`
 Set `HARN_DEBUG_REQUESTS=/path/to/directory` to save one owner-only JSON file per native model request attempt. Each file contains the request body and the names of the headers harn set. Credential fields, encrypted reasoning and recognized token-like strings are redacted. Dumps can contain source code, prompts and tool results.
 
 Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
+
+## Prompt history
+
+harn stores accepted prompts locally in plain text in `$HARN_HOME/history.jsonl` (default `~/.harn/history.jsonl`, mode `0600`). Each line contains the Unix timestamp, absolute working directory, harn session ID or null, provider/model, and prompt text. One-shot prompts and prompts sent through the official Claude CLI are included. When a new entry would take the file above 2,000 entries, harn atomically keeps the newest 1,000.
+
+Native submission hooks run before recording. A hook that blocks a prompt prevents it from entering history. An accepted `updatedPrompt` replaces the typed text in history. Otherwise custom commands keep their typed `/name args` spelling. Host commands such as `/model` and `/quit` are excluded.
+
+Set `"history": false` in `$HARN_HOME/config.json` or run with `HARN_HISTORY=0` to disable recording and editor recall. History stays enabled with `--no-session`. To inspect or erase previously saved prompts, use these commands.
+
+```sh
+harn history                     # Last 20 prompts in this directory, newest last
+harn history --all -n 5 "test"    # Substring match across directories
+harn history --json              # One raw JSON object per line
+harn history --clear             # Confirm at the terminal
+harn history --clear --yes       # Skip confirmation, including in scripts
+```
+
+Text rows show UTC time, a session ID prefix when available, and the first line of the prompt. Use `harn -r <session>` to resume.
 
 ## Models and subscriptions
 
@@ -263,7 +296,7 @@ Each import enables commands under harn’s trust policy independently of upstre
 | --- | --- | --- |
 | `SessionStart` | `startup`, `resume`, `clear`, `compact` | Add context or stop before the request. |
 | `UserPromptSubmit` | All submissions | Block before persistence, add context, or replace the prompt with native `updatedPrompt`. |
-| `PreToolUse` | Projected tool name | Deny, allow, add context or replace the argument object. An `ask` requires single-call approval. |
+| `PreToolUse` | Projected tool name | Deny, allow, add context or replace the argument object. An `ask` requests single-call approval (see Permissions). |
 | `PostToolUse` | Projected tool name | Screen successful and failed results before JSON output, persistence and the next request. |
 | `Stop` | All completed turns | Request one continuation per submission. |
 | `PreCompact` | `manual` | Veto compaction or supply summary instructions. Codex uses `continue:false` to veto. |
@@ -305,7 +338,10 @@ Native tools run automatically by default. To require approval or block a call, 
 
 A bare tool name matches every call to that tool. `Write` covers file creation and replacement. `Edit` covers writes and edits, including batch edits. `MultiEdit` selects batch edits. File patterns match the whole path, case-sensitively. A single `*` stays within a component, and a `**` component spans zero or more directories. Relative paths and `./` start at the tool’s working directory, `~/` at the user’s home, `/` at the settings root (the project root or `$HARN_HOME`), and `//` at the filesystem root. Checks cover both the lexical path and the resolved destination, including the parent of a new file. File rules govern the native file tools. Bash processes have the filesystem access granted by the OS sandbox.
 
-Bash rules match literal argument sequences. A trailing ` *` or `:*` also matches additional whole arguments. For example, `git push:*` matches `git push origin main` and leaves `git pushx` unmatched. Quoting preserves argument boundaries. Ordinary leading environment assignments are skipped. With Bash rules active, pipelines and command lists require approval if none of their components is denied. Expansions, redirections, shell wrappers and assignments that change command resolution also require approval, or are denied when a scoped deny cannot be ruled out.
+Bash rules match literal argument sequences. A trailing ` *` or `:*` also matches additional whole arguments. For example, `git push:*` matches `git push origin main` and leaves `git pushx` unmatched. Quoting preserves argument boundaries. Ordinary leading environment assignments are skipped. Bash rules are best-effort guard rails on command text. Use `--sandbox` for an OS-enforced boundary. Pipelines and lists take the strictest decision from their segments. For wrappers, substitutions and other unclassified syntax, harn checks for consecutive literal tokens anywhere in the text. A parsed Bash call can satisfy a hook’s approval request when every segment has an explicit allow, on both the original and effective call.
+
+With `Bash(rm:*)` in deny, `cd src && rm -rf build` is denied and `seq 1 9 | tail -1` runs. With `Bash(git push:*)` in ask, `bash -c "git push"` asks for approval.
+
 
 In a terminal REPL, a rule or hook can request approval for one call. harn shows the tool, a safe summary and the reason on the controlling terminal and fires the `permission_prompt` Notification hook. Enter or EOF declines. A one-shot, piped REPL or library client without an approval callback stops the turn with a tool error. The CLI exits nonzero. JSON mode emits `permission_required` and a final error result. Library clients can set `agent.approval = Some(Box::new(callback))`. The callback receives an `&ApprovalRequest` and returns a boolean for that call.
 

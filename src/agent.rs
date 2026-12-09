@@ -26,6 +26,7 @@ pub struct Agent {
     pub backend: Backend,
     pub session_id: String,
     pub session: Option<Session>,
+    pub history: Option<crate::history::History>,
     pub model: ModelRef,
     pub tools: Vec<Box<dyn Tool>>,
     pub system: String,
@@ -247,6 +248,7 @@ impl Agent {
             backend,
             session_id,
             session: None,
+            history: None,
             model,
             tools,
             system: context::system_prompt(&cwd),
@@ -287,16 +289,38 @@ impl Agent {
         Ok(())
     }
 
+    fn record_prompt(&self, text: &str) -> Result<(), ProviderError> {
+        if let Some(history) = &self.history {
+            history
+                .record(
+                    &self.cwd,
+                    self.session.as_ref().map(|s| s.header.id.as_str()),
+                    self.model.to_string(),
+                    text,
+                )
+                .map_err(|e| ProviderError::new(format!("could not save prompt history: {e}")))?;
+        }
+        Ok(())
+    }
+
     pub fn prompt(
         &mut self,
         text: impl Into<String>,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
         self.flush_pending_results()?;
+        let text = text.into();
         let text = if matches!(self.backend, Backend::Native(_)) {
-            self.screen_prompt(text.into(), on)?
+            self.screen_prompt(text, on)?
         } else {
-            text.into()
+            // One-shot Claude CLI calls also accept slash commands directly.
+            let name = text
+                .split_once(char::is_whitespace)
+                .map_or(text.as_str(), |(name, _)| name);
+            if !crate::customization::is_builtin(name) {
+                self.record_prompt(&text)?;
+            }
+            text
         };
         push(
             &mut self.messages,

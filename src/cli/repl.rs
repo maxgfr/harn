@@ -1,10 +1,15 @@
-use super::{App, args::Result, list_sessions};
+use super::{
+    App,
+    args::Result,
+    editor::{Input, Tty},
+    history, list_sessions,
+};
 use harn::{
     auth::{self, Store},
     tools,
 };
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
     sync::atomic::Ordering,
 };
@@ -15,12 +20,16 @@ const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
 /sessions              List sessions for this directory
+/history [QUERY]       List recent prompts in this directory
 /compact [focus]       Summarize earlier context without tools
 /tools                 Show selected tools
 /help                  Show commands
 /quit                  Exit (or Ctrl-D)
 End a line with \\ to continue onto the next line.
-Ctrl-C cancels a turn; twice within two seconds at the prompt exits.";
+Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
+Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
+Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
+Ctrl-C clears input or cancels a running turn. Twice within two seconds at the prompt exits.";
 
 pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
     let (name, arg) = text
@@ -70,6 +79,13 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         }
         "/new" => app.new_session()?,
         "/sessions" => list_sessions(&app.opts.cwd, true)?,
+        "/history" => history::Options::default().list(
+            &harn::history::History::new(harn::config::harn_home()?),
+            &app.opts.cwd,
+            arg,
+            false,
+            io::stderr().lock(),
+        )?,
         "/compact" => {
             *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;
         }
@@ -101,11 +117,17 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
     Ok(true)
 }
 
-pub fn run(app: &mut App) -> Result<ExitCode> {
-    let mut stdin = io::stdin().lock();
+pub(super) fn use_editor() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+fn plain_prompt(
+    app: &App,
+    stdin: &mut impl BufRead,
+    interrupts: &mut usize,
+    failed: &mut bool,
+) -> Result<Option<String>> {
     let mut pending = String::new();
-    let mut failed = false;
-    let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
     loop {
         eprint!("{}", if pending.is_empty() { "› " } else { "… " });
         io::stderr().flush()?;
@@ -119,16 +141,16 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             Err(e) => return Err(e.into()),
         };
         let now = app.signals.prompt_interrupts.load(Ordering::SeqCst);
-        if now != interrupts {
+        if now != *interrupts {
             pending.clear();
-            interrupts = now;
+            *interrupts = now;
         }
         if n == 0 {
             if !pending.is_empty() {
                 eprintln!("harn: incomplete multiline prompt at end of input");
-                failed = true;
+                *failed = true;
             }
-            break;
+            return Ok(None);
         }
         *app.signals.last_idle.lock().unwrap() = None;
         let line = line.trim_end_matches(['\r', '\n']);
@@ -138,7 +160,33 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             continue;
         }
         pending.push_str(line);
-        let text = std::mem::take(&mut pending);
+        return Ok(Some(pending));
+    }
+}
+
+pub fn run(app: &mut App) -> Result<ExitCode> {
+    let mut tty = use_editor()
+        .then(|| Tty::new(app.signals.clone()))
+        .transpose()?;
+    let mut stdin = io::stdin().lock();
+    let mut failed = false;
+    let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
+    loop {
+        let text = if let Some(tty) = &mut tty {
+            let history = match &app.history {
+                Some(store) => store.recall(&app.opts.cwd)?,
+                None => Vec::new(),
+            };
+            match tty.prompt(history)? {
+                Input::Submit(text) => text,
+                Input::Eof => break,
+                Input::Interrupted => return Ok(ExitCode::from(130)),
+            }
+        } else if let Some(text) = plain_prompt(app, &mut stdin, &mut interrupts, &mut failed)? {
+            text
+        } else {
+            break;
+        };
         if text.trim().is_empty() {
             continue;
         }

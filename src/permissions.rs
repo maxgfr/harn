@@ -43,6 +43,7 @@ enum Pattern {
 #[derive(Default)]
 pub(crate) struct Check {
     pub decision: Decision,
+    pub bash_preapproved: bool,
     pub target: Option<PathBuf>,
 }
 
@@ -276,11 +277,11 @@ impl Rule {
             Some(s) if tool == "Bash" => {
                 let base = s.strip_suffix(":*").or_else(|| s.strip_suffix(" *"));
                 let cmds = words(base.unwrap_or(s), true)?;
-                if cmds.len() != 1 || cmds[0][0].is_empty() || cmds[0][0].contains('=') {
+                if cmds.len() != 1 || cmds[0].argv[0].is_empty() || cmds[0].argv[0].contains('=') {
                     return Err("expected a literal command or command prefix".into());
                 }
                 Pattern::Bash {
-                    argv: cmds.into_iter().next().unwrap(),
+                    argv: cmds.into_iter().next().unwrap().argv,
                     prefix: base.is_some(),
                 }
             }
@@ -298,26 +299,46 @@ impl Rule {
     }
 }
 
-fn bash_decision<'a>(rules: impl Iterator<Item = &'a Rule> + Clone, command: &str) -> Decision {
-    let unknown = || {
-        if rules.clone().any(|r| r.decision == Decision::Deny) {
-            Decision::Deny
-        } else {
-            Decision::Ask
-        }
-    };
+fn unclassified<'a>(rules: impl Iterator<Item = &'a Rule>, raw: &str) -> Decision {
+    let literal = raw.replace(['\'', '"'], "");
+    let tokens: Vec<_> = literal
+        .split(|c: char| c.is_whitespace() || "|&;<>()`".contains(c))
+        .filter(|s| !s.is_empty())
+        .collect();
+    rules
+        .filter(|r| {
+            r.decision != Decision::Allow
+                && match &r.pattern {
+                    Pattern::All => true,
+                    Pattern::Bash { argv, .. } => {
+                        tokens.windows(argv.len()).any(|words| words == argv)
+                    }
+                    Pattern::File { .. } => false,
+                }
+        })
+        .map(|r| r.decision)
+        .max()
+        .unwrap_or_default()
+}
+
+fn bash_decision<'a>(rules: impl Iterator<Item = &'a Rule> + Clone, command: &str) -> Check {
     let Ok(commands) = words(command, true) else {
-        return unknown();
-    };
-    let mut decision = if commands.len() > 1 {
-        Decision::Ask
-    } else {
-        Decision::Allow
-    };
-    for words in &commands {
-        let Some(command) = simple(words) else {
-            return unknown();
+        return Check {
+            decision: unclassified(rules, command),
+            ..Check::default()
         };
+    };
+    let mut check = Check {
+        bash_preapproved: true,
+        ..Check::default()
+    };
+    for segment in commands {
+        let Some(command) = simple(&segment.argv) else {
+            check.bash_preapproved = false;
+            check.decision = check.decision.max(unclassified(rules.clone(), segment.raw));
+            continue;
+        };
+        let mut allowed = false;
         for rule in rules.clone() {
             let matched = match &rule.pattern {
                 Pattern::All => true,
@@ -329,11 +350,13 @@ fn bash_decision<'a>(rules: impl Iterator<Item = &'a Rule> + Clone, command: &st
                 Pattern::File { .. } => false,
             };
             if matched {
-                decision = decision.max(rule.decision);
+                allowed |= rule.decision == Decision::Allow;
+                check.decision = check.decision.max(rule.decision);
             }
         }
+        check.bash_preapproved &= allowed;
     }
-    decision
+    check
 }
 
 impl Rules {
@@ -369,10 +392,10 @@ impl Rules {
             return Ok(Check::default());
         }
         if call.name == "bash" {
-            return Ok(Check {
-                decision: bash_decision(rules, call.native["command"].as_str().unwrap()),
-                target: None,
-            });
+            return Ok(bash_decision(
+                rules,
+                call.native["command"].as_str().unwrap(),
+            ));
         }
         let mut decision = Decision::Allow;
         let path = ctx
@@ -409,6 +432,7 @@ impl Rules {
         Ok(Check {
             decision,
             target: Some(resolved),
+            ..Check::default()
         })
     }
 }
@@ -475,25 +499,67 @@ mod tests {
             ("git pushx origin", Allow),
             ("LC_ALL=C git 'push' origin main", Deny),
             ("LC_ALL='C' git status", Allow),
-            ("'FOO=val' git status", Deny),
-            (r"FOO\=val git status", Deny),
+            ("'FOO=val' git status", Allow),
+            (r"FOO\=val git status", Allow),
             ("echo two words", Allow),
             ("echo \"two words\"", Deny),
             ("echo 'a && b'", Allow),
             ("echo x | git push origin main", Deny),
-            ("echo x && echo y", Ask),
-            ("bash -c 'anything'", Deny),
-            ("PATH=/bin git status", Deny),
-            ("cat < input", Deny),
-            ("echo $(date)", Deny),
+            ("echo x && echo y", Allow),
+            ("bash -c 'anything'", Allow),
+            ("PATH=/bin git status", Allow),
+            ("cat < input", Allow),
+            ("echo $(date)", Allow),
         ] {
             assert_eq!(check(&mixed, command), want, "{command}");
         }
         let ask = rules(&[(Ask, "Bash(npm run test *)")], d.path());
         assert_eq!(check(&ask, "npm run test"), Ask);
         assert_eq!(check(&ask, "npm run tests"), Allow);
-        assert_eq!(check(&ask, "sh -c 'echo ok'"), Ask);
+        assert_eq!(check(&ask, "sh -c 'echo ok'"), Allow);
         assert_eq!(check(&Rules::default(), "sh -c 'echo ok'"), Allow);
+    }
+
+    #[test]
+    fn bash_guard_rails_only_restrict_matching_text() {
+        use Decision::*;
+        let rules = rules(
+            &[
+                (Deny, "Bash(rm:*)"),
+                (Ask, "Bash(git push:*)"),
+                (Allow, "Bash(seq:*)"),
+                (Allow, "Bash(tail:*)"),
+            ],
+            Path::new("/"),
+        );
+        for (command, decision, approved) in [
+            ("seq 1 60000 | tail -1", Allow, true),
+            ("seq 1 9 | cat", Allow, false),
+            ("cd src && cargo test", Allow, false),
+            ("./gradlew test", Allow, false),
+            ("find . -name x", Allow, false),
+            ("python -c 'print(1)'", Allow, false),
+            ("cd src && rm -rf build", Deny, false),
+            ("bash -c \"git push\"", Ask, false),
+            ("sh -c 'git push && rm f'", Deny, false),
+            ("echo $(git push)", Ask, false),
+            ("echo $(date) && rm build", Deny, false),
+            ("bash -c 'git remote push'", Allow, false),
+            ("cd src && echo rm", Allow, false),
+        ] {
+            let check = bash_decision(rules.0.iter(), command);
+            assert_eq!(
+                (check.decision, check.bash_preapproved),
+                (decision, approved),
+                "{command}"
+            );
+        }
+        for decision in [Ask, Deny, Allow] {
+            let bare = Rule::new("Bash", Path::new("/"), decision).unwrap();
+            let check = bash_decision([&bare].into_iter(), "echo $(date)");
+            assert_eq!(check.decision, decision);
+            assert!(!check.bash_preapproved);
+        }
     }
 
     #[test]

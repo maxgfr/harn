@@ -1,5 +1,5 @@
 use super::{Tool, ToolCtx, ToolOutput, arg, kill_group, number, spec};
-use crate::provider::ToolSpec;
+use crate::{config::LockedFile, provider::ToolSpec};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -209,7 +209,7 @@ const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
 
 // Reserve space under a directory lock. An active writer counts as a full call
 // until it closes its locked file, including when a process exits unexpectedly.
-fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<(File, u64)> {
+fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<(LockedFile, u64)> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("invalid spool path"))?;
@@ -279,7 +279,7 @@ fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<
         Mode::from_bits_truncate(0o600),
     )?);
     file.lock()?;
-    Ok((file, limit))
+    Ok((LockedFile(file), limit))
 }
 
 fn capture(
@@ -324,7 +324,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         (Some(file), limit)
     };
     let sink: &mut dyn Write = match spool.as_mut() {
-        Some(file) => file,
+        Some(file) => &mut file.0,
         None => &mut private,
     };
     let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
@@ -397,7 +397,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     }
     let elapsed = start.elapsed();
     let mut content = if let Some(mut file) = spool {
-        preview(&mut file, &path).map_err(|e| e.to_string())?
+        preview(&mut file.0, &path).map_err(|e| e.to_string())?
     } else {
         String::from_utf8_lossy(&private).into_owned()
     };

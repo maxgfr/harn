@@ -85,28 +85,25 @@ impl Agent {
 
     pub(super) fn screen_prompt(
         &mut self,
-        text: String,
+        typed: String,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<String, ProviderError> {
         self.begin_native(on)?;
-        let text = self
+        let expanded = self
             .hooks
             .customization
-            .expand(text)
+            .expand(&typed)
             .map_err(ProviderError::new)?;
         let vote = self.hook(
             HookEvent::UserPromptSubmit,
-            json!({"prompt":text}),
+            json!({"prompt":expanded.as_ref().unwrap_or(&typed)}),
             None,
             on,
         )?;
         vote.require_accept()?;
-        let mut text = vote
-            .rewrite
-            .as_ref()
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or(text);
+        let rewrite = vote.rewrite.as_ref().and_then(Value::as_str);
+        self.record_prompt(rewrite.unwrap_or(&typed))?;
+        let mut text = rewrite.map(str::to_owned).or(expanded).unwrap_or(typed);
         if !self.start_context.is_empty() {
             text.push_str(&std::mem::take(&mut self.start_context));
         }
@@ -234,7 +231,8 @@ impl Agent {
         if decision == Decision::Deny {
             return Ok(ToolOutput::error("denied by permission rule"));
         }
-        if decision == Decision::Ask || pre.ask.is_some() {
+        let preapproved = checked.bash_preapproved && final_check.bash_preapproved;
+        if decision == Decision::Ask || (pre.ask.is_some() && !preapproved) {
             let key = if name == "bash" { "command" } else { "path" };
             let original_summary = preview_line(args[key].as_str().unwrap_or(name));
             let same_target = effective[key] == args[key]

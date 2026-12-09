@@ -1,5 +1,6 @@
 //! Append-only local conversation transcripts. A newline commits each record.
 mod discovery;
+use crate::config::LockedFile;
 use crate::{
     config::{harn_home, private_dir, private_file},
     message::{Block, Message, Role},
@@ -45,17 +46,6 @@ enum Entry {
     ToolStarted {
         id: String,
     },
-}
-
-#[derive(Debug)]
-struct LockedFile(File);
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        // A concurrent fork can briefly inherit the open file description.
-        // Release the lease here even if that child has not reached exec yet.
-        let _ = self.0.unlock();
-    }
 }
 
 #[derive(Debug)]

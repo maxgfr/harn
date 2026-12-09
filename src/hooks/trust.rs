@@ -223,36 +223,19 @@ fn read_store(home: &Path) -> io::Result<Grants> {
     }
 }
 
-fn locked(home: &Path, write: bool) -> io::Result<File> {
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(home.join("trust.lock"))?;
-    if write {
-        f.lock()?;
-    } else {
-        f.lock_shared()?;
-    }
-    Ok(f)
-}
-
 pub fn grants() -> io::Result<Grants> {
     let home = harn_home()?;
     if !home.join("trust.json").try_exists()? {
         return Ok(Grants::new());
     }
-    let _lock = locked(&home, false)?;
+    let _lock = crate::config::locked(&home.join("trust.lock"), false)?;
     read_store(&home)
 }
 
 pub fn update(root: &Path, fingerprint: Option<&Fingerprint>) -> io::Result<()> {
     let home = harn_home()?;
     private_dir(&home)?;
-    let _lock = locked(&home, true)?;
+    let _lock = crate::config::locked(&home.join("trust.lock"), true)?;
     let mut grants = read_store(&home)?;
     if let Some(f) = fingerprint {
         if &Snapshot::read(root)?.fingerprint != f {

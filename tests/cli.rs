@@ -161,3 +161,76 @@ fn repl_reports_incomplete_input_and_command_failures() {
         }
     }
 }
+
+#[test]
+fn history_lists_filters_limits_and_clears_across_directories() {
+    use serde_json::{Value, json};
+    use std::{fs, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().canonicalize().unwrap();
+    let other = cwd.join("other");
+    fs::create_dir(&other).unwrap();
+    let path = cwd.join("history.jsonl");
+    let entries: Vec<_> = (0..26)
+        .map(|i| {
+            json!({
+                "ts": 3600+i, "cwd": if i==24 { &other } else { &cwd },
+                "session": if i==25 { None } else { Some("abc12345") },
+                "model":"fixture/test", "text":format!("prompt {i}\nsearch {}",i%2)
+            })
+        })
+        .collect();
+    fs::write(
+        &path,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_harn"))
+            .env("HARN_HOME", &cwd)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .arg("history")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let list = |args: &[&str]| {
+        let out = call(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let default = list(&["--json"]);
+    let rows: Vec<Value> = default
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows[0], entries[5]);
+    assert_eq!(rows.last().unwrap(), &entries[25]);
+    assert!(!rows.contains(&entries[24]));
+    let matches = list(&["--all", "search 0", "-n", "2", "--json"]);
+    let rows: Vec<Value> = matches
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows, [entries[22].clone(), entries[24].clone()]);
+    let view = list(&["-n", "2"]);
+    assert_eq!(
+        view.lines().collect::<Vec<_>>(),
+        [
+            "01:00  abc12345  prompt 23",
+            "01:00  -  prompt 25",
+            "resume with: harn -r <session>"
+        ]
+    );
+    assert!(list(&["--json", "nothing"]).is_empty());
+    assert!(!call(&["--clear"]).status.success());
+    assert!(path.exists());
+    list(&["--clear", "--yes"]);
+    assert!(!path.exists());
+}

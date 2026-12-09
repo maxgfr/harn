@@ -27,8 +27,8 @@ sha2 = { version = "0.11.3", default-features = false }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ctrlc = "3.5.4"
-# Already pulled in by ctrlc; use its portable process-group signal API directly.
-nix = { version = "0.32.0", default-features = false, features = ["signal", "process", "fs", "dir"] }
+# Already pulled in by ctrlc; also used for process groups, filesystem operations and termios.
+nix = { version = "0.32.0", default-features = false, features = ["signal", "process", "fs", "dir", "term", "poll"] }
 
 # Same crypto implementation used by rustls.
 aws-lc-rs = { version = "1.19.0", default-features = false }

@@ -1,5 +1,7 @@
 mod args;
 mod doctor;
+mod editor;
+mod history;
 mod hooks;
 mod output;
 mod repl;
@@ -82,7 +84,7 @@ struct Signals {
 }
 
 impl Signals {
-    fn install(interactive: bool) -> Result<Arc<Self>> {
+    fn install(interactive: bool, editor: bool) -> Result<Arc<Self>> {
         let signals = Arc::new(Self {
             cancel: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
@@ -93,6 +95,8 @@ impl Signals {
         ctrlc::set_handler(move || {
             if !interactive || handle.active.load(Ordering::SeqCst) {
                 handle.cancel.store(true, Ordering::SeqCst);
+            } else if editor {
+                handle.prompt_interrupts.fetch_add(1, Ordering::SeqCst);
             } else {
                 let mut last = handle.last_idle.lock().unwrap();
                 if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -176,6 +180,7 @@ struct App {
     network: bool,
     pending_session: Option<Session>,
     pending_hooks: Option<harn::hooks::Hooks>,
+    history: Option<harn::history::History>,
     agent: Option<Agent>,
     signals: Arc<Signals>,
     hook_root: std::path::PathBuf,
@@ -245,6 +250,7 @@ impl App {
             if matches!(agent.backend, Backend::Native(_)) {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
             }
+            agent.history = self.history.clone();
             agent.max_turns = self.opts.max_turns;
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
                 agent.max_tokens = n.get();
@@ -419,7 +425,8 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     opts.validate()?;
-    tools::bash::cleanup_spools(&harn::config::harn_home()?.join("tmp"));
+    let home = harn::config::harn_home()?;
+    tools::bash::cleanup_spools(&home.join("tmp"));
     let command = opts.prompt.first().map(String::as_str);
     if matches!(command, Some("login" | "logout" | "models"))
         && opts.prompt.get(1).is_some_and(|s| s == "chatgpt")
@@ -455,6 +462,10 @@ pub fn run() -> Result<ExitCode> {
     }
     if opts.no_browser || opts.new_account {
         return Err("--no-browser and --new-account require harn login chatgpt".into());
+    }
+    if command == Some("history") {
+        opts.history.run(&opts.cwd, &opts.prompt[1..], opts.json)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let config = Config::load()?;
     if matches!(command, Some("hooks" | "trust")) {
@@ -526,7 +537,7 @@ pub fn run() -> Result<ExitCode> {
     let reasoning = config.resolve_reasoning(opts.reasoning.as_deref())?;
     let sandbox = SandboxMode::resolve(&opts, &config)?;
     let network = !opts.no_network && config.network.unwrap_or(true);
-    let signals = Signals::install(repl)?;
+    let signals = Signals::install(repl, repl::use_editor())?;
     let hook_root = harn::hooks::trust::project_root(&opts.cwd)?;
     let hook_source = if pending_session.is_some() {
         "resume"
@@ -541,6 +552,9 @@ pub fn run() -> Result<ExitCode> {
         interactive,
         user_hooks_only: false,
         hook_notes: vec![],
+        history: config
+            .history_enabled()
+            .then(|| harn::history::History::new(home)),
         opts,
         config,
         model,

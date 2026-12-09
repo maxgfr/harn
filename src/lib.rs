@@ -3,6 +3,7 @@ pub mod auth;
 pub mod backend;
 pub mod config;
 pub mod context;
+pub mod history;
 pub mod hooks;
 pub mod message;
 pub mod provider;

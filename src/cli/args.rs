@@ -13,8 +13,8 @@ Options:
   -m, --model MODEL           Provider/model or configured alias
   -c, --continue              Continue the latest session in this directory
   -r, --resume ID             Resume a session by ID prefix or path
-      --repl                Read interactive commands and prompts, including from stdin
-      --no-session            Do not read or save a session
+      --repl                  Read interactive commands and prompts, including from stdin
+      --no-session            Skip conversation transcripts (prompt history stays enabled)
       --json                  Emit JSONL events and a final result
   -q, --quiet                 Print final assistant text only
       --tools LIST            Native tools (default: read,write,edit,bash)
@@ -36,6 +36,9 @@ Commands:
   trust [--yes] [PATH]        Review and trust this project (--yes skips terminal confirmation)
   trust --list                Show trusted roots and their current fingerprints
   trust --revoke [PATH]       Remove a project trust grant
+  history [--all] [-n N] [--json] [QUERY]
+                              List recent prompts (default: current directory, last 20)
+  history --clear [--yes]     Delete prompt history across directories
   sessions                    List sessions for the working directory
   doctor                      Check local setup without model calls
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
@@ -63,7 +66,8 @@ Examples:
   cat task.txt | harn --json
 
 Environment:
-  HARN_HOME                   Config, credentials and sessions (default: ~/.harn)
+  HARN_HOME                   Config, credentials, sessions and history (default: ~/.harn)
+  HARN_HISTORY                Set to 0 to disable prompt recording and recall
   HARN_MODEL                  Default model (overrides config default)
   HARN_REASONING              Default reasoning (CLI > env > config)
   HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
@@ -71,13 +75,15 @@ Environment:
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
 
-With no prompt on a terminal, enter the REPL (/help for commands).
+With no prompt on a terminal, enter the REPL (/help for commands and editing keys).
+Up/Down recall prompts, Ctrl-R searches, /history lists recent prompts.
 Piped stdin is combined with prompt arguments. Ctrl-C cancels a turn.
 Claude Code manages its own tools, permissions and configuration.";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Options {
+    pub history: super::history::Options,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub tools: Option<String>,
@@ -105,6 +111,7 @@ pub struct Options {
 impl Options {
     pub fn parse() -> Result<Self> {
         let mut opts = Self {
+            history: Default::default(),
             model: None,
             reasoning: None,
             tools: None,
@@ -162,6 +169,18 @@ impl Options {
                 Long("resume") | Short('r') => opts.resume = Some(parser.value()?.string()?),
                 Long("no-session") => opts.no_session = true,
                 Long("repl") => opts.repl = true,
+                Long("all") if opts.prompt.first().is_some_and(|s| s == "history") => {
+                    opts.history.all = true
+                }
+                Long("clear") if opts.prompt.first().is_some_and(|s| s == "history") => {
+                    opts.history.clear = true
+                }
+                Long("yes") if opts.prompt.first().is_some_and(|s| s == "history") => {
+                    opts.history.yes = true
+                }
+                Short('n') if opts.prompt.first().is_some_and(|s| s == "history") => {
+                    opts.history.limit = Some(parser.value()?.parse()?)
+                }
                 Long(flag @ ("yes" | "list" | "revoke"))
                     if opts.prompt.first().is_some_and(|s| s == "trust") =>
                 {

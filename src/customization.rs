@@ -23,6 +23,7 @@ const BUILTINS: &[&str] = &[
     "/login",
     "/new",
     "/sessions",
+    "/history",
     "/compact",
     "/tools",
     "/help",
@@ -316,16 +317,16 @@ impl Customization {
         lines
     }
 
-    pub(crate) fn expand(&self, text: String) -> Result<String, String> {
-        let (name, tail) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
+    pub(crate) fn expand(&self, text: &str) -> Result<Option<String>, String> {
+        let (name, tail) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let Some(command) = self.commands.get(name) else {
-            return Ok(text);
+            return Ok(None);
         };
         let body = command
             .body
             .as_ref()
             .map_err(|e| format!("{name} unsupported: {e}"))?;
-        substitute(body, tail.trim_start())
+        substitute(body, tail.trim_start()).map(Some)
     }
 }
 
@@ -348,7 +349,7 @@ fn placeholder(s: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn substitute(mut body: &str, tail: &str) -> Result<String, String> {
-    let args = crate::words::words(tail, false)?.pop().unwrap();
+    let args = crate::words::words(tail, false)?.pop().unwrap().argv;
     let mut out = String::new();
     let mut consumed = false;
     while let Some(at) = body.find(['$', '\\']) {
@@ -419,7 +420,7 @@ mod tests {
                 .insert(Path::new("demo.md"), "demo.md".into(), text)
                 .unwrap();
             assert!(custom.help()[0].contains("unsupported"));
-            assert!(custom.expand("/demo".into()).is_err());
+            assert!(custom.expand("/demo").is_err());
         }
     }
 }
