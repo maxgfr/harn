@@ -1,6 +1,8 @@
 mod event;
 pub use event::AgentEvent;
 mod compaction;
+mod hooks;
+use crate::hooks::{Event as HookEvent, Hooks};
 mod tool_batch;
 use crate::{
     backend::Backend,
@@ -32,6 +34,12 @@ pub struct Agent {
     pub max_tokens: u32,
     pub reasoning: Option<String>,
     pub tool_ctx: ToolCtx,
+    pub hooks: Hooks,
+    pub hook_interactive: bool,
+    pub hook_source: String,
+    hook_started: bool,
+    hook_turn: String,
+    start_context: String,
     pending_results: Option<Message>,
 }
 
@@ -84,6 +92,37 @@ fn stream_with_retry(
     Ok(message)
 }
 
+fn publish_result(
+    messages: &mut Vec<Message>,
+    session: &Option<Session>,
+    pending: &mut Option<Message>,
+    id: &str,
+    output: Option<ToolOutput>,
+    on: &mut dyn FnMut(AgentEvent),
+) -> Result<(), ProviderError> {
+    let started = output.is_some();
+    let output = output.unwrap_or_else(|| ToolOutput::error("cancelled"));
+    let end = started.then(|| AgentEvent::ToolEnd {
+        id: id.into(),
+        output: output.content.clone(),
+        is_error: output.is_error,
+    });
+    let saved = store_results(
+        messages,
+        session,
+        pending,
+        vec![Block::ToolResult {
+            call_id: id.into(),
+            content: output.content,
+            is_error: output.is_error,
+        }],
+    );
+    if let Some(end) = end {
+        on(end);
+    }
+    saved
+}
+
 fn storage_error(e: std::io::Error) -> ProviderError {
     ProviderError::new(format!("could not persist session: {e}"))
 }
@@ -124,6 +163,10 @@ impl Agent {
     pub fn attach_session(&mut self, mut session: Session) -> Result<(), ProviderError> {
         session.claim().map_err(storage_error)?;
         let (_, messages, model, claude_id) = session.load().map_err(storage_error)?;
+        self.end_hooks("resume", &mut |_| {});
+        if !messages.is_empty() {
+            self.hook_source = "resume".into();
+        }
         self.session_id = session.header.id.clone();
         self.messages = messages;
         if self.model != model {
@@ -157,6 +200,11 @@ impl Agent {
             self.max_tokens = p.default_max_tokens();
             self.tool_ctx.credential_vars = p.credential_vars().to_vec();
         }
+        if matches!(backend, Backend::ClaudeCode(_)) {
+            self.end_hooks("other", &mut |_| {});
+        } else if matches!(self.backend, Backend::ClaudeCode(_)) {
+            self.hook_source = "resume".into();
+        }
         self.model = model;
         self.backend = backend;
         Ok(())
@@ -177,6 +225,7 @@ impl Agent {
         tools: Vec<Box<dyn Tool>>,
         cwd: PathBuf,
     ) -> Self {
+        let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
         let max_tokens = match &backend {
             Backend::Native(p) => p.default_max_tokens(),
             _ => 8192,
@@ -205,6 +254,12 @@ impl Agent {
             cancel,
             max_tokens,
             reasoning: None,
+            hooks: Hooks::default(),
+            hook_interactive: false,
+            hook_source: "startup".into(),
+            hook_started: false,
+            hook_turn: String::new(),
+            start_context: String::new(),
             pending_results: None,
         }
     }
@@ -234,7 +289,11 @@ impl Agent {
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
         self.flush_pending_results()?;
-        let text = text.into();
+        let text = if matches!(self.backend, Backend::Native(_)) {
+            self.screen_prompt(text.into(), on)?
+        } else {
+            text.into()
+        };
         push(
             &mut self.messages,
             &self.session,
@@ -243,8 +302,8 @@ impl Agent {
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let provider = match &mut self.backend {
-            Backend::Native(provider) => provider,
+        match &mut self.backend {
+            Backend::Native(_) => {}
             Backend::ClaudeCode(backend) => {
                 let previous = backend.session_id.clone();
                 let prompt = if previous.is_none() && self.messages.len() > 1 {
@@ -304,6 +363,7 @@ impl Agent {
         self.tool_ctx.cwd = self.cwd.clone();
         self.tool_ctx.cancel = self.cancel.clone();
         let mut cumulative = Usage::default();
+        let mut stop_active = false;
         let mut continuations = 0;
         let mut truncated_turns = 0;
         let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
@@ -332,6 +392,12 @@ impl Agent {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            self.hooks
+                .check_trust()
+                .map_err(|e| ProviderError::new(e.to_string()))?;
+            let Backend::Native(provider) = &self.backend else {
+                unreachable!()
+            };
             let native_filter = provider.filters_history();
             req.messages = if native_filter {
                 std::mem::take(&mut self.messages)
@@ -478,9 +544,43 @@ impl Agent {
                         "answer incomplete after two output-limit continuations",
                     ));
                 }
+                if let Some(text) = self.stop_hook(stop_active, on)? {
+                    stop_active = true;
+                    push(
+                        &mut self.messages,
+                        &self.session,
+                        Message::text(Role::User, text),
+                    )?;
+                    continue;
+                }
                 return Ok(());
             }
             continuations = 0;
+            if self.hooks.has(HookEvent::PreToolUse) || self.hooks.has(HookEvent::PostToolUse) {
+                let mut halt = None;
+                for call in &calls {
+                    let started = halt.is_none() && !self.cancel.load(Ordering::Acquire);
+                    let output = started.then(|| {
+                        self.hooked_call(call, indices.get(&call.1).copied(), &mut halt, on)
+                            .unwrap_or_else(|e| {
+                                halt = Some(e);
+                                ToolOutput::error("tool result withheld by hook")
+                            })
+                    });
+                    publish_result(
+                        &mut self.messages,
+                        &self.session,
+                        &mut self.pending_results,
+                        &call.0,
+                        output,
+                        on,
+                    )?;
+                }
+                if let Some(e) = halt {
+                    return Err(e);
+                }
+                continue;
+            }
             let read = indices
                 .get("read")
                 .filter(|_| calls.len() > 1 && calls.iter().all(|(_, name, _)| name == "read"))
@@ -496,27 +596,14 @@ impl Agent {
                     on,
                 )?;
                 for ((id, _, _), output) in batch.iter().zip(outputs) {
-                    let started = output.is_some();
-                    let output = output.unwrap_or_else(|| ToolOutput::error("cancelled"));
-                    let end = started.then(|| AgentEvent::ToolEnd {
-                        id: id.clone(),
-                        output: output.content.clone(),
-                        is_error: output.is_error,
-                    });
-                    let saved = store_results(
+                    publish_result(
                         &mut self.messages,
                         &self.session,
                         &mut self.pending_results,
-                        vec![Block::ToolResult {
-                            call_id: id.clone(),
-                            content: output.content,
-                            is_error: output.is_error,
-                        }],
-                    );
-                    if let Some(end) = end {
-                        on(end);
-                    }
-                    saved?;
+                        id,
+                        output,
+                        on,
+                    )?;
                 }
             }
             if self.cancel.load(Ordering::Relaxed) {

@@ -1,4 +1,4 @@
-use super::{Tool, ToolCtx, ToolOutput, arg, number, output, spec};
+use super::{Tool, ToolCtx, ToolOutput, arg, number, spec};
 use crate::provider::ToolSpec;
 use serde_json::{Value, json};
 use std::{
@@ -25,79 +25,101 @@ impl Tool for Read {
     }
 
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
-        output((|| {
-            let path = ctx.resolve(arg(args, "path")?)?;
-            let offset = number(args, "offset", 1)?.max(1);
-            let limit = number(args, "limit", 2000)?.clamp(1, 2000);
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(path)
-                .map_err(|e| e.to_string())?;
-            if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-                return Err("read requires a regular file".into());
-            }
-            const SCAN: u64 = 32 * 1024 * 1024;
-            let mut reader = BufReader::new(file.take(SCAN));
-            let mut result = String::new();
-            let mut truncated_lines = false;
-            let mut n = 1;
-            while !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
-                if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err("read cancelled".into());
-                }
-                if n >= offset && (n - offset >= limit || result.len() >= 128 * 1024) {
-                    let _ = writeln!(result, "[More lines available; continue with offset {n}]");
-                    break;
-                }
-                let mut prefix = vec![];
-                let mut overflow = false;
-                loop {
-                    let buf = reader.fill_buf().map_err(|e| e.to_string())?;
-                    if buf.is_empty() {
-                        break;
-                    }
-                    let newline = buf.iter().position(|&b| b == b'\n');
-                    let len = newline.unwrap_or(buf.len());
-                    if n >= offset {
-                        let take = len.min(8004 - prefix.len());
-                        prefix.extend_from_slice(&buf[..take]);
-                        overflow |= take < len;
-                    }
-                    reader.consume(len + usize::from(newline.is_some()));
-                    if newline.is_some() {
-                        break;
-                    }
-                }
-                if n >= offset {
-                    let text = match std::str::from_utf8(&prefix) {
-                        Ok(s) => s,
-                        Err(e) if overflow && e.error_len().is_none() => {
-                            std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap()
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    }
-                    .trim_end_matches('\r');
-                    let short: String = text.chars().take(2000).collect();
-                    let truncated = overflow || short.len() < text.len();
-                    truncated_lines |= truncated;
-                    let _ = writeln!(
-                        result,
-                        "{n:6}\t{short}{}",
-                        if truncated { "…[line truncated]" } else { "" }
-                    );
-                }
-                n += 1;
-            }
-            if reader.get_ref().limit() == 0 {
-                result.push_str("[File scan limit reached at 32 MiB.]\n");
-            }
-            if truncated_lines {
-                result.push_str("[Long lines truncated at 2000 characters; use bash to inspect remaining text.]\n");
-            }
-            Ok(result)
-        })())
+        read(args, ctx).unwrap_or_else(ToolOutput::error)
     }
+}
+
+fn read(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    let path = ctx.resolve(arg(args, "path")?)?;
+    let offset = number(args, "offset", 1)?.max(1);
+    let limit = number(args, "limit", 2000)?.clamp(1, 2000);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("read requires a regular file".into());
+    }
+    const SCAN: u64 = 32 * 1024 * 1024;
+    let mut reader = BufReader::new(file.take(SCAN));
+    let mut result = String::new();
+    let mut suffix = String::new();
+    let mut count = 0u64;
+    let mut truncated_lines = false;
+    let mut lines = Vec::new();
+    let mut n = 1;
+    while !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+        if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("read cancelled".into());
+        }
+        if n >= offset && (n - offset >= limit || result.len() >= 128 * 1024) {
+            let _ = writeln!(suffix, "[More lines available; continue with offset {n}]");
+            break;
+        }
+        let mut prefix = vec![];
+        let mut overflow = false;
+        loop {
+            let buf = reader.fill_buf().map_err(|e| e.to_string())?;
+            if buf.is_empty() {
+                break;
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let len = newline.unwrap_or(buf.len());
+            if n >= offset {
+                let take = len.min(8004 - prefix.len());
+                prefix.extend_from_slice(&buf[..take]);
+                overflow |= take < len;
+            }
+            reader.consume(len + usize::from(newline.is_some()));
+            if newline.is_some() {
+                break;
+            }
+        }
+        if n >= offset {
+            let text = match std::str::from_utf8(&prefix) {
+                Ok(s) => s,
+                Err(e) if overflow && e.error_len().is_none() => {
+                    std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap()
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            .trim_end_matches('\r');
+            let short: String = text.chars().take(2000).collect();
+            let truncated = overflow || short.len() < text.len();
+            if ctx.screen_output {
+                lines.push(short.clone());
+            }
+            truncated_lines |= truncated;
+            count += 1;
+            let _ = writeln!(
+                result,
+                "{n:6}\t{short}{}",
+                if truncated { "…[line truncated]" } else { "" }
+            );
+        }
+        n += 1;
+    }
+    if reader.get_ref().limit() == 0 {
+        suffix.push_str("[File scan limit reached at 32 MiB.]\n");
+    }
+    if truncated_lines {
+        suffix.push_str(
+            "[Long lines truncated at 2000 characters; use bash to inspect remaining text.]\n",
+        );
+    }
+    let total_known = reader.get_ref().limit() != 0 && !suffix.starts_with("[More lines");
+    result.push_str(&suffix);
+    let mut out = ToolOutput::ok(result);
+    if ctx.screen_output {
+        let mut file =
+            json!({"filePath":path,"content":lines.join("\n"),"startLine":offset,"numLines":count});
+        if total_known {
+            file["totalLines"] = json!(n - 1);
+        }
+        out.metadata = Some(json!({"file":file,"notices":suffix}));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

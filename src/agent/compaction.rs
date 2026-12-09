@@ -11,6 +11,12 @@ impl Agent {
         if self.messages.is_empty() {
             return Ok(());
         }
+        let focus = if matches!(self.backend, Backend::Native(_)) {
+            self.begin_native(on)?;
+            self.precompact(focus, on)?
+        } else {
+            focus.into()
+        };
         let instruction = format!(
             "Summarize the earlier conversation into a concise handoff note. Include goals, decisions, progress, files, and remaining work. Do not perform tasks or use tools. Focus: {focus}"
         );
@@ -101,6 +107,11 @@ impl Agent {
             .filter(|n| *n > 0)
             .unwrap_or_else(|| summary.len().div_ceil(4) as u64);
         on(AgentEvent::Compacted { messages, tokens });
+        if matches!(self.backend, Backend::Native(_)) {
+            self.hook_started = false;
+            self.hook_source = "compact".into();
+            self.start_hooks(on)?;
+        }
         Ok(())
     }
 }

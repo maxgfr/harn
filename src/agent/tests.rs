@@ -618,3 +618,32 @@ fn mixed_read_and_bash_turn_is_entirely_sequential() {
         ]
     );
 }
+
+#[test]
+fn notification_from_library_uses_permission_payload() {
+    use crate::hooks::{Event as HookEvent, HookGroup, HookHandler, Hooks};
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir, vec![assistant(StopReason::Stop, vec![])]);
+    let observer = HookGroup {
+        matcher: Some("permission_prompt".into()),
+        hooks: vec![HookHandler::Command {
+            command: "cat > notice; echo '{\"continue\":false}'".into(),
+            timeout: None,
+            status_message: None,
+            on_failure: None,
+        }],
+    };
+    agent.hooks = Hooks::from_groups(dir.path(), [(HookEvent::Notification, observer)]).unwrap();
+    agent.hook_interactive = true;
+    agent.prompt("hello", &mut |_| {}).unwrap();
+    agent
+        .permission_notification("Approve this call?", &mut |_| {})
+        .unwrap();
+    let notice: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("notice")).unwrap()).unwrap();
+    assert_eq!(notice["session_id"], agent.session_id);
+    assert_eq!(notice["notification_type"], "permission_prompt");
+    assert_eq!(notice["permission_mode"], "default");
+    assert_eq!(notice["title"], "harn");
+    assert_eq!(notice["message"], "Approve this call?");
+}

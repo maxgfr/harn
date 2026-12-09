@@ -22,6 +22,8 @@ pub(crate) fn private_file(file: &fs::File) -> io::Result<()> {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub hooks: crate::hooks::HookConfig,
+    pub hooks_import: Vec<crate::hooks::Import>,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub aliases: BTreeMap<String, String>,
     pub default_model: Option<String>,
@@ -89,7 +91,7 @@ impl Config {
     }
 
     pub fn load() -> io::Result<Self> {
-        match fs::read(harn_home()?.join("config.json")) {
+        match crate::hooks::read_config(&harn_home()?.join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),

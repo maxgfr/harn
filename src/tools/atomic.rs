@@ -19,7 +19,7 @@ pub(super) fn read_text(path: &Path) -> io::Result<String> {
 }
 
 /// Replace a directory entry only after the complete new contents are durable.
-pub(super) fn replace(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<bool> {
     let path = match path.symlink_metadata() {
         Ok(meta) if meta.is_symlink() => path.canonicalize()?,
         Ok(_) => path.to_owned(),
@@ -52,6 +52,7 @@ pub(super) fn replace(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io:
         }))
         .tempfile_in(parent)?;
     temp.write_all(bytes)?;
+    let created = existing.is_none();
     if let Some(meta) = existing {
         let staged = temp.as_file().metadata()?;
         if staged.uid() != meta.uid() || staged.gid() != meta.gid() {
@@ -68,7 +69,8 @@ pub(super) fn replace(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io:
         return Err(io::Error::other("file changed since it was read"));
     }
     temp.persist(&path)?;
-    dir.sync_all()
+    dir.sync_all()?;
+    Ok(created)
 }
 
 #[cfg(test)]

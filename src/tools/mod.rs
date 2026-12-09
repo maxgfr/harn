@@ -38,6 +38,9 @@ pub trait Tool {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Optional execution facts used to construct the hook-facing result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
 }
 
 impl ToolOutput {
@@ -45,12 +48,14 @@ impl ToolOutput {
         Self {
             content: content.into(),
             is_error: false,
+            metadata: None,
         }
     }
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: format!("[harn] {}", content.into()),
             is_error: true,
+            metadata: None,
         }
     }
 }
@@ -62,6 +67,7 @@ pub struct ToolCtx {
     pub filter_env: bool,
     pub sandbox: Option<crate::sandbox::Policy>,
     pub credential_vars: Vec<String>,
+    pub(crate) screen_output: bool,
     counter: AtomicU64,
 }
 
@@ -77,6 +83,7 @@ impl ToolCtx {
             filter_env: true,
             sandbox: None,
             credential_vars: vec![],
+            screen_output: false,
             counter: AtomicU64::new(0),
         }
     }

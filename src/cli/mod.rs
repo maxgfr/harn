@@ -1,5 +1,6 @@
 mod args;
 mod doctor;
+mod hooks;
 mod output;
 mod repl;
 
@@ -176,10 +177,44 @@ struct App {
     pending_session: Option<Session>,
     agent: Option<Agent>,
     signals: Arc<Signals>,
+    hook_root: std::path::PathBuf,
+    hook_source: String,
+    hook_notes: Vec<String>,
+    user_hooks_only: bool,
+    interactive: bool,
 }
 
 impl App {
     fn ensure_agent(&mut self) -> Result<&mut Agent> {
+        let reload = self.model.provider != "claude-code"
+            && match &self.agent {
+                Some(agent) if self.user_hooks_only => agent.hooks.root.as_os_str().is_empty(),
+                Some(agent) => agent.hooks.needs_reload()?,
+                None => true,
+            };
+        let hooks = if reload {
+            let set = hooks::activate(
+                &self.config,
+                &self.hook_root,
+                self.interactive,
+                &mut self.user_hooks_only,
+            )?;
+            let mut notes = set.diagnostics.clone();
+            if set.trust_state == "untrusted"
+                && harn::hooks::trust::has_customizations(&self.hook_root)
+            {
+                notes.push(format!("[harn] project hooks/config in {} are not trusted; run harn trust to enable them",self.hook_root.display()));
+            }
+            for note in notes {
+                if !self.hook_notes.contains(&note) {
+                    output::status(&note)?;
+                    self.hook_notes.push(note);
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
         if self.agent.is_none() {
             let backend = make_backend(&self.model, &self.config, &self.opts)?;
             let tools = match &self.opts.tools {
@@ -195,6 +230,8 @@ impl App {
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
                 agent.max_tokens = n.get();
             }
+            agent.hook_interactive = self.interactive;
+            agent.hook_source = self.hook_source.clone();
             agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
             if !self.opts.no_session {
@@ -207,7 +244,11 @@ impl App {
             }
             self.agent = Some(agent);
         }
-        Ok(self.agent.as_mut().unwrap())
+        let agent = self.agent.as_mut().unwrap();
+        if let Some(set) = hooks {
+            agent.hooks = set;
+        }
+        Ok(agent)
     }
 
     fn session_id(&self) -> Option<&str> {
@@ -230,6 +271,9 @@ impl App {
             } else {
                 agent.tool_ctx.sandbox.clone()
             };
+            if matches!(backend, Backend::ClaudeCode(_)) {
+                agent.end_hooks("other", &mut hook_status);
+            }
             agent.switch_model(model.clone(), backend)?;
             agent.tool_ctx.sandbox = policy;
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
@@ -261,6 +305,10 @@ impl App {
         } else {
             Some(Session::create(&self.opts.cwd, &self.model)?)
         };
+        if let Some(agent) = &mut self.agent {
+            agent.end_hooks("clear", &mut hook_status);
+        }
+        self.hook_source = "clear".into();
         self.agent = None;
         self.pending_session = session;
         eprintln!("New conversation");
@@ -325,6 +373,11 @@ impl App {
     }
 }
 
+fn hook_status(event: AgentEvent) {
+    if let AgentEvent::HookMessage(line) = event {
+        let _ = output::status(&line);
+    }
+}
 pub fn run() -> Result<ExitCode> {
     if harn::sandbox::helper()? {
         return Ok(ExitCode::SUCCESS);
@@ -382,6 +435,13 @@ pub fn run() -> Result<ExitCode> {
         return Err("--no-browser and --new-account require harn login chatgpt".into());
     }
     let config = Config::load()?;
+    if matches!(command, Some("hooks" | "trust")) {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        hooks::command(&config, &opts.cwd, &opts.prompt)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if matches!(command, Some("sessions" | "doctor")) && opts.prompt.len() == 1 {
         if opts.json {
             return Err("--json is for conversation output".into());
@@ -390,11 +450,14 @@ pub fn run() -> Result<ExitCode> {
             list_sessions(&opts.cwd, false)?;
             return Ok(ExitCode::SUCCESS);
         }
-        return Ok(if doctor::run(&config, opts.account.as_deref()) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+        let hooks_ok = hooks::doctor(&config, &opts.cwd);
+        return Ok(
+            if doctor::run(&config, opts.account.as_deref()) && hooks_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            },
+        );
     }
     let repl = opts.repl || (opts.prompt.is_empty() && io::stdin().is_terminal());
     let mut text = opts.prompt.join(" ");
@@ -442,7 +505,20 @@ pub fn run() -> Result<ExitCode> {
     let sandbox = SandboxMode::resolve(&opts, &config)?;
     let network = !opts.no_network && config.network.unwrap_or(true);
     let signals = Signals::install(repl)?;
+    let hook_root = harn::hooks::trust::project_root(&opts.cwd)?;
+    let hook_source = if pending_session.is_some() {
+        "resume"
+    } else {
+        "startup"
+    }
+    .into();
+    let interactive = repl && !opts.json && io::stdin().is_terminal() && io::stderr().is_terminal();
     let mut app = App {
+        hook_root,
+        hook_source,
+        interactive,
+        user_hooks_only: false,
+        hook_notes: vec![],
         opts,
         config,
         model,
@@ -455,7 +531,7 @@ pub fn run() -> Result<ExitCode> {
         agent: None,
         signals,
     };
-    if repl {
+    let result = if repl {
         let initial_failed =
             !text.trim().is_empty() && app.turn(&text, false)? != ExitCode::SUCCESS;
         let code = repl::run(&mut app)?;
@@ -466,7 +542,14 @@ pub fn run() -> Result<ExitCode> {
         })
     } else {
         app.turn(&text, false)
+    };
+    if let Some(agent) = &mut app.agent {
+        agent.end_hooks(
+            if repl { "prompt_input_exit" } else { "other" },
+            &mut hook_status,
+        );
     }
+    result
 }
 
 pub fn main() -> ExitCode {

@@ -14,7 +14,8 @@ Modules:
 - `src/tools/{bash,read,write,edit}.rs` implement the four tools.
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
-- `src/agent.rs` owns the agent loop.
+- `src/agent.rs` owns the agent loop. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
+- `src/hooks/` owns command discovery, dialect projections, decisions, subprocess supervision and the project trust manifest. `src/cli/hooks.rs` handles trust review and hook listings.
 - `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
 - `src/session.rs` owns session persistence.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
@@ -26,6 +27,9 @@ Modules:
 2. Do not introduce an async runtime.
 3. Never implement or use Claude OAuth. Claude subscriptions are supported only through the unmodified official `claude` CLI. Never read Claude credentials from `~/.claude`, keychain entries, or call Anthropic with OAuth tokens.
 4. Maintain compatibility with Rust 1.89 or newer.
+5. Native routes own harn hooks. The delegated Claude CLI owns all of its lifecycle events and executes zero harn hooks.
+6. Claude hook discovery may select only `hooks` and `disableAllHooks` from the named settings files. Never read credentials or other configuration from the user's Claude directory.
+7. Screen submissions before history and executed tool results before ToolEnd, session storage and provider requests. Keep rewritten tool inputs private to execution and trusted hooks.
 
 ## Changing behavior
 

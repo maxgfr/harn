@@ -129,7 +129,9 @@ impl TurnOutput {
                 .err();
             }
             AgentEvent::Error(_) => self.error_seen = true,
-            AgentEvent::Retry(line) if self.write_error.is_none() => {
+            AgentEvent::Retry(line) | AgentEvent::HookMessage(line)
+                if self.write_error.is_none() =>
+            {
                 self.write_error = status(line).err();
             }
             _ => {}

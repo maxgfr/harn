@@ -32,6 +32,10 @@ Options:
   -V, --version               Print version
 
 Commands:
+  hooks                       List hook commands, origins, skipped entries and project trust
+  trust [--yes] [PATH]        Review and trust this project (--yes skips terminal confirmation)
+  trust --list                Show trusted roots and their current fingerprints
+  trust --revoke [PATH]       Remove a project trust grant
   sessions                    List sessions for the working directory
   doctor                      Check local setup without model calls
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
@@ -150,6 +154,11 @@ impl Options {
                 Long("resume") | Short('r') => opts.resume = Some(parser.value()?.string()?),
                 Long("no-session") => opts.no_session = true,
                 Long("repl") => opts.repl = true,
+                Long(flag @ ("yes" | "list" | "revoke"))
+                    if opts.prompt.first().is_some_and(|s| s == "trust") =>
+                {
+                    opts.prompt.push(format!("--{flag}"))
+                }
                 Value(value) => opts.prompt.push(value.string()?),
                 _ => return Err(arg.unexpected().into()),
             }

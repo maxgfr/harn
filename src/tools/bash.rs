@@ -187,6 +187,23 @@ fn preview(file: &mut File, path: &Path) -> io::Result<String> {
     Ok(first)
 }
 
+/// Keep the usual head/tail display budget after hooks have seen the whole capture.
+pub(crate) fn limit_screened_preview(content: &mut String) {
+    if content.len() <= 40_000 {
+        return;
+    }
+    let mut chars = content.char_indices();
+    let Some((head, _)) = chars.nth(20_000) else {
+        return;
+    };
+    let Some((tail, _)) = chars.nth_back(19_999) else {
+        return;
+    };
+    if tail > head {
+        content.replace_range(head..tail, "\n…[truncated]…\n");
+    }
+}
+
 const CALL_LIMIT: u64 = 50 * 1024 * 1024;
 const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -267,7 +284,7 @@ fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<
 
 fn capture(
     reader: &mut impl Read,
-    file: &mut File,
+    file: &mut (impl Write + ?Sized),
     left: &mut u64,
     truncated: &mut bool,
 ) -> io::Result<usize> {
@@ -299,7 +316,17 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         return Err("bash requires an absolute spool directory".into());
     }
     let path = ctx.next_spool();
-    let (mut file, mut left) = reserve(&path, ctx.sandbox.as_ref()).map_err(|e| e.to_string())?;
+    let mut private = Vec::new();
+    let (mut spool, mut left) = if ctx.screen_output {
+        (None, 1024 * 1024)
+    } else {
+        let (file, limit) = reserve(&path, ctx.sandbox.as_ref()).map_err(|e| e.to_string())?;
+        (Some(file), limit)
+    };
+    let sink: &mut dyn Write = match spool.as_mut() {
+        Some(file) => file,
+        None => &mut private,
+    };
     let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     nix::fcntl::fcntl(
         &reader,
@@ -342,7 +369,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             let _ = child.kill();
             break child.wait().map_err(|e| e.to_string())?;
         }
-        let n = match capture(&mut reader, &mut file, &mut left, &mut truncated) {
+        let n = match capture(&mut reader, sink, &mut left, &mut truncated) {
             Ok(n) => n,
             Err(e) => {
                 kill_group(child.id());
@@ -364,14 +391,16 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     kill_group(child.id());
     // Drain bytes already in the pipe. An escaped descendant cannot prolong capture.
     for _ in 0..128 {
-        if capture(&mut reader, &mut file, &mut left, &mut truncated).map_err(|e| e.to_string())?
-            == 0
-        {
+        if capture(&mut reader, sink, &mut left, &mut truncated).map_err(|e| e.to_string())? == 0 {
             break;
         }
     }
     let elapsed = start.elapsed();
-    let mut content = preview(&mut file, &path).map_err(|e| e.to_string())?;
+    let mut content = if let Some(mut file) = spool {
+        preview(&mut file, &path).map_err(|e| e.to_string())?
+    } else {
+        String::from_utf8_lossy(&private).into_owned()
+    };
     if truncated {
         content.push_str("\n[harn] spool limit reached; additional output discarded");
     }
@@ -381,9 +410,21 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    content.push_str(&format!("\n[exit {code} · {:.1}s]", elapsed.as_secs_f64()));
+    let suffix = format!("\n[exit {code} · {:.1}s]", elapsed.as_secs_f64());
+    let metadata = if ctx.screen_output {
+        let mut combined = content.clone();
+        limit_screened_preview(&mut content);
+        combined.push_str(&suffix);
+        Some(
+            json!({"stdout":combined,"interrupted":interrupted.is_some(),"incomplete":truncated,"status":suffix}),
+        )
+    } else {
+        None
+    };
+    content.push_str(&suffix);
     Ok(ToolOutput {
         content,
+        metadata,
         is_error: !status.success() || interrupted.is_some(),
     })
 }
@@ -392,7 +433,7 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         spec(
             "bash",
-            "Run a shell command. Output is saved to a spool file.",
+            "Run a shell command and return its combined stdout and stderr.",
             json!({"command":{"type":"string"},"timeout_s":{"type":"integer"},"description":{"type":"string"}}),
             &["command", "description"],
         )

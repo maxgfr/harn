@@ -27,6 +27,12 @@ pub enum AgentEvent {
         messages: usize,
         tokens: u64,
     },
+    HookMessage(String),
+    PermissionRequired {
+        id: String,
+        name: String,
+        reason: String,
+    },
     Error(String),
     Retry(String),
 }
