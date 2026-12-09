@@ -1,7 +1,7 @@
 use crate::{
     backend::Backend,
     context,
-    message::{Block, Message, Role, StopReason, Usage, for_model},
+    message::{Block, Message, Role, StopReason, Usage, for_model, pending_tool_results},
     provider::{Event, ModelRef, Provider, ProviderError, Request, with_retry},
     session::{Session, summary_message},
     tools::{Tool, ToolCtx, ToolOutput},
@@ -38,6 +38,7 @@ pub enum AgentEvent {
         status: String,
     },
     Error(String),
+    Retry(String),
 }
 
 pub struct Agent {
@@ -54,6 +55,7 @@ pub struct Agent {
     pub max_tokens: u32,
     pub reasoning: Option<String>,
     pub tool_ctx: ToolCtx,
+    pending_results: Option<Message>,
 }
 
 fn compact(n: u64) -> String {
@@ -72,6 +74,34 @@ fn cancelled_tool_result(call_id: String) -> Block {
     }
 }
 
+/// Stream attempts are independent; only publish a Done event for the accepted attempt.
+fn stream_with_retry(
+    provider: &dyn Provider,
+    request: &Request,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(AgentEvent),
+) -> Result<Message, ProviderError> {
+    let mut partial = false;
+    let message = with_retry(cancel, || {
+        if partial {
+            on(AgentEvent::Retry("[harn] retrying…".into()));
+        }
+        partial = false;
+        provider.stream(
+            request,
+            &mut |event| {
+                if !matches!(event, Event::Done(_)) {
+                    partial = true;
+                    on(AgentEvent::Provider(event.clone()));
+                }
+            },
+            cancel,
+        )
+    })?;
+    on(AgentEvent::Provider(Event::Done(message.clone())));
+    Ok(message)
+}
+
 fn storage_error(e: std::io::Error) -> ProviderError {
     ProviderError::new(format!("could not persist session: {e}"))
 }
@@ -88,6 +118,25 @@ fn push(
     Ok(())
 }
 
+// Preserve the completed results in memory even when disk persistence fails,
+// and retry the record before accepting another prompt.
+fn store_results(
+    messages: &mut Vec<Message>,
+    session: &Option<Session>,
+    pending_results: &mut Option<Message>,
+    results: Vec<Block>,
+) -> Result<(), ProviderError> {
+    let message = Message::new(Role::User, results);
+    messages.push(message.clone());
+    if let Some(session) = session
+        && let Err(e) = session.append_message(&message)
+    {
+        *pending_results = Some(message);
+        return Err(storage_error(e));
+    }
+    Ok(())
+}
+
 impl Agent {
     pub fn attach_session(&mut self, session: Session) -> Result<(), ProviderError> {
         let (_, messages, model, claude_id) = session.load().map_err(storage_error)?;
@@ -101,24 +150,7 @@ impl Agent {
             backend.session_id = claude_id;
         }
         self.session = Some(session);
-        // A crash between an assistant tool call and its results leaves an incomplete turn.
-        if let Some(last) = self.messages.last() {
-            let pending: Vec<_> = last
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    Block::ToolCall { id, .. } => Some(cancelled_tool_result(id.clone())),
-                    _ => None,
-                })
-                .collect();
-            if !pending.is_empty() {
-                push(
-                    &mut self.messages,
-                    &self.session,
-                    Message::new(Role::User, pending),
-                )?;
-            }
-        }
+        self.pending_results = None;
         Ok(())
     }
 
@@ -127,6 +159,7 @@ impl Agent {
         model: ModelRef,
         mut backend: Backend,
     ) -> Result<(), ProviderError> {
+        self.flush_pending_results()?;
         if self.model != model {
             if let Some(session) = &self.session {
                 session.append_model_change(&model).map_err(storage_error)?;
@@ -147,6 +180,7 @@ impl Agent {
         focus: &str,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
+        self.flush_pending_results()?;
         if self.messages.is_empty() {
             return Ok(());
         }
@@ -174,13 +208,7 @@ impl Agent {
                     max_tokens: self.max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
-                with_retry(&self.cancel, || {
-                    provider.stream(
-                        &request,
-                        &mut |event| on(AgentEvent::Provider(event.clone())),
-                        &self.cancel,
-                    )
-                })?
+                stream_with_retry(provider.as_ref(), &request, &self.cancel, on)?
             }
             Backend::ClaudeCode(backend) => {
                 backend
@@ -248,9 +276,8 @@ impl Agent {
         let session_id = tool_ctx
             .spool_dir
             .file_name()
-            .expect("session spool directory")
-            .to_string_lossy()
-            .into_owned();
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Self {
             backend,
             session_id,
@@ -265,7 +292,27 @@ impl Agent {
             cancel,
             max_tokens: 8192,
             reasoning: None,
+            pending_results: None,
         }
+    }
+
+    fn flush_pending_results(&mut self) -> Result<(), ProviderError> {
+        if let Some(message) = &self.pending_results {
+            if let Some(session) = &self.session {
+                session.append_message(message).map_err(storage_error)?;
+            }
+            self.pending_results = None;
+        }
+        let pending = pending_tool_results(&self.messages);
+        if !pending.is_empty() {
+            store_results(
+                &mut self.messages,
+                &self.session,
+                &mut self.pending_results,
+                pending,
+            )?;
+        }
+        Ok(())
     }
 
     pub fn prompt(
@@ -273,6 +320,7 @@ impl Agent {
         text: impl Into<String>,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
+        self.flush_pending_results()?;
         let text = text.into();
         push(
             &mut self.messages,
@@ -313,8 +361,11 @@ impl Agent {
                 };
                 let usage = turn.message.usage.unwrap_or_default();
                 push(&mut self.messages, &self.session, turn.message)?;
-                let input = usage.input + usage.cache_read + usage.cache_write;
-                let context_tokens = input + usage.output;
+                let input = usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_write);
+                let context_tokens = input.saturating_add(usage.output);
                 let mut status = format!(
                     "turn 1 · ctx {} · in {} (cache {}) · out {}",
                     compact(context_tokens),
@@ -323,7 +374,7 @@ impl Agent {
                     compact(usage.output)
                 );
                 if let Some(cost) = turn.cost {
-                    status.push_str(&format!(" · ${cost:.4}"));
+                    status.push_str(&format!(" · ≈${cost:.2} api-equiv"));
                 }
                 on(AgentEvent::TurnEnd {
                     turn: 1,
@@ -351,13 +402,7 @@ impl Agent {
                 max_tokens: self.max_tokens,
                 reasoning: self.reasoning.clone(),
             };
-            let result = with_retry(&self.cancel, || {
-                provider.stream(
-                    &req,
-                    &mut |event| on(AgentEvent::Provider(event.clone())),
-                    &self.cancel,
-                )
-            });
+            let result = stream_with_retry(provider.as_ref(), &req, &self.cancel, on);
             let assistant = match result {
                 Ok(m) => m,
                 Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
@@ -368,8 +413,11 @@ impl Agent {
             };
             let usage = assistant.usage.unwrap_or_default();
             cumulative += usage;
-            let input = usage.input + usage.cache_read + usage.cache_write;
-            let context_tokens = input + usage.output;
+            let input = usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write);
+            let context_tokens = input.saturating_add(usage.output);
             let mut status = format!(
                 "turn {turn} · ctx {} · in {} (cache {}) · out {}",
                 compact(context_tokens),
@@ -393,6 +441,15 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
+            let mut ids = std::collections::HashSet::new();
+            if calls
+                .iter()
+                .any(|(id, name, _)| id.is_empty() || name.is_empty() || !ids.insert(id))
+            {
+                let e = ProviderError::new("provider returned an invalid tool call");
+                on(AgentEvent::Error(e.to_string()));
+                return Err(e);
+            }
             push(&mut self.messages, &self.session, assistant)?;
             on(AgentEvent::TurnEnd {
                 turn,
@@ -401,24 +458,30 @@ impl Agent {
                 context_tokens,
                 status,
             });
-            if self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted) {
+            let cancelled =
+                self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted);
+            let failed = stop == Some(StopReason::Error);
+            let incomplete = stop == Some(StopReason::Length) && !calls.is_empty();
+            if cancelled || failed || incomplete {
                 if !calls.is_empty() {
-                    push(
+                    store_results(
                         &mut self.messages,
                         &self.session,
-                        Message::new(
-                            Role::User,
-                            calls
-                                .into_iter()
-                                .map(|(id, _, _)| cancelled_tool_result(id))
-                                .collect(),
-                        ),
+                        &mut self.pending_results,
+                        calls
+                            .into_iter()
+                            .map(|(id, _, _)| cancelled_tool_result(id))
+                            .collect(),
                     )?;
                 }
-                return Ok(());
-            }
-            if stop == Some(StopReason::Error) {
-                let e = ProviderError::new("provider stopped with an error");
+                if cancelled {
+                    return Ok(());
+                }
+                let e = ProviderError::new(if failed {
+                    "provider stopped with an error"
+                } else {
+                    "output limit reached during tool calls"
+                });
                 on(AgentEvent::Error(e.to_string()));
                 return Err(e);
             }
@@ -448,7 +511,9 @@ impl Agent {
                     name: name.clone(),
                     args: args.clone(),
                 });
-                let output = if !args.is_object() {
+                let output = if self.cancel.load(Ordering::Relaxed) {
+                    ToolOutput::error("cancelled")
+                } else if !args.is_object() {
                     ToolOutput::error("invalid JSON tool arguments (expected an object)")
                 } else if let Some(tool) = self.tools.iter().find(|t| t.spec().name == name) {
                     tool.run(&args, &self.tool_ctx)
@@ -466,10 +531,11 @@ impl Agent {
                     is_error: output.is_error,
                 });
             }
-            push(
+            store_results(
                 &mut self.messages,
                 &self.session,
-                Message::new(Role::User, results),
+                &mut self.pending_results,
+                results,
             )?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());

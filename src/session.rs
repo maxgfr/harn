@@ -1,6 +1,6 @@
 //! Append-only local conversation transcripts. A newline commits each record.
 use crate::{
-    config::harn_home,
+    config::{harn_home, private_dir, private_file},
     message::{Block, Message, Role},
     provider::ModelRef,
 };
@@ -96,7 +96,12 @@ fn write_entry(file: &mut File, entry: &Entry) -> io::Result<()> {
 
 fn records(path: &Path) -> io::Result<Vec<Entry>> {
     let file = File::open(path)?;
+    private_file(&file)?;
     file.lock_shared()?;
+    read_records(&file)
+}
+
+fn read_records(file: &File) -> io::Result<Vec<Entry>> {
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     let mut line = Vec::new();
@@ -124,6 +129,35 @@ pub(crate) fn summary_message(summary: &str) -> Message {
     )
 }
 
+fn replay_message(messages: &mut Vec<Message>, message: Message) {
+    let result_only = |m: &Message| {
+        m.role != Role::Assistant
+            && !m.content.is_empty()
+            && m.content
+                .iter()
+                .all(|b| matches!(b, Block::ToolResult { .. }))
+    };
+    if result_only(&message) {
+        // A previously failed resume may already have appended user text after
+        // the unanswered call. Keep the repaired results directly after their
+        // assistant message in active context, without rewriting the JSONL.
+        if let Some(index) = messages.iter().rposition(|m| m.role == Role::Assistant)
+            && message.content.iter().all(|result| {
+                matches!(result, Block::ToolResult { call_id, .. } if messages[index].content.iter().any(|call|
+                    matches!(call, Block::ToolCall { id, .. } if id == call_id)))
+            })
+        {
+            if let Some(next) = messages.get_mut(index + 1).filter(|m| result_only(m)) {
+                next.content.extend(message.content);
+            } else {
+                messages.insert(index + 1, message);
+            }
+            return;
+        }
+    }
+    messages.push(message);
+}
+
 fn replay(entries: &[Entry]) -> io::Result<Loaded> {
     let header = header(entries)?;
     let mut model = header.model.parse().map_err(io::Error::other)?;
@@ -131,7 +165,7 @@ fn replay(entries: &[Entry]) -> io::Result<Loaded> {
     let mut claude = None;
     for entry in &entries[1..] {
         match entry {
-            Entry::Message { message } => messages.push(message.clone()),
+            Entry::Message { message } => replay_message(&mut messages, message.clone()),
             Entry::ModelChange { model: next } => {
                 model = next.parse().map_err(io::Error::other)?;
                 claude = None;
@@ -166,7 +200,9 @@ impl Session {
 
     fn create_at(root: &Path, cwd: &Path, model: &ModelRef) -> io::Result<Self> {
         let dir = root.join("sessions").join(slug(cwd));
-        fs::create_dir_all(&dir)?;
+        private_dir(root)?;
+        private_dir(&root.join("sessions"))?;
+        private_dir(&dir)?;
         loop {
             let mut random = [0; 4];
             getrandom::fill(&mut random)
@@ -191,6 +227,7 @@ impl Session {
                 created,
                 model: model.to_string(),
             };
+            private_file(&file)?;
             file.lock()?;
             write_entry(&mut file, &Entry::Session(header.clone()))?;
             return Ok(Self { path, header });
@@ -202,6 +239,7 @@ impl Session {
     }
 
     fn open_at(root: &Path, id_or_path: &Path) -> io::Result<Self> {
+        Self::protect_dirs(root)?;
         if id_or_path.is_file() {
             return Self::from_path(id_or_path.into());
         }
@@ -243,7 +281,22 @@ impl Session {
         Self::list_at(&harn_home(), cwd)
     }
 
+    fn protect_dirs(root: &Path) -> io::Result<()> {
+        let sessions = root.join("sessions");
+        if sessions.is_dir() {
+            private_dir(root)?;
+            private_dir(&sessions)?;
+            for path in paths(&sessions)? {
+                if path.symlink_metadata()?.is_dir() {
+                    private_dir(&path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn list_at(root: &Path, cwd: &Path) -> io::Result<Vec<SessionInfo>> {
+        Self::protect_dirs(root)?;
         let mut list = Vec::new();
         for path in paths(&root.join("sessions").join(slug(cwd)))?
             .into_iter()
@@ -293,15 +346,37 @@ impl Session {
     }
 
     pub fn load(&self) -> io::Result<Loaded> {
-        replay(&records(&self.path)?)
+        let mut file = self.locked_file()?;
+        let mut loaded = replay(&read_records(&file)?)?;
+        let pending = crate::message::pending_tool_results(&loaded.1);
+        if !pending.is_empty() {
+            let message = Message::new(Role::User, pending);
+            Self::append_locked(
+                &mut file,
+                Entry::Message {
+                    message: message.clone(),
+                },
+            )?;
+            replay_message(&mut loaded.1, message);
+        }
+        Ok(loaded)
     }
 
-    fn append(&self, entry: Entry) -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    fn locked_file(&self) -> io::Result<File> {
+        let file = OpenOptions::new()
             .read(true)
             .append(true)
             .open(&self.path)?;
+        private_file(&file)?;
         file.lock()?;
+        Ok(file)
+    }
+
+    fn append(&self, entry: Entry) -> io::Result<()> {
+        Self::append_locked(&mut self.locked_file()?, entry)
+    }
+
+    fn append_locked(file: &mut File, entry: Entry) -> io::Result<()> {
         // Remove just an uncommitted final record before adding another.
         let mut end = file.seek(SeekFrom::End(0))?;
         let original_end = end;
@@ -322,7 +397,7 @@ impl Session {
         if end != original_end {
             file.set_len(end)?;
         }
-        write_entry(&mut file, &entry)
+        write_entry(file, &entry)
     }
 
     pub fn append_message(&self, message: &Message) -> io::Result<()> {
@@ -353,6 +428,68 @@ impl Session {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn private_permissions_and_repair_missing_results_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let home = root.path().join("harn");
+        let model = "anthropic/test".parse().unwrap();
+        let session = Session::create_at(&home, &cwd, &model).unwrap();
+        for path in [
+            &home,
+            &home.join("sessions"),
+            session.path.parent().unwrap(),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(
+            fs::metadata(&session.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&session.path, fs::Permissions::from_mode(0o644)).unwrap();
+        let calls = ["done", "pending"]
+            .into_iter()
+            .map(|id| Block::ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":"x"}),
+            })
+            .collect();
+        session
+            .append_message(&Message::new(Role::Assistant, calls))
+            .unwrap();
+        session
+            .append_message(&Message::new(
+                Role::User,
+                vec![Block::ToolResult {
+                    call_id: "done".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            ))
+            .unwrap();
+        let user_text = Message::text(Role::User, "previous failed resume");
+        session.append_message(&user_text).unwrap();
+        let (_, messages, _, _) = session.load().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2], user_text);
+        assert_eq!(messages[1].content.len(), 2);
+        assert!(
+            matches!(&messages[1].content[1], Block::ToolResult {call_id, is_error: true, content} if call_id == "pending" && content == "[harn] cancelled")
+        );
+        let contents = fs::read_to_string(&session.path).unwrap();
+        assert_eq!(session.load().unwrap().1, messages);
+        assert_eq!(fs::read_to_string(&session.path).unwrap(), contents);
+        assert_eq!(
+            fs::metadata(&session.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn utc_timestamp() {

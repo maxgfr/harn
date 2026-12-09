@@ -9,7 +9,7 @@ repository = "https://github.com/maxgfr/harn"
 readme = "README.md"
 keywords = ["agent", "llm", "coding-agent", "cli", "harness"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**", "/prompts/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
+include = ["/src/**", "/tests/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [lib]
 path = "src/lib.rs"
@@ -27,6 +27,8 @@ sha2 = { version = "0.11.3", default-features = false }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ctrlc = "3.5.4"
+# Already pulled in by ctrlc; use its portable process-group signal API directly.
+nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

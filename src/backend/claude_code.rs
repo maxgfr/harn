@@ -3,6 +3,7 @@ use crate::{
     config::ClaudeCodeConfig,
     message::{Block, Message, StopReason, Usage},
     provider::{Event, ModelRef, ProviderError},
+    tools::kill_group,
 };
 use serde_json::Value;
 use std::{
@@ -43,15 +44,6 @@ fn error(msg: impl Into<String>) -> ProviderError {
         }
     }
     ProviderError::new(msg)
-}
-
-fn kill_group(pid: u32) {
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 impl ClaudeCode {

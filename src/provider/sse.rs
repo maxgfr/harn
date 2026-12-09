@@ -9,6 +9,13 @@ pub struct Frame {
     pub data: String,
 }
 
+// Bound both individual lines and multi-line SSE frames before allocation grows.
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+fn oversized() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "SSE frame exceeds 8 MiB")
+}
+
 pub struct Sse<R> {
     reader: R,
     done: bool,
@@ -27,22 +34,52 @@ impl<R: BufRead> Sse<R> {
             return Ok(None);
         }
         let mut event = None;
-        let mut data = Vec::new();
-        let mut line = String::new();
+        let mut data = String::new();
+        let mut has_data = false;
+        let mut line = Vec::new();
+        let mut frame_bytes = 0usize;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 self.done = true;
                 return Ok(None);
             }
             line.clear();
-            let eof = self.reader.read_line(&mut line)? == 0;
-            let line = line.trim_end_matches(['\r', '\n']);
+            loop {
+                let bytes = self.reader.fill_buf()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                let end = bytes
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1);
+                if end > MAX_FRAME_BYTES - line.len() {
+                    self.done = true;
+                    return Err(oversized());
+                }
+                let newline = bytes[end - 1] == b'\n';
+                line.extend_from_slice(&bytes[..end]);
+                self.reader.consume(end);
+                if newline {
+                    break;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    self.done = true;
+                    return Ok(None);
+                }
+            }
+            let eof = line.is_empty();
+            let line = std::str::from_utf8(&line)
+                .map_err(|_| {
+                    self.done = true;
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid SSE UTF-8")
+                })?
+                .trim_end_matches(['\r', '\n']);
             if line.is_empty() || eof {
                 if eof {
                     self.done = true;
                 }
-                if !data.is_empty() {
-                    let data = data.join("\n");
+                if has_data {
                     if data == "[DONE]" {
                         self.done = true;
                     }
@@ -52,13 +89,27 @@ impl<R: BufRead> Sse<R> {
                     return Ok(None);
                 }
                 event = None;
+                frame_bytes = 0;
                 continue;
             }
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
+            if matches!(field, "event" | "data") {
+                frame_bytes = frame_bytes.saturating_add(value.len() + 1);
+                if frame_bytes > MAX_FRAME_BYTES {
+                    self.done = true;
+                    return Err(oversized());
+                }
+            }
             match field {
                 "event" => event = Some(value.to_owned()),
-                "data" => data.push(value.to_owned()),
+                "data" => {
+                    if has_data {
+                        data.push('\n');
+                    }
+                    data.push_str(value);
+                    has_data = true;
+                }
                 _ => {}
             }
         }
@@ -93,6 +144,30 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn rejects_invalid_utf8_and_oversized_frames() {
+        let bad = b"data: \xff\n\n";
+        assert_eq!(
+            Sse::new(&bad[..]).next().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let huge = vec![b'x'; MAX_FRAME_BYTES + 1];
+        assert_eq!(
+            Sse::new(&huge[..]).next().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let line = format!("data: {}\n", "x".repeat(MAX_FRAME_BYTES / 2));
+        let frame = line.repeat(2);
+        assert_eq!(
+            Sse::new(frame.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
     #[test]
     fn eof_and_cancel() {
         assert_eq!(Sse::new(&b"data: x"[..]).next().unwrap().unwrap().data, "x");

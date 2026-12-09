@@ -1,13 +1,16 @@
 mod login;
 mod transport;
 
-use crate::{config::harn_home, provider::ProviderError};
+use crate::{
+    config::{harn_home, private_dir, private_file},
+    provider::ProviderError,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -159,6 +162,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
+        private_file(&f)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)
@@ -206,10 +210,16 @@ impl Store {
     }
 
     fn load(&self) -> Result<Accounts> {
-        match fs::read(self.root.join("auth.json")) {
-            Ok(bytes) => serde_json::from_slice::<AuthFile>(&bytes)
-                .map(|a| a.chatgpt)
-                .map_err(|_| error("invalid auth.json")),
+        match File::open(self.root.join("auth.json")) {
+            Ok(mut file) => {
+                private_dir(&self.root).map_err(disk)?;
+                private_file(&file).map_err(disk)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(disk)?;
+                serde_json::from_slice::<AuthFile>(&bytes)
+                    .map(|a| a.chatgpt)
+                    .map_err(|_| error("invalid auth.json"))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Accounts::default()),
             Err(e) => Err(disk(e)),
         }
@@ -222,7 +232,7 @@ impl Store {
     }
 
     fn lock(&self) -> Result<File> {
-        fs::create_dir_all(&self.root).map_err(disk)?;
+        private_dir(&self.root).map_err(disk)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -231,6 +241,7 @@ impl Store {
             .mode(0o600)
             .open(self.root.join("auth.lock"))
             .map_err(disk)?;
+        private_file(&file).map_err(disk)?;
         file.lock().map_err(disk)?;
         Ok(file)
     }
@@ -403,7 +414,25 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        fs::set_permissions(
+            dir.path().join("auth.json"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let data = store.load().unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("auth.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         assert_eq!(data.active, Some(0));
         assert!(data.accounts[0].access_token == "fake-access");
         assert!(data.accounts[0].refresh_token == "fake-refresh");

@@ -1,4 +1,4 @@
-use super::{Tool, ToolCtx, ToolOutput, arg, number, spec};
+use super::{Tool, ToolCtx, ToolOutput, arg, kill_group, number, spec};
 use crate::provider::ToolSpec;
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub struct Bash;
@@ -22,18 +22,55 @@ pub struct Bash;
 fn keep_var(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     matches!(name.as_str(), "SSH_AUTH_SOCK" | "GPG_TTY" | "TERM")
-        || !["KEY", "TOKEN", "SECRET", "PASSWORD"]
+        || (!matches!(name.as_str(), "BASH_ENV" | "ENV")
+            && ![
+                "KEY",
+                "TOKEN",
+                "SECRET",
+                "PASSWORD",
+                "PASSWD",
+                "CREDENTIAL",
+                "AUTHORIZATION",
+            ]
             .iter()
-            .any(|s| name.contains(s))
+            .any(|s| name.contains(s)))
 }
 
-fn kill_group(pid: u32) {
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Remove expired bash output, without following symlinks or touching other files.
+pub fn cleanup_spools(root: &Path) {
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(dirs) = fs::read_dir(root) else { return };
+    for dir in dirs
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+    {
+        let path = dir.path();
+        let Ok(files) = fs::read_dir(&path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if file.path().extension().is_some_and(|ext| ext == "txt")
+                && file
+                    .path()
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.parse::<u64>().is_ok())
+                && file.file_type().is_ok_and(|t| t.is_file())
+                && file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|time| {
+                        SystemTime::now()
+                            .duration_since(time)
+                            .is_ok_and(|age| age > Duration::from_secs(7 * 86400))
+                    })
+            {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+    }
 }
 
 // Keep bounded output in memory, preserving UTF-8 characters across chunks.
@@ -103,16 +140,17 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let command = arg(args, "command")?;
     let timeout = Duration::from_secs(number(args, "timeout_s", 120)?.clamp(1, 86400));
     let path = ctx.next_spool();
-    fs::create_dir_all(&ctx.spool_dir).map_err(|e| e.to_string())?;
+    crate::config::private_dir(&ctx.spool_dir).map_err(|e| e.to_string())?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
         .map_err(|e| e.to_string())?;
+    crate::config::private_file(&file).map_err(|e| e.to_string())?;
     let stderr = file.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new("bash");
-    cmd.args(["-lc", command])
+    cmd.args(["-c", command])
         .current_dir(&ctx.cwd)
         .process_group(0)
         .stdin(Stdio::null())
@@ -233,8 +271,41 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_removes_only_expired_spools() {
+        use std::fs::FileTimes;
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("session");
+        fs::create_dir(&nested).unwrap();
+        let old = nested.join("1.txt");
+        let fresh = nested.join("2.txt");
+        let other = nested.join("keep.log");
+        let time = SystemTime::now() - Duration::from_secs(8 * 86400);
+        for path in [&old, &other] {
+            File::create(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+        File::create(&fresh).unwrap();
+        std::os::unix::fs::symlink(&other, nested.join("3.txt")).unwrap();
+        cleanup_spools(dir.path());
+        assert!(!old.exists());
+        assert!(fresh.exists() && other.exists() && nested.join("3.txt").exists());
+    }
+
+    #[test]
     fn env_filter() {
-        for name in ["API_KEY", "token", "MySecret", "PASSWORD"] {
+        for name in [
+            "API_KEY",
+            "token",
+            "MySecret",
+            "PASSWORD",
+            "PASSWD",
+            "CREDENTIALS",
+            "AUTHORIZATION",
+            "BASH_ENV",
+            "ENV",
+        ] {
             assert!(!keep_var(name));
         }
         for name in ["PATH", "HOME", "SSH_AUTH_SOCK", "GPG_TTY", "TERM"] {

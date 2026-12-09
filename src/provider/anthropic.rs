@@ -40,8 +40,9 @@ impl Anthropic {
             .find(|m| m["role"] == "user")
             .and_then(|m| m["content"].as_array_mut())
             .and_then(|a| a.last_mut())
+            .and_then(Value::as_object_mut)
         {
-            last["cache_control"] = json!({"type":"ephemeral"});
+            last.insert("cache_control".into(), json!({"type":"ephemeral"}));
         }
         let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"messages":messages});
         if !req.system.is_empty() {
@@ -236,5 +237,34 @@ impl Provider for Anthropic {
         message.usage = Some(usage);
         message.stop_reason.get_or_insert(StopReason::Stop);
         Ok(finish(message, cancel, on))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_opaque_user_content_does_not_panic_when_caching() {
+        let model = "anthropic/test".parse().unwrap();
+        let provider = Anthropic::new(model, "http://localhost", "fake");
+        let mut message = Message::new(
+            Role::User,
+            vec![Block::Thinking {
+                text: "".into(),
+                signature: None,
+                opaque: Some(json!("not an object")),
+            }],
+        );
+        message.model = Some(provider.model.clone());
+        let request = Request {
+            system: "".into(),
+            session_id: "".into(),
+            messages: vec![message],
+            tools: vec![],
+            max_tokens: 10,
+            reasoning: None,
+        };
+        assert!(provider.payload(&request).is_object());
     }
 }

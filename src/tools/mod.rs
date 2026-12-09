@@ -14,6 +14,16 @@ use std::{
     },
 };
 
+/// Terminate the process group created for a child, without relying on an external kill utility.
+pub(crate) fn kill_group(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
 pub trait Tool {
     fn spec(&self) -> ToolSpec;
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput;

@@ -388,3 +388,40 @@ fn repl_compaction_alias_and_no_session() {
         "[harn] Summary of earlier conversation:\nhandoff"
     );
 }
+
+#[test]
+fn retry_after_partial_output_persists_only_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"abandoned","name":"write","input":{"path":"never","content":"test"}}}),
+            json!({"type":"error","error":{"type":"overloaded_error"}}),
+        ],
+        text_response("accepted"),
+    ]);
+    let output = cli(&dir, &url).args(["--json", "hello"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("[harn] retrying…"));
+    let events = json_events(output);
+    assert_eq!(events.iter().filter(|e| e["type"] == "retry").count(), 1);
+    assert_eq!(events.last().unwrap()["data"]["text"], "accepted");
+    assert!(!dir.path().join("never").exists());
+    let root = dir.path().join("harn/sessions");
+    let folder = std::fs::read_dir(root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = std::fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    assert!(!transcript.contains("discarded") && !transcript.contains("abandoned"));
+    assert_eq!(transcript.matches("accepted").count(), 1);
+    let requests = handle.join().unwrap();
+    assert_eq!(requests[0], requests[1]);
+}

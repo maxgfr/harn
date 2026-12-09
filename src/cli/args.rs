@@ -16,8 +16,8 @@ Options:
       --no-session            Do not read or save a session
       --json                  Emit JSONL events and a final result
   -q, --quiet                 Print final assistant text only
-      --tools LIST            Comma-separated tools (default: read,write,edit,bash)
-      --max-turns N           Maximum model turns (default: 100)
+      --tools LIST            Native tools (default: read,write,edit,bash)
+      --max-turns N           Maximum native model turns (default: 100)
       --cwd DIR               Working directory (default: current directory)
       --account EMAIL         Select a saved ChatGPT email or account label
       --claude-permission-mode MODE  Claude CLI permission mode (default: acceptEdits)
@@ -45,7 +45,8 @@ Environment:
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
 
 With no prompt on a terminal, enter the REPL (/help for commands).
-Piped stdin is combined with prompt arguments. Ctrl-C cancels a turn.";
+Piped stdin is combined with prompt arguments. Ctrl-C cancels a turn.
+Claude Code manages its own tools, permissions and configuration.";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

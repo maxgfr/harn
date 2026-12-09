@@ -122,15 +122,30 @@ impl ProviderError {
     }
 
     pub(crate) fn io(error: std::io::Error) -> Self {
-        let mut e = Self::new("connection interrupted while reading stream");
-        e.transient = matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::TimedOut
-        );
+        let timeout = error.kind() == std::io::ErrorKind::TimedOut
+            || matches!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<ureq::Error>()),
+                Some(ureq::Error::Timeout(_))
+            );
+        let mut e = Self::new(if timeout {
+            "timed out while reading provider stream"
+        } else if error.kind() == std::io::ErrorKind::InvalidData {
+            "invalid or oversized stream frame"
+        } else {
+            "connection interrupted while reading stream"
+        });
+        e.transient = timeout
+            || matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+            );
         e
     }
 }
@@ -245,16 +260,24 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     Some(date.duration_since(now).unwrap_or_default())
 }
 
+fn streaming_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_resolve(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(300)))
+        .timeout_per_write(Some(Duration::from_secs(300)))
+        .build()
+        .into()
+}
+
 pub(crate) fn http_post(
     url: &str,
     headers: &[(&str, &str)],
     body: &Value,
 ) -> Result<ureq::Body, ProviderError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
+    let agent = streaming_agent();
     let mut request = agent
         .post(url)
         .header("content-type", "application/json")
@@ -401,6 +424,19 @@ mod tests {
             Some(Duration::from_secs(5))
         );
         assert!(retry_delay("bad", UNIX_EPOCH).is_none());
+    }
+
+    #[test]
+    fn streaming_timeouts_are_idle_not_total() {
+        let agent = streaming_agent();
+        let config = agent.config();
+        assert_eq!(config.timeouts().connect, Some(Duration::from_secs(30)));
+        assert_eq!(config.timeout_per_read(), Some(Duration::from_secs(300)));
+        assert_eq!(config.timeouts().global, None);
+        assert_eq!(config.timeouts().recv_body, None);
+        let timeout = ProviderError::io(ureq::Error::Timeout(ureq::Timeout::PerRead).into_io());
+        assert!(timeout.retryable());
+        assert!(timeout.to_string().contains("timed out"));
     }
 
     #[test]

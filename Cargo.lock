@@ -209,6 +209,7 @@ dependencies = [
  "ctrlc",
  "getrandom 0.4.4",
  "lexopt",
+ "nix",
  "serde",
  "serde_json",
  "sha2",

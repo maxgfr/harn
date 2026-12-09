@@ -80,6 +80,12 @@ impl TurnOutput {
                 self.needs_newline = !text.ends_with('\n');
             }
             AgentEvent::Error(_) => self.error_seen = true,
+            AgentEvent::Retry(line) => {
+                if self.needs_newline && !self.json && !self.quiet && io::stderr().is_terminal() {
+                    eprintln!();
+                }
+                status(line);
+            }
             _ => {}
         }
         if self.write_error.is_some() {

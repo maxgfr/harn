@@ -75,10 +75,10 @@ pub struct Usage {
 
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
     }
 }
 
@@ -90,6 +90,35 @@ pub enum StopReason {
     Length,
     Error,
     Aborted,
+}
+
+/// Results for calls in the trailing assistant turn that have not been answered.
+pub(crate) fn pending_tool_results(messages: &[Message]) -> Vec<Block> {
+    let mut calls = Vec::new();
+    for message in messages {
+        if message.role == Role::Assistant {
+            calls.clear();
+            for block in &message.content {
+                if let Block::ToolCall { id, .. } = block {
+                    calls.push(id);
+                }
+            }
+        } else {
+            for block in &message.content {
+                if let Block::ToolResult { call_id, .. } = block {
+                    calls.retain(|id| *id != call_id);
+                }
+            }
+        }
+    }
+    calls
+        .into_iter()
+        .map(|id| Block::ToolResult {
+            call_id: id.clone(),
+            content: "[harn] cancelled".into(),
+            is_error: true,
+        })
+        .collect()
 }
 
 pub fn for_model(messages: &[Message], model: &ModelRef) -> Vec<Message> {

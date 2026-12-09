@@ -6,7 +6,7 @@ use harn::{
 use std::{
     env,
     fs::{self, OpenOptions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, UNIX_EPOCH},
@@ -24,7 +24,13 @@ pub fn key_present(name: &str) -> bool {
 
 fn writable() -> bool {
     let root = harn_home();
-    if fs::create_dir_all(&root).is_err() {
+    if fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .is_err()
+        || fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).is_err()
+    {
         return false;
     }
     let mut bytes = [0; 8];

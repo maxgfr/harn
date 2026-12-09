@@ -4,17 +4,19 @@ harn is an ultra-light coding agent harness built as a single Rust crate with a 
 
 ## Architecture
 
-Planned modules:
+Modules:
 
 - `src/message.rs` defines shared messages and tool calls.
 - `src/provider/{sse,anthropic,openai_responses,openai_chat}.rs` handle streaming events and model provider protocols.
 - `src/backend/claude_code.rs` delegates Claude subscription requests to the official CLI.
-- `src/auth.rs` handles supported authentication methods.
+- `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication.
+- `src/config.rs` resolves the home directory, model aliases and provider configuration.
 - `src/tools/{bash,read,write,edit}.rs` implement the four tools.
 - `src/agent.rs` owns the agent loop.
-- `src/context.rs` assembles the prompt and conversation context.
+- `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
 - `src/session.rs` owns session persistence.
-- `src/main.rs` handles CLI arguments and dispatch.
+- `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
+- `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 
 ## Invariants
 

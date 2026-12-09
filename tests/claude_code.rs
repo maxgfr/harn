@@ -42,7 +42,7 @@ fn stream_display_usage_and_resume() {
     assert_eq!(text, "Checking.Done.");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, args, .. } if name == "Read" && args["file_path"] == "sample.txt")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { id, output, is_error: false } if id == "toolu_1" && output == "sample")));
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnEnd { usage, status, .. } if *usage == Usage { input:100, output:20, cache_read:30, cache_write:5 } && status.contains("$0.0123"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnEnd { usage, status, .. } if *usage == Usage { input:100, output:20, cache_read:30, cache_write:5 } && status.contains("≈$0.01 api-equiv"))));
     assert_eq!(
         agent.messages[1].content,
         vec![Block::Text {
@@ -235,13 +235,11 @@ fn repl_interrupt_resets_cancel_flag() {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-INT", &child.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGINT,
+    )
+    .unwrap();
     input.write_all(b"second\n/quit\n").unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();

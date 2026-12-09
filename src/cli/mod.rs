@@ -245,6 +245,7 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     opts.validate()?;
+    tools::bash::cleanup_spools(&harn::config::harn_home().join("tmp"));
     let command = opts.prompt.first().map(String::as_str);
     if matches!(command, Some("login" | "logout" | "models"))
         && opts.prompt.get(1).is_some_and(|s| s == "chatgpt")
