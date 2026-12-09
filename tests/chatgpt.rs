@@ -250,6 +250,44 @@ fn plan_payload_and_unauthorized_retry() {
 }
 
 #[test]
+fn replay_phases_survive_plan_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    account(&dir, true);
+    let reply = |text| {
+        let event = json!({"type": "response.completed", "response": {"output": [{
+            "type": "message", "role": "assistant", "phase": "final_answer",
+            "content": [{"type": "output_text", "text": text}]
+        }]}});
+        (200, format!("data: {event}\n\n"))
+    };
+    let (base, handle) = server(vec![reply("noted."), reply("continued.")]);
+    let first = run(&dir, &base, &["-m", "chatgpt/test", "remember this"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let resumed = run(&dir, &base, &["--continue", "go on"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&resumed.stdout), "continued.\n");
+
+    let requests = handle.join().unwrap();
+    let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(
+        second["input"],
+        json!([
+            {"type":"message","role":"user","content":"remember this"},
+            {"type":"message","role":"assistant","content":"noted.","phase":"final_answer"},
+            {"type":"message","role":"user","content":"go on"}
+        ])
+    );
+}
+
+#[test]
 fn logout_revokes_selected_registration() {
     let dir = tempfile::tempdir().unwrap();
     account(&dir, true);

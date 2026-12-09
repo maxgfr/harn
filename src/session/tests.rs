@@ -1,4 +1,5 @@
 use super::*;
+use crate::message::Replay;
 use std::time::Duration;
 
 #[test]
@@ -108,6 +109,50 @@ fn round_trip_and_repair() {
     let list = Session::list_at(root.path(), &cwd).unwrap();
     assert_eq!(list[0].session.path, second.path);
     assert_eq!(list[1].first_user_line, "hello");
+}
+
+#[test]
+fn replay_phases_round_trip_through_session() {
+    let root = tempfile::tempdir().unwrap();
+    let model = "chatgpt/test".parse().unwrap();
+    let session = Session::create_at(root.path(), root.path(), &model).unwrap();
+    let mut message = Message::assistant(&model);
+    message.content = vec![
+        Block::Text {
+            text: "checking".into(),
+        },
+        Block::Thinking {
+            text: "thinking".into(),
+            signature: None,
+            opaque: None,
+        },
+        Block::Text {
+            text: "done".into(),
+        },
+    ];
+    message.replay = Some(Replay {
+        api: "openai-responses".into(),
+        phases: [(0, "commentary".into()), (2, "final_answer".into())].into(),
+        ..Default::default()
+    });
+    session.append_message(&message).unwrap();
+    assert_eq!(session.load().unwrap().1, [message]);
+}
+
+#[test]
+fn replay_phases_load_from_previous_build() {
+    let root = tempfile::tempdir().unwrap();
+    let model = "chatgpt/gpt-6.2-sol".parse().unwrap();
+    let session = Session::create_at(root.path(), root.path(), &model).unwrap();
+    let record = r#"{"type":"message","journaled":true,"message":{"role":"assistant","content":[{"type":"text","text":"noted."}],"model":{"provider":"chatgpt","model":"gpt-6.2-sol"},"usage":{"input":1599,"output":7,"cache_read":0,"cache_write":0},"stop_reason":"stop","replay":{"api":"openai-responses","phases":{"0":"final_answer"}}}}"#;
+    let mut file = OpenOptions::new().append(true).open(&session.path).unwrap();
+    writeln!(file, "{record}").unwrap();
+
+    let (_, messages, _, _) = session.load().unwrap();
+    assert_eq!(messages.len(), 1);
+    let replay = messages[0].replay.as_ref().unwrap();
+    assert_eq!(replay.api, "openai-responses");
+    assert_eq!(replay.phases, [(0, "final_answer".into())].into());
 }
 
 #[test]

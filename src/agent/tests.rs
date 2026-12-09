@@ -57,6 +57,22 @@ fn agent(dir: &tempfile::TempDir, messages: Vec<Message>) -> Agent {
 }
 
 #[test]
+fn replay_phases_in_buffered_provider_event() {
+    // Both event payloads precede their tags, so Serde must buffer them.
+    let json = r#"{"data":{"data":{
+        "role":"assistant","content":[{"type":"text","text":"done"}],
+        "replay":{"api":"openai-responses","phases":{"0":"final_answer"}}
+    },"type":"done"},"type":"provider"}"#;
+    let AgentEvent::Provider(Event::Done(message)) = serde_json::from_str(json).unwrap() else {
+        panic!("expected a completed provider message");
+    };
+    assert_eq!(
+        message.replay.unwrap().phases,
+        [(0, "final_answer".into())].into()
+    );
+}
+
+#[test]
 fn invalid_arguments_and_unknown_tools() {
     let dir = tempfile::tempdir().unwrap();
     let calls = vec![

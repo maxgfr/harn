@@ -1,6 +1,7 @@
 use crate::provider::ModelRef;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,10 +25,54 @@ pub struct Message {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Replay {
     pub api: String,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub phases: std::collections::BTreeMap<usize, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub namespaces: std::collections::BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_phases"
+    )]
+    pub phases: BTreeMap<usize, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub namespaces: BTreeMap<String, String>,
+}
+
+fn deserialize_phases<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<usize, String>, D::Error> {
+    // Tagged enums buffer JSON object keys as strings, losing serde_json's
+    // usual conversion back to integer keys.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Index {
+        Text(String),
+        Number(usize),
+    }
+
+    struct Phases;
+    impl<'de> de::Visitor<'de> for Phases {
+        type Value = BTreeMap<usize, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of content indices to phases")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut phases = BTreeMap::new();
+            while let Some((index, phase)) = map.next_entry()? {
+                let index = match index {
+                    Index::Text(key) => key.parse().map_err(de::Error::custom)?,
+                    Index::Number(index) => index,
+                };
+                phases.insert(index, phase);
+            }
+            Ok(phases)
+        }
+    }
+
+    if deserializer.is_human_readable() {
+        deserializer.deserialize_map(Phases)
+    } else {
+        BTreeMap::deserialize(deserializer)
+    }
 }
 
 impl Message {
@@ -170,6 +215,21 @@ pub fn for_model(messages: &[Message], model: &ModelRef) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_phases_accept_integer_keys_and_reject_invalid_indices() {
+        use serde::de::value::{Error, MapDeserializer};
+        let map = MapDeserializer::<_, Error>::new([(3_usize, "commentary")].into_iter());
+        assert_eq!(
+            deserialize_phases(map).unwrap(),
+            [(3, "commentary".into())].into()
+        );
+
+        for key in ["-1", "unknown", "18446744073709551616"] {
+            let map = MapDeserializer::<_, Error>::new([(key, "commentary")].into_iter());
+            assert!(deserialize_phases(map).is_err(), "accepted index {key}");
+        }
+    }
 
     #[test]
     fn thinking_is_model_specific() {
