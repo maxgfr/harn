@@ -2,7 +2,7 @@ use super::{Tool, ToolCtx, ToolOutput, arg, output, spec};
 use crate::provider::ToolSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt::Write, fs, ops::Range};
+use std::{fmt::Write, ops::Range};
 
 pub struct Edit;
 
@@ -71,6 +71,12 @@ fn locate(original: &str, needle: &str) -> Result<Range<usize>, String> {
         let (needle, _) = fuzzy(needle);
         found = matches(&haystack, &needle)
             .into_iter()
+            .filter(|r| {
+                (r.start == 0 || haystack[..r.start].ends_with('\n'))
+                    && (needle.ends_with('\n')
+                        || r.end == haystack.len()
+                        || haystack[r.end..].starts_with('\n'))
+            })
             .filter_map(|r| {
                 let first = map.binary_search_by_key(&r.start, |(n, _)| n.start).ok()?;
                 let last = map.binary_search_by_key(&r.end, |(n, _)| n.end).ok()?;
@@ -101,11 +107,27 @@ fn apply(original: &str, edits: &[Replacement]) -> Result<(String, String), Stri
         Some(s) => ("\u{feff}", s),
         None => ("", original),
     };
-    let crlf = original.contains("\r\n");
-    let original = lf(original);
+    let normalized = lf(original);
+    let mut removed = Vec::new();
+    for (i, _) in original.match_indices("\r\n") {
+        removed.push(i - removed.len());
+    }
+    let raw = |offset: usize| offset + removed.partition_point(|&cr| cr < offset);
+
     let mut ranges = Vec::new();
     for e in edits {
-        ranges.push((locate(&original, &lf(&e.old_text))?, lf(&e.new_text)));
+        let span = locate(&normalized, &lf(&e.old_text))?;
+        let span = raw(span.start)..raw(span.end);
+        let mut new = lf(&e.new_text);
+        let local = &original[span.start..];
+        let first = local
+            .find('\n')
+            .map(|i| &local[..i])
+            .or_else(|| original[..span.start].rfind('\n').map(|i| &original[..i]));
+        if first.is_some_and(|s| s.ends_with('\r')) {
+            new = new.replace('\n', "\r\n");
+        }
+        ranges.push((span, new));
     }
     ranges.sort_by_key(|(r, _)| r.start);
     let mut cursor = 0;
@@ -140,9 +162,6 @@ fn apply(original: &str, edits: &[Replacement]) -> Result<(String, String), Stri
         cursor = range.end;
     }
     result.push_str(&original[cursor..]);
-    if crlf {
-        result = result.replace('\n', "\r\n");
-    }
     Ok((format!("{bom}{result}"), summary))
 }
 
@@ -158,7 +177,7 @@ impl Tool for Edit {
 
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         output((|| {
-            let path = ctx.resolve(arg(args, "path")?);
+            let path = ctx.resolve(arg(args, "path")?)?;
             let edits: Vec<Replacement> = match args.get("edits") {
                 Some(Value::String(s)) => {
                     serde_json::from_str(s).map_err(|e| format!("invalid edits: {e}"))?
@@ -174,9 +193,10 @@ impl Tool for Edit {
             if edits.is_empty() {
                 return Err("edits must not be empty".into());
             }
-            let original = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let original = super::atomic::read_text(&path).map_err(|e| e.to_string())?;
             let (result, diff) = apply(&original, &edits)?;
-            fs::write(&path, result).map_err(|e| e.to_string())?;
+            super::atomic::replace(&path, result.as_bytes(), Some(original.as_bytes()))
+                .map_err(|e| e.to_string())?;
             Ok(format!(
                 "Edited {} ({} replacements)\n{diff}",
                 path.display(),
@@ -189,11 +209,20 @@ impl Tool for Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     fn replacement(old: &str, new: &str) -> Replacement {
         Replacement {
             old_text: old.into(),
             new_text: new.into(),
         }
+    }
+    #[test]
+    fn mixed_endings_and_whole_line_fallback() {
+        assert_eq!(
+            apply("a\nb\r\nc\n", &[replacement("b", "d\ne")]).unwrap().0,
+            "a\nd\r\ne\r\nc\n"
+        );
+        assert!(apply("let foobar = 1;", &[replacement("foo ", "x")]).is_err());
     }
     #[test]
     fn unique_and_original() {

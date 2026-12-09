@@ -19,6 +19,8 @@ fn oversized() -> io::Error {
 pub struct Sse<R> {
     reader: R,
     done: bool,
+    remaining: usize,
+    frames: usize,
 }
 
 impl<R: BufRead> Sse<R> {
@@ -26,6 +28,8 @@ impl<R: BufRead> Sse<R> {
         Self {
             reader,
             done: false,
+            remaining: 32 * 1024 * 1024,
+            frames: 0,
         }
     }
 
@@ -53,10 +57,11 @@ impl<R: BufRead> Sse<R> {
                     .iter()
                     .position(|b| *b == b'\n')
                     .map_or(bytes.len(), |i| i + 1);
-                if end > MAX_FRAME_BYTES - line.len() {
+                if end > self.remaining || end > MAX_FRAME_BYTES - line.len() {
                     self.done = true;
                     return Err(oversized());
                 }
+                self.remaining -= end;
                 let newline = bytes[end - 1] == b'\n';
                 line.extend_from_slice(&bytes[..end]);
                 self.reader.consume(end);
@@ -78,15 +83,18 @@ impl<R: BufRead> Sse<R> {
             if line.is_empty() || eof {
                 if eof {
                     self.done = true;
+                    return Ok(None);
                 }
                 if has_data {
+                    self.frames += 1;
+                    if self.frames > 100_000 {
+                        self.done = true;
+                        return Err(oversized());
+                    }
                     if data == "[DONE]" {
                         self.done = true;
                     }
                     return Ok(Some(Frame { event, data }));
-                }
-                if eof {
-                    return Ok(None);
                 }
                 event = None;
                 frame_bytes = 0;
@@ -170,7 +178,11 @@ mod tests {
 
     #[test]
     fn eof_and_cancel() {
-        assert_eq!(Sse::new(&b"data: x"[..]).next().unwrap().unwrap().data, "x");
+        assert!(Sse::new(&b"data: x"[..]).next().is_none());
+        let mut sse = Sse::new(&b"data: x\n\ndata: y\n\n"[..]);
+        sse.remaining = 12;
+        assert!(sse.next().unwrap().is_ok());
+        assert!(sse.next().unwrap().is_err());
         assert!(
             Sse::new(&b"data: x"[..])
                 .next_frame(&AtomicBool::new(true))

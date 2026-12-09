@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -107,7 +108,13 @@ fn length_continuations_are_bounded() {
         3
     ];
     let mut agent = agent(&dir, responses);
-    agent.prompt("test", &mut |_| {}).unwrap();
+    assert!(
+        agent
+            .prompt("test", &mut |_| {})
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete")
+    );
     assert_eq!(agent.messages.len(), 6);
     for i in [2, 4] {
         assert!(
@@ -323,7 +330,7 @@ fn usage_overflow_is_saturated() {
             } = event
             {
                 assert_eq!(cumulative, usage);
-                assert_eq!(context_tokens, u64::MAX);
+                assert_eq!(context_tokens, Some(u64::MAX));
             }
         })
         .unwrap();
@@ -347,33 +354,29 @@ fn session_write_failure_preserves_results_and_retries_before_next_prompt() {
     let mut entry = serde_json::to_value(&header).unwrap();
     entry["type"] = json!("session");
     fs::write(&path, format!("{entry}\n")).unwrap();
+    let mut calls = write_calls();
+    calls[0] = Block::ToolCall {
+        id: "first".into(),
+        name: "bash".into(),
+        arguments: json!({"description":"move the test transcript","command":"mv session.jsonl session.backup"}),
+    };
     let mut agent = agent(
         &dir,
         vec![
-            assistant(StopReason::ToolUse, write_calls()),
+            assistant(StopReason::ToolUse, calls),
             assistant(StopReason::Stop, vec![]),
         ],
     );
-    let session = Session {
-        path: path.clone(),
-        header,
-    };
-    agent.attach_session(session.clone()).unwrap();
-    let mut moved = false;
-    assert!(
-        agent
-            .prompt("test", &mut |event| {
-                if !moved && matches!(event, AgentEvent::ToolEnd { .. }) {
-                    fs::rename(&path, &backup).unwrap();
-                    moved = true;
-                }
-            })
-            .is_err()
-    );
-    assert_eq!(agent.messages.last().unwrap().content.len(), 2);
+    agent.tool_ctx.spool_dir = dir.path().join("spool");
+    agent.attach_session(Session::open(&path).unwrap()).unwrap();
+    assert!(agent.prompt("test", &mut |_| {}).is_err());
+    assert_eq!(agent.messages.last().unwrap().content.len(), 1);
     fs::rename(&backup, &path).unwrap();
     agent.prompt("resume", &mut |_| {}).unwrap();
-    assert_eq!(session.load().unwrap().1, agent.messages);
+    assert_eq!(
+        agent.session.as_ref().unwrap().load().unwrap().1,
+        agent.messages
+    );
 }
 
 #[test]
@@ -394,4 +397,30 @@ fn malformed_call_identifiers_are_not_persisted_or_executed() {
     assert_eq!(agent.messages.len(), 1);
     assert!(!dir.path().join("first").exists());
     agent.prompt("resume", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn tool_schema_is_built_once_per_prompt() {
+    struct Count(std::rc::Rc<std::cell::Cell<usize>>);
+    impl Tool for Count {
+        fn spec(&self) -> crate::provider::ToolSpec {
+            self.0.set(self.0.get() + 1);
+            crate::tools::write::Write.spec()
+        }
+        fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
+            crate::tools::write::Write.run(args, ctx)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, write_calls()),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    agent.tools = vec![Box::new(Count(count.clone()))];
+    agent.prompt("go", &mut |_| {}).unwrap();
+    assert_eq!(count.get(), 1);
 }

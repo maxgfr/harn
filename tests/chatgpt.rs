@@ -100,8 +100,10 @@ fn auth_file(dir: &tempfile::TempDir) -> Value {
 fn run(dir: &tempfile::TempDir, base: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_harn"))
         .env("HARN_HOME", dir.path())
-        .env("HARN_OPENAI_AUTH_BASE", base)
-        .env("OPENAI_BASE_URL", format!("{base}/v1"))
+        .env("HARN_TEST_LOOPBACK", "1")
+        .env("HARN_TEST_OPENAI_ORIGIN", base)
+        .env("HARN_OPENAI_AUTH_BASE", "http://127.0.0.1:1")
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -344,3 +346,6 @@ fn plan_namespaced_tool_history() {
     assert_eq!(input[3]["call_id"], "call_1");
     assert!(input[3]["output"].as_str().unwrap().contains("sample text"));
 }
+
+#[path = "support/oidc.rs"]
+mod oidc;

@@ -1,3 +1,4 @@
+mod atomic;
 pub mod bash;
 pub mod edit;
 pub mod read;
@@ -55,6 +56,7 @@ pub struct ToolCtx {
     pub cancel: Arc<AtomicBool>,
     pub spool_dir: PathBuf,
     pub filter_env: bool,
+    pub credential_vars: Vec<String>,
     counter: AtomicU64,
 }
 
@@ -76,20 +78,25 @@ impl ToolCtx {
         Self {
             cwd,
             cancel,
-            spool_dir: config::harn_home().join("tmp").join(session),
+            spool_dir: config::harn_home()
+                .map(|p| p.join("tmp").join(session))
+                .unwrap_or_default(),
             filter_env: true,
+            credential_vars: vec![],
             counter: AtomicU64::new(0),
         }
     }
 
-    pub fn resolve(&self, path: &str) -> PathBuf {
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, String> {
         if path == "~" {
-            return config::home_dir();
+            return config::home_dir().map_err(|e| e.to_string());
         }
         if let Some(rest) = path.strip_prefix("~/") {
-            return config::home_dir().join(rest);
+            return config::home_dir()
+                .map(|home| home.join(rest))
+                .map_err(|e| e.to_string());
         }
-        self.cwd.join(Path::new(path))
+        Ok(self.cwd.join(Path::new(path)))
     }
 
     pub fn next_spool(&self) -> PathBuf {

@@ -1,3 +1,8 @@
+mod http;
+#[cfg(test)]
+use http::streaming_agent;
+pub(crate) use http::with_cancel;
+use http::{http_post, with_http};
 pub mod anthropic;
 pub mod openai_chat;
 pub mod openai_responses;
@@ -72,6 +77,17 @@ pub enum Event {
 }
 
 pub trait Provider {
+    fn credential_vars(&self) -> &[String] {
+        &[]
+    }
+    fn default_max_tokens(&self) -> u32 {
+        8192
+    }
+    /// Built-in adapters filter provider-specific state while serializing.
+    fn filters_history(&self) -> bool {
+        false
+    }
+
     fn stream(
         &self,
         req: &Request,
@@ -110,9 +126,9 @@ impl ProviderError {
 
     pub(crate) fn stream_error(value: &Value) -> Self {
         let mut e = Self::new("provider reported a streaming error");
-        let kind = value["type"]
+        let kind = value["code"]
             .as_str()
-            .or(value["code"].as_str())
+            .or(value["type"].as_str())
             .unwrap_or("");
         e.transient = matches!(
             kind,
@@ -162,6 +178,11 @@ impl fmt::Display for ProviderError {
         if let Some(status) = self.status {
             write!(f, " (HTTP {status})")?;
         }
+        if let Some(after) = self.retry_after
+            && after > Duration::from_secs(60)
+        {
+            write!(f, " (retry after {} seconds)", after.as_secs())?;
+        }
         Ok(())
     }
 }
@@ -176,6 +197,9 @@ pub fn with_retry<T>(
         match result {
             Err(e) if n < 4 && e.retryable() && !cancel.load(Ordering::Relaxed) => {
                 let delay = e.retry_after.unwrap_or(Duration::from_secs(1 << n));
+                if delay > Duration::from_secs(60) {
+                    return Err(e);
+                }
                 let start = Instant::now();
                 while start.elapsed() < delay && !cancel.load(Ordering::Relaxed) {
                     thread::sleep(
@@ -260,67 +284,13 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     Some(date.duration_since(now).unwrap_or_default())
 }
 
-fn streaming_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_resolve(Some(Duration::from_secs(30)))
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(300)))
-        .timeout_per_write(Some(Duration::from_secs(300)))
-        .build()
-        .into()
-}
-
-pub(crate) fn http_post(
-    url: &str,
-    headers: &[(&str, &str)],
-    body: &Value,
-) -> Result<ureq::Body, ProviderError> {
-    let agent = streaming_agent();
-    let mut request = agent
-        .post(url)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream");
-    for (name, value) in headers {
-        request = request.header(*name, *value);
+const MAX_ITEMS: usize = 4096;
+fn item_index(index: u64) -> Result<u64, ProviderError> {
+    if index < MAX_ITEMS as u64 {
+        Ok(index)
+    } else {
+        Err(ProviderError::new("provider response exceeds item limit"))
     }
-    let mut response = request.send(body.to_string()).map_err(|err| match err {
-        ureq::Error::Io(e) => ProviderError::io(e),
-        ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) => {
-            let mut e = ProviderError::new("provider connection failed");
-            e.transient = true;
-            e
-        }
-        _ => ProviderError::new("provider request failed"),
-    })?;
-    if !response.status().is_success() {
-        let mut err = ProviderError::new("provider request failed");
-        err.status = Some(response.status().as_u16());
-        err.request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        err.retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| retry_delay(v, SystemTime::now()));
-        err.body = response.body_mut().read_to_string().ok().map(|mut s| {
-            for (name, secret) in headers {
-                if (*name == "authorization" || *name == "x-api-key") && !secret.is_empty() {
-                    s = s.replace(secret, "[redacted]");
-                    if let Some(key) = secret.strip_prefix("Bearer ").filter(|k| !k.is_empty()) {
-                        s = s.replace(key, "[redacted]");
-                    }
-                }
-            }
-            s
-        });
-        return Err(err);
-    }
-    Ok(response.into_body())
 }
 
 pub fn from_model_ref(
@@ -335,12 +305,53 @@ pub fn from_model_ref_with_account(
     config: &Config,
     account: Option<&str>,
 ) -> Result<Box<dyn Provider>, ProviderError> {
+    let inner = build(model, config, account)?;
+    let vars: Vec<_> = config
+        .providers
+        .values()
+        .filter_map(|p| p.api_key_env.clone())
+        .collect();
+    if vars.is_empty() {
+        Ok(inner)
+    } else {
+        Ok(Box::new(Configured { inner, vars }))
+    }
+}
+
+struct Configured {
+    inner: Box<dyn Provider>,
+    vars: Vec<String>,
+}
+impl Provider for Configured {
+    fn credential_vars(&self) -> &[String] {
+        &self.vars
+    }
+    fn filters_history(&self) -> bool {
+        self.inner.filters_history()
+    }
+    fn default_max_tokens(&self) -> u32 {
+        self.inner.default_max_tokens()
+    }
+    fn stream(
+        &self,
+        req: &Request,
+        on: &mut dyn FnMut(&Event),
+        cancel: &AtomicBool,
+    ) -> Result<Message, ProviderError> {
+        self.inner.stream(req, on, cancel)
+    }
+}
+
+fn build(
+    model: &ModelRef,
+    config: &Config,
+    account: Option<&str>,
+) -> Result<Box<dyn Provider>, ProviderError> {
     use std::env;
     if model.provider == "chatgpt" {
-        let session = crate::auth::Store::default().session(account)?;
+        let session = crate::auth::Store::from_env()?.session(account)?;
         return Ok(Box::new(openai_responses::OpenAiResponses::chatgpt(
             model.clone(),
-            crate::auth::api_base(),
             session,
         )));
     }
@@ -402,50 +413,4 @@ pub fn from_model_ref_with_account(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn retry_status_and_header() {
-        let mut err = ProviderError::new("retry");
-        err.status = Some(429);
-        err.retry_after = Some(Duration::ZERO);
-        let mut count = 0;
-        let result = with_retry(&AtomicBool::new(false), || {
-            count += 1;
-            Err::<(), _>(err.clone())
-        });
-        assert!(result.is_err());
-        assert_eq!(count, 5);
-        err.status = Some(401);
-        assert!(!err.retryable());
-        assert_eq!(retry_delay("5", UNIX_EPOCH), Some(Duration::from_secs(5)));
-        assert_eq!(
-            retry_delay("Thu, 01 Jan 1970 00:00:05 GMT", UNIX_EPOCH),
-            Some(Duration::from_secs(5))
-        );
-        assert!(retry_delay("bad", UNIX_EPOCH).is_none());
-    }
-
-    #[test]
-    fn streaming_timeouts_are_idle_not_total() {
-        let agent = streaming_agent();
-        let config = agent.config();
-        assert_eq!(config.timeouts().connect, Some(Duration::from_secs(30)));
-        assert_eq!(config.timeout_per_read(), Some(Duration::from_secs(300)));
-        assert_eq!(config.timeouts().global, None);
-        assert_eq!(config.timeouts().recv_body, None);
-        let timeout = ProviderError::io(ureq::Error::Timeout(ureq::Timeout::PerRead).into_io());
-        assert!(timeout.retryable());
-        assert!(timeout.to_string().contains("timed out"));
-    }
-
-    #[test]
-    fn model_ref_parsing() {
-        let model: ModelRef = "openrouter/anthropic/claude-sonnet".parse().unwrap();
-        assert_eq!(model.provider, "openrouter");
-        assert_eq!(model.model, "anthropic/claude-sonnet");
-        for bad in ["", "openai", "/model", "openai/"] {
-            assert!(bad.parse::<ModelRef>().is_err());
-        }
-    }
-}
+mod tests;

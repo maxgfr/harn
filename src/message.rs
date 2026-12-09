@@ -17,6 +17,17 @@ pub struct Message {
     pub model: Option<ModelRef>,
     pub usage: Option<Usage>,
     pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Replay {
+    pub api: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub phases: std::collections::BTreeMap<usize, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub namespaces: std::collections::BTreeMap<String, String>,
 }
 
 impl Message {
@@ -27,6 +38,7 @@ impl Message {
             model: None,
             usage: None,
             stop_reason: None,
+            replay: None,
         }
     }
 
@@ -121,12 +133,22 @@ pub(crate) fn pending_tool_results(messages: &[Message]) -> Vec<Block> {
         .collect()
 }
 
+pub(crate) fn keep_thinking(m: &Message, model: &ModelRef, api: &str) -> bool {
+    if let Some(replay) = &m.replay {
+        return replay.api == api && (api == "anthropic" || m.model.as_ref() == Some(model));
+    }
+    m.model.as_ref() == Some(model)
+        || (api == "anthropic" && m.model.as_ref().is_some_and(|m| m.provider == "anthropic"))
+}
+
 pub fn for_model(messages: &[Message], model: &ModelRef) -> Vec<Message> {
     messages
         .iter()
         .cloned()
         .filter_map(|mut message| {
-            if message.model.as_ref() != Some(model) {
+            if message.model.as_ref() != Some(model)
+                && !(model.provider == "anthropic" && keep_thinking(&message, model, "anthropic"))
+            {
                 message
                     .content
                     .retain(|b| !matches!(b, Block::Thinking { .. }));
@@ -153,11 +175,34 @@ mod tests {
             Block::Text { text: "hi".into() },
         ];
         assert_eq!(for_model(&[message.clone()], &model), vec![message.clone()]);
-        for other in ["anthropic/b", "openrouter/a"] {
+        assert_eq!(
+            for_model(&[message.clone()], &"anthropic/b".parse().unwrap()),
+            vec![message.clone()]
+        );
+        for other in ["openrouter/a", "openai/a"] {
             assert_eq!(
                 for_model(&[message.clone()], &other.parse().unwrap())[0].content,
                 vec![Block::Text { text: "hi".into() }]
             );
         }
+    }
+    #[test]
+    fn signed_empty_thinking_survives_anthropic_handoff_only() {
+        let mut m = Message::assistant(&"private/old".parse().unwrap());
+        m.content.push(Block::Thinking {
+            text: "".into(),
+            signature: Some("signed".into()),
+            opaque: None,
+        });
+        m.replay = Some(Replay {
+            api: "anthropic".into(),
+            ..Default::default()
+        });
+        assert!(keep_thinking(
+            &m,
+            &"other/new".parse().unwrap(),
+            "anthropic"
+        ));
+        assert!(!keep_thinking(&m, m.model.as_ref().unwrap(), "openai-chat"));
     }
 }

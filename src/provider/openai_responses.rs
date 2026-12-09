@@ -1,7 +1,9 @@
-use super::{Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse};
+use super::{
+    Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse, with_http,
+};
 use crate::{
     auth::{ChatGptSession, USAGE_URL},
-    message::{Block, Message, Role, StopReason, Usage, for_model},
+    message::{Block, Message, Replay, Role, StopReason, Usage, keep_thinking},
 };
 use serde_json::{Value, json};
 use std::{
@@ -32,10 +34,10 @@ impl OpenAiResponses {
         }
     }
 
-    pub fn chatgpt(model: ModelRef, base_url: impl Into<String>, session: ChatGptSession) -> Self {
+    pub fn chatgpt(model: ModelRef, session: ChatGptSession) -> Self {
         Self {
             model,
-            base_url: base_url.into(),
+            base_url: crate::auth::resource_base(),
             auth: Auth::ChatGpt(session),
         }
     }
@@ -47,29 +49,74 @@ impl OpenAiResponses {
     fn payload(&self, req: &Request) -> Value {
         let mut input = Vec::new();
         let mut names = BTreeMap::new();
-        for m in for_model(&req.messages, &self.model) {
-            let own_model = m.model.as_ref() == Some(&self.model);
-            for block in m.content {
+        let mut foreign = std::collections::HashSet::new();
+        for m in &req.messages {
+            let compatible = m
+                .replay
+                .as_ref()
+                .is_none_or(|r| r.api == "openai-responses")
+                && m.model
+                    .as_ref()
+                    .is_some_and(|model| model.provider == self.model.provider);
+            for (index, block) in m.content.iter().enumerate() {
                 match block {
-                    Block::Text { text } => input.push(json!({"type":"message","role":if m.role == Role::Assistant {"assistant"} else {"user"},"content":text})),
-                    Block::Thinking { opaque: Some(mut item), .. } if item["type"] == "reasoning" && item["encrypted_content"].is_string() => {
-                        // Stateless requests cannot refer to server-side item IDs.
-                        if let Some(o) = item.as_object_mut() { o.remove("id"); o.remove("status"); }
-                        input.push(item);
-                    }
-                    Block::Thinking { .. } => {}
-                    Block::ToolCall { id, name, arguments } => {
-                        let mut item = json!({"type":"function_call","call_id":id,"name":name,"arguments":match arguments { Value::String(raw) => raw, other => other.to_string() }});
-                        if self.plan() && own_model {
-                            item["namespace"] = json!(NAMESPACE);
-                            names.insert(id, name);
+                    Block::Text { text } => {
+                        let mut item = json!({"type":"message","role":if m.role==Role::Assistant {"assistant"} else {"user"},"content":text});
+                        if compatible
+                            && let Some(phase) =
+                                m.replay.as_ref().and_then(|r| r.phases.get(&index))
+                        {
+                            item["phase"] = json!(phase);
                         }
                         input.push(item);
                     }
-                    Block::ToolResult { call_id, content, .. } => {
+                    Block::Thinking {
+                        opaque: Some(item), ..
+                    } if keep_thinking(m, &self.model, "openai-responses")
+                        && item["type"] == "reasoning"
+                        && item["encrypted_content"].is_string() =>
+                    {
+                        let mut item = item.clone();
+                        if let Some(o) = item.as_object_mut() {
+                            o.remove("id");
+                            o.remove("status");
+                        }
+                        input.push(item);
+                    }
+                    Block::Thinking { .. } => {}
+                    Block::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        if !compatible && m.model.is_some() {
+                            foreign.insert(id);
+                            input.push(json!({"role":"assistant","content":format!("Previous tool call {name} ({id}): {arguments}")}));
+                            continue;
+                        }
+                        let mut item = json!({"type":"function_call","call_id":id,"name":name,"arguments":match arguments {Value::String(raw)=>raw.clone(), other=>other.to_string()}});
+                        if let Some(ns) = m
+                            .replay
+                            .as_ref()
+                            .and_then(|r| r.namespaces.get(id))
+                            .map(String::as_str)
+                            .or_else(|| self.plan().then_some(NAMESPACE))
+                        {
+                            item["namespace"] = json!(ns);
+                            names.insert(id, (name, ns));
+                        }
+                        input.push(item);
+                    }
+                    Block::ToolResult {
+                        call_id, content, ..
+                    } => {
+                        if foreign.remove(call_id) {
+                            input.push(json!({"role":"user","content":format!("Previous tool result ({call_id}): {content}")}));
+                            continue;
+                        }
                         let mut item = json!({"type":"function_call_output","call_id":call_id,"output":content});
-                        if let Some(name) = names.get(&call_id) {
-                            item["namespace"] = json!(NAMESPACE);
+                        if let Some((name, ns)) = names.get(call_id) {
+                            item["namespace"] = json!(ns);
                             item["name"] = json!(name);
                         }
                         input.push(item);
@@ -98,7 +145,12 @@ impl OpenAiResponses {
         body
     }
 
-    fn open(&self, req: &Request) -> Result<ureq::Body, ProviderError> {
+    fn open(
+        &self,
+        agent: &ureq::Agent,
+        cancel: &AtomicBool,
+        req: &Request,
+    ) -> Result<ureq::Body, ProviderError> {
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
         let payload = self.payload(req);
         let send = |token: Option<&str>| {
@@ -108,16 +160,16 @@ impl OpenAiResponses {
                 .map(|s| ("authorization", s))
                 .into_iter()
                 .collect();
-            http_post(&url, &headers, &payload)
+            http_post(agent, &url, &headers, &payload)
         };
         let body = match &self.auth {
             Auth::ApiKey(key) => send(key.as_deref()),
             Auth::ChatGpt(session) => {
-                let token = session.access_token(None)?;
+                let token = session.access_token_cancellable(None, cancel)?;
                 match send(Some(&token)) {
-                    Err(e) if e.status == Some(401) => {
-                        send(Some(&session.access_token(Some(&token))?))
-                    }
+                    Err(e) if e.status == Some(401) => send(Some(
+                        &session.access_token_cancellable(Some(&token), cancel)?,
+                    )),
                     other => other,
                 }
             }
@@ -176,12 +228,21 @@ struct Item {
     name: String,
     args: String,
     opaque: Option<Value>,
+    phase: Option<String>,
+    namespace: Option<String>,
+    status: Option<String>,
 }
 
 impl Item {
     fn update(&mut self, item: &Value, on: &mut dyn FnMut(&Event)) {
         match item["type"].as_str() {
             Some("function_call") => {
+                if let Some(ns) = item["namespace"].as_str() {
+                    self.namespace = Some(ns.into());
+                }
+                if let Some(status) = item["status"].as_str() {
+                    self.status = Some(status.into());
+                }
                 let first = self.id.is_empty();
                 if let Some(id) = item["call_id"].as_str() {
                     self.id = id.into();
@@ -215,12 +276,20 @@ impl Item {
                 }
             }
             Some("message") => {
+                if let Some(phase) = item["phase"].as_str() {
+                    self.phase = Some(phase.into());
+                }
                 if let Some(content) = item["content"].as_array() {
                     let text = content
                         .iter()
                         .filter_map(|s| s["text"].as_str().or(s["refusal"].as_str()))
                         .collect::<String>();
                     if !text.is_empty() {
+                        if let Some(extra) = text.strip_prefix(&self.text)
+                            && !extra.is_empty()
+                        {
+                            on(&Event::TextDelta(extra.into()));
+                        }
                         self.text = text;
                     }
                 }
@@ -253,139 +322,170 @@ impl Item {
 }
 
 impl Provider for OpenAiResponses {
+    fn filters_history(&self) -> bool {
+        true
+    }
     fn stream(
         &self,
         req: &Request,
         on: &mut dyn FnMut(&Event),
         cancel: &AtomicBool,
     ) -> Result<Message, ProviderError> {
-        let mut message = Message::assistant(&self.model);
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(finish(message, cancel, on));
-        }
-        let body = self.open(req)?;
-        let mut sse = Sse::new(BufReader::new(body.into_reader()));
-        let mut items = BTreeMap::<u64, Item>::new();
-        while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
-            if frame.data == "[DONE]" {
-                break;
-            }
-            let v: Value = serde_json::from_str(&frame.data)
-                .map_err(|_| ProviderError::new("invalid Responses stream JSON"))?;
-            let kind = v["type"].as_str().or(frame.event.as_deref()).unwrap_or("");
-            let index = v["output_index"].as_u64().unwrap_or(0);
-            match kind {
-                "response.output_item.added" | "response.output_item.done" => {
-                    items.entry(index).or_default().update(&v["item"], on)
+        with_http(
+            self.plan() && self.base_url.starts_with("http://127.0.0.1:"),
+            cancel,
+            |agent| {
+                let mut message = Message::assistant(&self.model);
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(finish(message, cancel, on));
                 }
-                "response.output_text.delta"
-                | "response.reasoning_summary_text.delta"
-                | "response.function_call_arguments.delta" => {
-                    if let Some(delta) = v["delta"].as_str() {
-                        let item = items.entry(index).or_default();
-                        match kind {
-                            "response.output_text.delta" => {
-                                item.text.push_str(delta);
-                                on(&Event::TextDelta(delta.into()));
+                let body = self.open(agent, cancel, req)?;
+                let mut sse = Sse::new(BufReader::new(body.into_reader()));
+                let mut items = BTreeMap::<u64, Item>::new();
+                while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
+                    if frame.data == "[DONE]" {
+                        break;
+                    }
+                    let v: Value = serde_json::from_str(&frame.data)
+                        .map_err(|_| ProviderError::new("invalid Responses stream JSON"))?;
+                    let kind = v["type"].as_str().or(frame.event.as_deref()).unwrap_or("");
+                    let index = super::item_index(v["output_index"].as_u64().unwrap_or(0))?;
+                    match kind {
+                        "response.output_item.added" | "response.output_item.done" => {
+                            let item = items.entry(index).or_default();
+                            item.update(&v["item"], on);
+                            if kind == "response.output_item.done"
+                                && v["item"].get("status").is_none()
+                                && item.status.as_deref() == Some("in_progress")
+                            {
+                                item.status = Some("completed".into());
                             }
-                            "response.reasoning_summary_text.delta" => {
-                                item.thinking.push_str(delta);
-                                on(&Event::ThinkingDelta(delta.into()));
+                        }
+                        "response.output_text.delta"
+                        | "response.refusal.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.function_call_arguments.delta" => {
+                            if let Some(delta) = v["delta"].as_str() {
+                                let item = items.entry(index).or_default();
+                                match kind {
+                                    "response.output_text.delta" | "response.refusal.delta" => {
+                                        item.text.push_str(delta);
+                                        on(&Event::TextDelta(delta.into()));
+                                    }
+                                    "response.reasoning_summary_text.delta" => {
+                                        item.thinking.push_str(delta);
+                                        on(&Event::ThinkingDelta(delta.into()));
+                                    }
+                                    _ => {
+                                        item.args.push_str(delta);
+                                        on(&Event::ToolCallDelta {
+                                            id: item.id.clone(),
+                                            partial_json: delta.into(),
+                                        });
+                                    }
+                                }
                             }
-                            _ => {
-                                item.args.push_str(delta);
-                                on(&Event::ToolCallDelta {
-                                    id: item.id.clone(),
-                                    partial_json: delta.into(),
+                        }
+                        "response.completed" | "response.incomplete" => {
+                            let response = &v["response"];
+                            if let Some(output) = response["output"].as_array() {
+                                for (i, item) in output.iter().enumerate() {
+                                    items
+                                        .entry(super::item_index(i as u64)?)
+                                        .or_default()
+                                        .update(item, on);
+                                }
+                            }
+                            if kind == "response.completed"
+                                && items.values().any(|i| {
+                                    !i.id.is_empty()
+                                        && i.status.as_deref().is_some_and(|s| s != "completed")
+                                })
+                            {
+                                return Err(ProviderError::new("incomplete Responses tool call"));
+                            }
+                            let u = &response["usage"];
+                            if u.is_object() {
+                                let cache = u["input_tokens_details"]["cached_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0);
+                                let write = u["input_tokens_details"]["cache_write_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0);
+                                message.usage = Some(Usage {
+                                    input: u["input_tokens"]
+                                        .as_u64()
+                                        .unwrap_or(0)
+                                        .saturating_sub(cache)
+                                        .saturating_sub(write),
+                                    output: u["output_tokens"].as_u64().unwrap_or(0),
+                                    cache_read: cache,
+                                    cache_write: write,
                                 });
                             }
+                            message.stop_reason = Some(if kind == "response.incomplete" {
+                                match response["incomplete_details"]["reason"].as_str() {
+                                    Some("max_output_tokens") => StopReason::Length,
+                                    other => {
+                                        return Err(ProviderError::new(format!(
+                                            "Responses incomplete: {}",
+                                            other.unwrap_or("unspecified reason")
+                                        )));
+                                    }
+                                }
+                            } else if items.values().any(|i| !i.id.is_empty()) {
+                                StopReason::ToolUse
+                            } else {
+                                StopReason::Stop
+                            });
+                            break;
                         }
-                    }
-                }
-                "response.completed" | "response.incomplete" => {
-                    let response = &v["response"];
-                    if let Some(output) = response["output"].as_array() {
-                        for (i, item) in output.iter().enumerate() {
-                            items.entry(i as u64).or_default().update(item, on);
+                        "response.failed" | "error" => {
+                            let err = if kind == "response.failed" {
+                                &v["response"]["error"]
+                            } else if v["error"].is_object() {
+                                &v["error"]
+                            } else {
+                                &v
+                            };
+                            let mut error = ProviderError::stream_error(err);
+                            if self.plan() {
+                                apply_plan_error(&mut error, err);
+                            }
+                            return Err(error);
                         }
+                        _ => {}
                     }
-                    let u = &response["usage"];
-                    if u.is_object() {
-                        let cache = u["input_tokens_details"]["cached_tokens"]
-                            .as_u64()
-                            .unwrap_or(0);
-                        message.usage = Some(Usage {
-                            input: u["input_tokens"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                .saturating_sub(cache),
-                            output: u["output_tokens"].as_u64().unwrap_or(0),
-                            cache_read: cache,
-                            cache_write: 0,
-                        });
-                    }
-                    message.stop_reason = Some(if kind == "response.incomplete" {
-                        StopReason::Length
-                    } else if items.values().any(|i| !i.id.is_empty()) {
-                        StopReason::ToolUse
-                    } else {
-                        StopReason::Stop
-                    });
-                    break;
                 }
-                "response.failed" | "error" => {
-                    let err = if kind == "response.failed" {
-                        &v["response"]["error"]
-                    } else if v["error"].is_object() {
-                        &v["error"]
-                    } else {
-                        &v
-                    };
-                    let mut error = ProviderError::stream_error(err);
-                    if self.plan() {
-                        apply_plan_error(&mut error, err);
-                    }
-                    return Err(error);
+                if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
+                    return Err(ProviderError::io(std::io::Error::from(
+                        std::io::ErrorKind::UnexpectedEof,
+                    )));
                 }
-                _ => {}
-            }
-        }
-        if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
-            return Err(ProviderError::io(std::io::Error::from(
-                std::io::ErrorKind::UnexpectedEof,
-            )));
-        }
-        message.content = items.into_values().flat_map(Item::blocks).collect();
-        Ok(finish(message, cancel, on))
+                let mut replay = Replay {
+                    api: "openai-responses".into(),
+                    ..Default::default()
+                };
+                for mut item in items.into_values() {
+                    if let Some(ns) = item.namespace.take() {
+                        replay.namespaces.insert(item.id.clone(), ns);
+                    }
+                    let phase = item.phase.take();
+                    for block in item.blocks() {
+                        if matches!(block, Block::Text { .. })
+                            && let Some(phase) = &phase
+                        {
+                            replay.phases.insert(message.content.len(), phase.clone());
+                        }
+                        message.content.push(block);
+                    }
+                }
+                message.replay = Some(replay);
+                Ok(finish(message, cancel, on))
+            },
+        )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request() -> Request {
-        Request {
-            system: String::new(),
-            session_id: String::new(),
-            messages: vec![],
-            tools: vec![],
-            max_tokens: 8192,
-            reasoning: None,
-        }
-    }
-
-    #[test]
-    fn reasoning_payload() {
-        let adapter =
-            OpenAiResponses::new("openai/test".parse().unwrap(), "http://localhost", None);
-        let mut request = request();
-        assert!(adapter.payload(&request).get("reasoning").is_none());
-        for level in ["none", "minimal", "low", "medium", "high", "xhigh"] {
-            request.reasoning = Some(level.into());
-            let body = adapter.payload(&request);
-            assert_eq!(body["reasoning"], json!({"effort":level,"summary":"auto"}));
-            assert!(body.get("reasoning_effort").is_none());
-        }
-    }
-}
+mod tests;

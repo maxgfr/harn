@@ -12,6 +12,32 @@ if [ "$(cat prompt.txt)" = cancel ]; then
   wait
   exit 0
 fi
+case "$(cat prompt.txt)" in
+  retained-pipes)
+    (sleep 8; touch survived) &
+    printf '%s\n' '{"type":"result","subtype":"success","result":"finished"}'
+    exit 0 ;;
+  oversized)
+    head -c 8500000 /dev/zero
+    exit 0 ;;
+  nested)
+    cat <<'JSON'
+{"type":"assistant","message":{"content":[{"type":"text","text":"Checking."}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Final."}]}}
+{"type":"assistant","parent_tool_use_id":"child","message":{"content":[{"type":"text","text":"Worker."}]}}
+{"type":"result","parent_tool_use_id":"child","subtype":"success","result":"Worker."}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"one","name":"Read","input":{}}]}}
+{"type":"result","subtype":"success"}
+JSON
+    exit 0 ;;
+  partial-only)
+    cat <<'JSON'
+{"type":"stream_event","event":{"type":"message_start"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Final."}}}
+{"type":"result","subtype":"success","result":"Final."}
+JSON
+    exit 0 ;;
+esac
 if [ "$(cat prompt.txt)" = stderr-error ]; then
   # More than a pipe buffer, followed by the useful diagnostic.
   awk 'BEGIN { for (i=0; i<10000; i++) print "padding" }' >&2

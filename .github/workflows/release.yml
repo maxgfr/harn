@@ -1,8 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -11,30 +9,51 @@ on:
         type: string
   workflow_call:
     inputs:
+      prepared_sha:
+        required: true
+        type: string
       tag:
         description: Existing release tag to build and attach binaries for
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
   validate-version:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.match.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
-      - name: Match tag to crate version
-        shell: bash
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify tagged source and registry
+        id: match
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PREPARED_SHA: ${{ inputs.prepared_sha }}
         run: |
-          crate_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-          test "${RELEASE_TAG}" = "v${crate_version}"
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -z "$PREPARED_SHA" || "$(git rev-parse HEAD)" == "$PREPARED_SHA" ]]
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name=="harn") | .version')
+          test "$RELEASE_TAG" = "v$version"
+          if [[ "$(cat .github/release/registry-policy 2>/dev/null || true)" != binary-only ]]; then
+            curl -fsS --retry 5 --retry-all-errors "https://crates.io/api/v1/crates/harn/$version" |
+              jq -e --arg v "$version" '.version.crate=="harn" and .version.num==$v'
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
+    permissions:
+      contents: read
     needs: validate-version
     strategy:
       fail-fast: false
@@ -49,27 +68,23 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: harn-linux-x64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: harn-linux-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: build
-          target: ${{ matrix.target }}
-          args: "--locked --release"
-          strip: true
+          ref: ${{ needs.validate-version.outputs.sha }}
+          persist-credentials: false
+      - run: cargo build --target "${{ matrix.target }}" --locked --release
       - name: Prepare artifact
         shell: bash
         run: |
           cp "target/${{ matrix.target }}/release/harn" "${{ matrix.asset }}"
           chmod +x "${{ matrix.asset }}"
           shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.asset }}
           path: |
@@ -77,17 +92,30 @@ jobs:
             ${{ matrix.asset }}.sha256
 
   publish:
-    needs: build
+    needs: [validate-version, build]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           merge-multiple: true
           path: dist
       - name: Create combined checksums
         working-directory: dist
         run: cat -- *.sha256 | sort > checksums.txt
-      - uses: softprops/action-gh-release@v3
+      - name: Recheck remote tag before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED: ${{ needs.validate-version.outputs.sha }}
+        run: |
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
+          while [[ $(jq -r '.object.type' <<< "$ref") == tag ]]; do
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(jq -r '.object.sha' <<< "$ref")")
+          done
+          test "$(jq -r '.object.sha' <<< "$ref")" = "$EXPECTED"
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           draft: false

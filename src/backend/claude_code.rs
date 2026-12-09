@@ -7,18 +7,13 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashSet,
-    io::{BufRead, BufReader, Read, Write},
+    collections::{HashMap, HashSet},
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
 };
+mod pipes;
 
 pub struct ClaudeCode {
     bin: std::ffi::OsString,
@@ -96,6 +91,33 @@ impl ClaudeCode {
             );
             self.warned = true;
         }
+        for arg in &self.config.args {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if matches!(
+                name,
+                "--permission-mode"
+                    | "--dangerously-skip-permissions"
+                    | "--allow-dangerously-skip-permissions"
+                    | "--model"
+                    | "--output-format"
+                    | "--input-format"
+                    | "--include-partial-messages"
+                    | "--verbose"
+                    | "--print"
+                    | "--resume"
+                    | "--continue"
+                    | "--session-id"
+                    | "--fork-session"
+                    | "--"
+            ) || (name.starts_with('-')
+                && !name.starts_with("--")
+                && name[1..].contains(['p', 'r', 'c']))
+            {
+                return Err(error(format!(
+                    "claude_code.args conflicts with a harn-managed flag: {name}"
+                )));
+            }
+        }
         let mut cmd = Command::new(&self.bin);
         cmd.args([
             "-p",
@@ -124,110 +146,31 @@ impl ClaudeCode {
             .spawn()
             .map_err(|_| error("could not start claude CLI"))?;
         let pid = child.id();
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
         let mut state = Stream::default();
-        let result = thread::scope(|scope| {
-            let diagnostics = scope.spawn(move || {
-                let mut tail = Vec::new();
-                let mut chunk = [0; 4096];
-                while let Ok(n) = stderr.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    tail.extend_from_slice(&chunk[..n]);
-                    if tail.len() > 4096 {
-                        tail.drain(..tail.len() - 4096);
-                    }
-                }
-                tail
-            });
-            let input = scope.spawn(move || stdin.write_all(prompt.as_bytes()));
-            let (tx, rx) = mpsc::sync_channel(32);
-            let reader = scope.spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-            let result = loop {
-                if cancel.load(Ordering::Relaxed) {
-                    break Ok(());
-                }
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Ok(line)) => {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let v = match serde_json::from_str::<Value>(&line) {
-                            Ok(v) => v,
-                            Err(_) => break Err(error("invalid claude stream-json event")),
-                        };
-                        if (v["type"] == "result"
-                            || (v["type"] == "system" && v["subtype"] == "init"))
-                            && let Some(id) = v["session_id"].as_str()
-                        {
-                            self.session_id = Some(id.into());
-                        }
-                        if let Err(e) = state.event(&v, on) {
-                            break Err(e);
-                        }
-                    }
-                    Ok(Err(_)) => break Err(error("could not read claude output")),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
-                }
-            };
-            drop(rx);
-            if result.is_err() || cancel.load(Ordering::Relaxed) {
-                kill_group(pid);
+        let result = pipes::run(&mut child, prompt, cancel, |v| {
+            if v["parent_tool_use_id"].is_null()
+                && (v["type"] == "result" || (v["type"] == "system" && v["subtype"] == "init"))
+                && let Some(id) = v["session_id"].as_str()
+            {
+                self.session_id = Some(id.into());
             }
-            // Keep checking cancellation until the child actually exits.
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(s)) => break Ok(s),
-                    Ok(None) => {
-                        if cancel.load(Ordering::Relaxed) {
-                            kill_group(pid);
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => {
-                        kill_group(pid);
-                        break Err(error("could not wait for claude"));
-                    }
-                }
-            };
-            let _ = reader.join();
-            let written = input
-                .join()
-                .map_err(|_| error("could not send prompt to claude"))?;
-            let tail = diagnostics.join().unwrap_or_default();
-            let tail = String::from_utf8_lossy(&tail);
-            let detail = |message: &str| {
-                if tail.trim().is_empty() {
-                    error(message)
-                } else {
-                    error(format!("{message}: {}", tail.trim()))
-                }
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            if !status?.success() || !state.completed {
-                let reason = result
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "claude CLI exited without a successful result".into());
-                return Err(detail(&reason));
-            }
-            result?;
-            written.map_err(|_| error("could not send prompt to claude"))?;
-            Ok(())
+            state.event(v, on)?;
+            Ok(state.completed)
         });
-        result?;
+        kill_group(pid);
+        if result.is_err() || cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let status = child
+            .wait()
+            .map_err(|_| error("could not wait for claude"))?;
+        let tail = result?;
+        if !cancel.load(Ordering::Relaxed) && (!status.success() || !state.completed) {
+            return Err(error(format!(
+                "claude CLI exited without a successful result: {}",
+                String::from_utf8_lossy(&tail).trim()
+            )));
+        }
         let mut message = Message::assistant(model);
         if !state.text.is_empty() {
             message.content.push(Block::Text { text: state.text });
@@ -249,7 +192,8 @@ impl ClaudeCode {
 #[derive(Default)]
 struct Stream {
     text: String,
-    partial: HashSet<u64>,
+    live_text: String,
+    partial: HashMap<String, HashSet<u64>>,
     tools: HashSet<String>,
     usage: Option<Usage>,
     cost: Option<f64>,
@@ -258,19 +202,30 @@ struct Stream {
 
 impl Stream {
     fn text(&mut self, text: &str, on: &mut dyn FnMut(AgentEvent)) {
-        self.text.push_str(text);
         on(AgentEvent::Provider(Event::TextDelta(text.into())));
     }
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
+        let parent = v["parent_tool_use_id"].as_str().unwrap_or("");
         match v["type"].as_str() {
             Some("stream_event") => {
                 let e = &v["event"];
                 match e["type"].as_str() {
-                    Some("message_start") => self.partial.clear(),
+                    Some("message_start") => {
+                        self.partial.remove(parent);
+                        if parent.is_empty() {
+                            self.live_text.clear();
+                        }
+                    }
                     Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
                         if let Some(text) = e["delta"]["text"].as_str() {
-                            self.partial.insert(e["index"].as_u64().unwrap_or(0));
+                            self.partial
+                                .entry(parent.to_owned())
+                                .or_default()
+                                .insert(e["index"].as_u64().unwrap_or(0));
+                            if parent.is_empty() {
+                                self.live_text.push_str(text);
+                            }
                             self.text(text, on);
                         }
                     }
@@ -279,9 +234,21 @@ impl Stream {
             }
             Some("assistant") => {
                 if let Some(blocks) = v["message"]["content"].as_array() {
+                    if parent.is_empty() {
+                        let text: String = blocks
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect();
+                        if !text.is_empty() {
+                            self.text = text;
+                            self.live_text.clear();
+                        }
+                    }
+                    let streamed = self.partial.remove(parent).unwrap_or_default();
                     for (i, b) in blocks.iter().enumerate() {
                         match b["type"].as_str() {
-                            Some("text") if !self.partial.contains(&(i as u64)) => {
+                            Some("text") if !streamed.contains(&(i as u64)) => {
                                 if let Some(text) = b["text"].as_str() {
                                     self.text(text, on);
                                 }
@@ -300,7 +267,6 @@ impl Stream {
                         }
                     }
                 }
-                self.partial.clear();
             }
             Some("user") => {
                 if let Some(blocks) = v["message"]["content"].as_array() {
@@ -318,7 +284,7 @@ impl Stream {
                     }
                 }
             }
-            Some("result") => {
+            Some("result") if parent.is_empty() => {
                 if v["is_error"] == true || v["subtype"] != "success" {
                     let msg = v["errors"]
                         .as_array()
@@ -336,10 +302,13 @@ impl Stream {
                     cache_write: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
                 });
                 self.cost = v["total_cost_usd"].as_f64();
-                if self.text.is_empty()
-                    && let Some(text) = v["result"].as_str()
-                {
-                    self.text(text, on);
+                if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) {
+                    if self.text != text && self.live_text != text {
+                        self.text(text, on);
+                    }
+                    self.text = text.into();
+                } else if !self.live_text.is_empty() {
+                    self.text = std::mem::take(&mut self.live_text);
                 }
                 self.completed = true;
             }

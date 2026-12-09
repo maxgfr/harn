@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::OpenOptionsExt,
         process::{CommandExt, ExitStatusExt},
@@ -21,19 +21,50 @@ pub struct Bash;
 
 fn keep_var(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    matches!(name.as_str(), "SSH_AUTH_SOCK" | "GPG_TTY" | "TERM")
-        || (!matches!(name.as_str(), "BASH_ENV" | "ENV")
-            && ![
-                "KEY",
-                "TOKEN",
-                "SECRET",
-                "PASSWORD",
-                "PASSWD",
-                "CREDENTIAL",
-                "AUTHORIZATION",
-            ]
-            .iter()
-            .any(|s| name.contains(s)))
+    if name == "SSH_AUTH_SOCK" {
+        return true;
+    }
+    if [
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "CREDENTIAL",
+        "AUTH",
+        "PASS",
+        "PRIVATE",
+        "COOKIE",
+        "SESSION",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+    {
+        return false;
+    }
+    name.starts_with("LC_")
+        || matches!(
+            name.as_str(),
+            "PATH"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "SHELL"
+                | "TERM"
+                | "LANG"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "GPG_TTY"
+                | "EDITOR"
+                | "VISUAL"
+                | "PWD"
+                | "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "GOPATH"
+                | "NVM_DIR"
+                | "NO_COLOR"
+                | "COLORTERM"
+                | "TZ"
+        )
 }
 
 /// Remove expired bash output, without following symlinks or touching other files.
@@ -75,14 +106,34 @@ pub fn cleanup_spools(root: &Path) {
 
 // Keep bounded output in memory, preserving UTF-8 characters across chunks.
 fn preview(path: &Path) -> io::Result<String> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let len = file.metadata()?.len();
+    if len > 160_000 {
+        let mut sample = vec![0; 80_000];
+        file.read_exact(&mut sample)?;
+        let head: String = String::from_utf8_lossy(&sample)
+            .chars()
+            .take(20_000)
+            .collect();
+        file.seek(SeekFrom::End(-80_000))?;
+        file.read_exact(&mut sample)?;
+        let tail: Vec<_> = String::from_utf8_lossy(&sample)
+            .chars()
+            .rev()
+            .take(20_000)
+            .collect();
+        return Ok(format!(
+            "{head}\n…[truncated; captured output: {}]…\n{}",
+            path.display(),
+            tail.into_iter().rev().collect::<String>()
+        ));
+    }
     let mut file = file.take(len);
     let mut buf = [0; 8192];
     let mut pending = Vec::new();
     let mut first = String::new();
     let mut last = VecDeque::new();
-    let mut count = 0;
+    let mut count = 0usize;
     loop {
         let n = file.read(&mut buf)?;
         pending.extend_from_slice(&buf[..n]);
@@ -136,29 +187,121 @@ fn preview(path: &Path) -> io::Result<String> {
     Ok(first)
 }
 
-fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-    let command = arg(args, "command")?;
-    let timeout = Duration::from_secs(number(args, "timeout_s", 120)?.clamp(1, 86400));
-    let path = ctx.next_spool();
-    crate::config::private_dir(&ctx.spool_dir).map_err(|e| e.to_string())?;
+const CALL_LIMIT: u64 = 50 * 1024 * 1024;
+const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
+
+// Reserve space under a directory lock. An active writer counts as a full call
+// until it closes its locked file, including when a process exits unexpectedly.
+fn reserve(path: &Path) -> io::Result<(File, u64)> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid spool path"))?;
+    crate::config::private_dir(dir)?;
+    let managed_root = crate::config::harn_home().ok().map(|p| p.join("tmp"));
+    let shared = managed_root
+        .as_deref()
+        .is_some_and(|root| dir.parent() == Some(root));
+    let root = if shared { dir.parent().unwrap() } else { dir };
+    let guard = File::open(root)?;
+    guard.lock()?;
+    let dirs = if shared {
+        fs::read_dir(root)?
+            .filter_map(|entry| match entry {
+                Ok(dir) if dir.file_type().is_ok_and(|t| t.is_dir()) => Some(Ok(dir.path())),
+                Err(e) => Some(Err(e)),
+                _ => None,
+            })
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        vec![dir.to_owned()]
+    };
+    let mut used = 0u64;
+    for dir in dirs {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|x| x != "txt")
+            {
+                continue;
+            }
+            let file = match File::open(entry.path()) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            used = used.saturating_add(if file.try_lock_shared().is_ok() {
+                file.metadata()?.len()
+            } else {
+                CALL_LIMIT
+            });
+        }
+    }
+    let limit = TOTAL_LIMIT.saturating_sub(used).min(CALL_LIMIT);
+    if limit == 0 {
+        return Err(io::Error::other("bash spool quota reached"));
+    }
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    crate::config::private_file(&file).map_err(|e| e.to_string())?;
-    let stderr = file.try_clone().map_err(|e| e.to_string())?;
+        .open(path)?;
+    file.lock()?;
+    Ok((file, limit))
+}
+
+fn capture(
+    reader: &mut impl Read,
+    file: &mut File,
+    left: &mut u64,
+    truncated: &mut bool,
+) -> io::Result<usize> {
+    let mut chunk = [0; 32 * 1024];
+    match reader.read(&mut chunk) {
+        Ok(n) => {
+            let keep = (n as u64).min(*left) as usize;
+            file.write_all(&chunk[..keep])?;
+            *left -= keep as u64;
+            *truncated |= keep < n;
+            Ok(n)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    let command = arg(args, "command")?;
+    let timeout = Duration::from_secs(number(args, "timeout_s", 120)?.clamp(1, 86400));
+    if !ctx.spool_dir.is_absolute() {
+        return Err("bash requires an absolute spool directory".into());
+    }
+    let path = ctx.next_spool();
+    let (mut file, mut left) = reserve(&path).map_err(|e| e.to_string())?;
+    let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    nix::fcntl::fcntl(
+        &reader,
+        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
+    )
+    .map_err(|e| e.to_string())?;
+    let stderr = writer.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new("bash");
     cmd.args(["-c", command])
         .current_dir(&ctx.cwd)
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(file)
+        .stdout(writer)
         .stderr(stderr);
     if ctx.filter_env {
-        cmd.env_clear()
-            .envs(env::vars_os().filter(|(name, _)| keep_var(&name.to_string_lossy())));
+        cmd.env_clear().envs(env::vars_os().filter(|(name, _)| {
+            keep_var(&name.to_string_lossy())
+                && !ctx.credential_vars.iter().any(|v| name.eq(v.as_str()))
+        }));
     }
     if ctx.cancel.load(Ordering::Relaxed) {
         return Ok(ToolOutput::error("command cancelled"));
@@ -166,6 +309,8 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let start = Instant::now();
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut interrupted = None;
+    drop(cmd);
+    let mut truncated = false;
     let status = loop {
         if ctx.cancel.load(Ordering::Relaxed) || start.elapsed() >= timeout {
             interrupted = Some(if ctx.cancel.load(Ordering::Relaxed) {
@@ -177,9 +322,18 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             let _ = child.kill();
             break child.wait().map_err(|e| e.to_string())?;
         }
+        let n = match capture(&mut reader, &mut file, &mut left, &mut truncated) {
+            Ok(n) => n,
+            Err(e) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        };
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Ok(None) if n == 0 => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {}
             Err(e) => {
                 kill_group(child.id());
                 let _ = child.wait();
@@ -187,8 +341,20 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             }
         }
     };
+    kill_group(child.id());
+    // Drain bytes already in the pipe. An escaped descendant cannot prolong capture.
+    for _ in 0..128 {
+        if capture(&mut reader, &mut file, &mut left, &mut truncated).map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+    }
     let elapsed = start.elapsed();
     let mut content = preview(&path).map_err(|e| e.to_string())?;
+    if truncated {
+        content.push_str("\n[harn] spool limit reached; additional output discarded");
+    }
     if let Some(reason) = interrupted {
         content.push_str(&format!("\n[harn] command {reason}"));
     }
@@ -217,99 +383,4 @@ impl Tool for Bash {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn ctx(dir: &tempfile::TempDir) -> ToolCtx {
-        let mut ctx = ToolCtx::new(dir.path().into(), Default::default());
-        ctx.spool_dir = dir.path().join("spool");
-        ctx
-    }
-    #[test]
-    fn exit_and_truncate() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(&dir);
-        let r = Bash.run(
-            &json!({"command":"printf hello; printf error >&2; exit 7"}),
-            &ctx,
-        );
-        assert!(r.is_error);
-        assert!(r.content.contains("helloerror\n[exit 7"));
-        let r = Bash.run(&json!({"command":"printf '%050001d' 0"}), &ctx);
-        assert!(!r.is_error);
-        assert!(r.content.contains("truncated 10001 chars"));
-        assert_eq!(
-            fs::metadata(ctx.spool_dir.join("2.txt")).unwrap().len(),
-            50001
-        );
-    }
-    #[test]
-    fn timeout_kills_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(&dir);
-        let r = Bash.run(
-            &json!({"command":"(sleep 2; touch survived) & wait","timeout_s":1}),
-            &ctx,
-        );
-        assert!(r.is_error);
-        assert!(r.content.contains("timed out"));
-        thread::sleep(Duration::from_millis(1200));
-        assert!(!dir.path().join("survived").exists());
-    }
-    #[test]
-    fn cancel_kills_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = ctx(&dir);
-        let cancel = ctx.cancel.clone();
-        let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            cancel.store(true, Ordering::Relaxed);
-        });
-        let r = Bash.run(&json!({"command":"sleep 20"}), &ctx);
-        trigger.join().unwrap();
-        assert!(r.is_error);
-        assert!(r.content.contains("cancelled"));
-    }
-
-    #[test]
-    fn cleanup_removes_only_expired_spools() {
-        use std::fs::FileTimes;
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("session");
-        fs::create_dir(&nested).unwrap();
-        let old = nested.join("1.txt");
-        let fresh = nested.join("2.txt");
-        let other = nested.join("keep.log");
-        let time = SystemTime::now() - Duration::from_secs(8 * 86400);
-        for path in [&old, &other] {
-            File::create(path)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(time))
-                .unwrap();
-        }
-        File::create(&fresh).unwrap();
-        std::os::unix::fs::symlink(&other, nested.join("3.txt")).unwrap();
-        cleanup_spools(dir.path());
-        assert!(!old.exists());
-        assert!(fresh.exists() && other.exists() && nested.join("3.txt").exists());
-    }
-
-    #[test]
-    fn env_filter() {
-        for name in [
-            "API_KEY",
-            "token",
-            "MySecret",
-            "PASSWORD",
-            "PASSWD",
-            "CREDENTIALS",
-            "AUTHORIZATION",
-            "BASH_ENV",
-            "ENV",
-        ] {
-            assert!(!keep_var(name));
-        }
-        for name in ["PATH", "HOME", "SSH_AUTH_SOCK", "GPG_TTY", "TERM"] {
-            assert!(keep_var(name));
-        }
-    }
-}
+mod tests;

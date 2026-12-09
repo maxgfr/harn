@@ -1,0 +1,201 @@
+use harn::{
+    message::{Block, StopReason},
+    provider::{
+        Event, Provider, Request, anthropic::Anthropic, openai_chat::OpenAiChat,
+        openai_responses::OpenAiResponses,
+    },
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[path = "support/sse.rs"]
+mod mock;
+
+fn request() -> Request {
+    Request {
+        system: String::new(),
+        session_id: String::new(),
+        messages: vec![],
+        tools: vec![],
+        max_tokens: 1024,
+        reasoning: None,
+    }
+}
+
+#[test]
+fn refusals_and_terminal_reasons() {
+    let (url, server) = mock::server(vec![
+        vec![
+            json!({"type":"response.refusal.delta","delta":"declined"}),
+            json!({"type":"response.completed","response":{"output":[{"type":"message","phase":"final_answer","content":[{"type":"refusal","refusal":"declined"}]}]}}),
+        ],
+        vec![
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
+        ],
+        vec![
+            json!({"choices":[{"delta":{"refusal":"declined"},"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ],
+        vec![json!({"choices":[{"finish_reason":"content_filter"}]})],
+        vec![
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"policy","explanation":"fixture explanation"}}}),
+        ],
+        vec![
+            json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}),
+        ],
+    ]);
+    let responses = OpenAiResponses::new("openai/a".parse().unwrap(), &url, None);
+    let chat = OpenAiChat::new("openrouter/a".parse().unwrap(), &url, None);
+    let anthropic = Anthropic::new("anthropic/a".parse().unwrap(), &url, "");
+    let run = |provider: &dyn Provider| {
+        let mut displayed = String::new();
+        let reply = provider.stream(
+            &request(),
+            &mut |e| {
+                if let Event::TextDelta(s) = e {
+                    displayed.push_str(s)
+                }
+            },
+            &AtomicBool::new(false),
+        );
+        (reply, displayed)
+    };
+    let (reply, text) = run(&responses);
+    assert_eq!(text, "declined");
+    let reply = reply.unwrap();
+    assert_eq!(reply.replay.unwrap().phases[&0], "final_answer");
+    assert!(matches!(&reply.content[0],Block::Text{text} if text=="declined"));
+    assert!(
+        run(&responses)
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("content_filter")
+    );
+    let (reply, text) = run(&chat);
+    assert_eq!(text, "declined");
+    assert_eq!(reply.unwrap().stop_reason, Some(StopReason::Stop));
+    assert!(
+        run(&chat)
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("content_filter")
+    );
+    let err = run(&anthropic).0.unwrap_err().to_string();
+    assert!(err.contains("policy") && err.contains("fixture explanation"));
+    assert!(
+        run(&anthropic)
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("context_window_exceeded")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn indexed_details_replay_on_the_original_model() {
+    let details = json!({"index":1,"type":"reasoning.text","id":"r","format":"test","text":"ab","signature":"sig"});
+    let encrypted = json!({"index":0,"type":"reasoning.encrypted","data":"opaque"});
+    let (url, server) = mock::server(vec![
+        vec![
+            json!({"choices":[{"delta":{"reasoning_details":[{"index":1,"type":"reasoning.text","id":"r","format":"test","text":"a"},encrypted]}}]}),
+            json!({"choices":[{"delta":{"reasoning_details":[{"index":1,"type":"reasoning.text","text":"b","signature":"sig"}]},"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ],
+        vec![
+            json!({"choices":[{"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ],
+        vec![
+            json!({"choices":[{"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ],
+    ]);
+    let provider = |name: &str| OpenAiChat::new(name.parse().unwrap(), &url, None);
+    let mut req = request();
+    let cancel = AtomicBool::new(false);
+    let a = provider("openrouter/a");
+    let msg = a.stream(&req, &mut |_| {}, &cancel).unwrap();
+    req.messages.push(msg);
+    a.stream(&req, &mut |_| {}, &cancel).unwrap();
+    provider("openrouter/b")
+        .stream(&req, &mut |_| {}, &cancel)
+        .unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1]["messages"][0]["reasoning_details"],
+        json!([encrypted, details])
+    );
+    assert_eq!(requests[2]["messages"], json!([]));
+}
+
+#[test]
+fn oversized_item_sets_fail_before_dispatch() {
+    let (url, server) = mock::server(vec![vec![
+        json!({"type":"response.completed","response":{"output":vec![Value::Null;4097]}}),
+    ]]);
+    let p = OpenAiResponses::new("openai/test".parse().unwrap(), url, None);
+    assert!(
+        p.stream(&request(), &mut |_| {}, &Default::default())
+            .unwrap_err()
+            .to_string()
+            .contains("item limit")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn cancel_wakes_silent_headers_and_body() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    for body in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move||{
+                let (mut stream,_)=listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut bytes=[0;4096];let _=stream.read(&mut bytes).unwrap();
+                if body {stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000\r\n\r\ndata: ").unwrap();}
+                tx.send(()).unwrap();
+                while matches!(stream.read(&mut bytes),Ok(n) if n>0) {}
+            });
+            let flag = &cancel;
+            scope.spawn(move || {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                flag.store(true, Ordering::Release);
+            });
+            let p = OpenAiChat::new("openai/test".parse().unwrap(), url, None);
+            let start = Instant::now();
+            let _ = p.stream(&request(), &mut |_| {}, &cancel);
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+    }
+}
+
+#[test]
+fn completed_tool_item_resolves_a_prior_in_progress_snapshot() {
+    let call = json!({"type":"function_call","name":"read","call_id":"c","arguments":"{}"});
+    let mut started = call.clone();
+    started["status"] = json!("in_progress");
+    let (url, server) = mock::server(vec![vec![
+        json!({"type":"response.output_item.added","item":started}),
+        json!({"type":"response.output_item.done","item":call}),
+        json!({"type":"response.completed","response":{}}),
+    ]]);
+    let p = OpenAiResponses::new("openai/test".parse().unwrap(), url, None);
+    let message = p
+        .stream(&request(), &mut |_| {}, &Default::default())
+        .unwrap();
+    assert_eq!(message.stop_reason, Some(StopReason::ToolUse));
+    server.join().unwrap();
+}

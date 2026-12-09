@@ -10,7 +10,7 @@ use std::{
 };
 
 const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
-/reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh)
+/reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
 /models                List available provider routes
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
@@ -31,7 +31,10 @@ fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
         "/quit" => return Ok(false),
         "/help" => eprintln!("{HELP}"),
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
-        "/model" => eprintln!("Model: {} (use /model PROVIDER/MODEL to switch)", app.model),
+        "/model" => eprintln!(
+            "Model: {} (use /model PROVIDER/MODEL to switch)",
+            harn::terminal::stderr(&app.model.to_string())
+        ),
         "/reasoning" if !arg.is_empty() => app.set_reasoning(arg)?,
         "/reasoning" => eprintln!("Reasoning: {}", app.reasoning.as_deref().unwrap_or("unset")),
         "/models" => {
@@ -39,15 +42,20 @@ fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
                 "Providers: anthropic, openai, openrouter, chatgpt, claude-code, ollama, lmstudio"
             );
             for name in app.config.providers.keys() {
-                eprintln!("  {name}");
+                eprintln!("{}", harn::terminal::stderr(name));
             }
             for (name, model) in &app.config.aliases {
-                eprintln!("  {name} → {model}");
+                eprintln!("{}", harn::terminal::stderr(&format!("  {name} → {model}")));
             }
             eprintln!("Run harn models chatgpt to list models available to your plan.");
         }
         "/login" if arg == "chatgpt" => {
-            auth::login(&Store::default(), app.opts.account.as_deref(), false, false)?;
+            auth::login(
+                &Store::from_env()?,
+                app.opts.account.as_deref(),
+                false,
+                false,
+            )?;
             if app.model.provider == "chatgpt" && app.agent.is_some() {
                 let model = app.model.to_string();
                 app.switch_model(&model)?;
@@ -76,7 +84,7 @@ fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
                 eprintln!("Claude Code manages its own tools.");
             }
         }
-        _ => eprintln!("Unknown command. Type /help for commands."),
+        _ => return Err("Unknown command. Type /help for commands.".into()),
     }
     Ok(true)
 }
@@ -104,6 +112,10 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             interrupts = now;
         }
         if n == 0 {
+            if !pending.is_empty() {
+                eprintln!("harn: incomplete multiline prompt at end of input");
+                failed = true;
+            }
             break;
         }
         *app.signals.last_idle.lock().unwrap() = None;
@@ -122,19 +134,22 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             match command(app, text.trim(), &mut failed) {
                 Ok(false) => break,
                 Ok(true) => {}
-                Err(e) => eprintln!("harn: {e}"),
+                Err(e) => {
+                    eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));
+                    failed = true;
+                }
             }
         } else {
             match app.turn(&text, false) {
                 Ok(code) => failed |= code != ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("harn: {e}");
+                    eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));
                     failed = true;
                 }
             }
         }
     }
-    Ok(if app.opts.json && failed {
+    Ok(if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

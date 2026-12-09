@@ -3,6 +3,8 @@ use std::{
     collections::BTreeMap,
     fmt::Write,
     fs,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -21,14 +23,56 @@ fn command(cwd: &Path, exe: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn instructions(dir: &Path) -> Option<(PathBuf, String)> {
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = dir.join(name);
-        if let Ok(s) = fs::read_to_string(&path) {
-            return Some((path, s));
+const LIMIT: u64 = 64 * 1024;
+
+// Pin each directory descriptor, so a concurrent rename cannot substitute a link.
+fn regular(root: &Path, path: &Path) -> Option<fs::File> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let dir_flags = flags | OFlag::O_DIRECTORY;
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(dir_flags.bits())
+        .open(root)
+        .ok()?;
+    let relative = path.strip_prefix(root).ok()?;
+    let mut components = relative.components().peekable();
+    while let Some(std::path::Component::Normal(name)) = components.next() {
+        let last = components.peek().is_none();
+        let fd = openat(
+            &dir,
+            Path::new(name),
+            if last { flags } else { dir_flags },
+            Mode::empty(),
+        )
+        .ok()?;
+        dir = fs::File::from(fd);
+        if last {
+            return dir.metadata().ok()?.is_file().then_some(dir);
         }
     }
     None
+}
+
+fn instruction(root: &Path, path: &Path) -> Option<String> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = regular(root, path)?;
+    if file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= LIMIT as usize).then_some(text)
+}
+
+fn instructions(root: &Path, dir: &Path) -> Option<(PathBuf, String)> {
+    ["AGENTS.md", "CLAUDE.md"].into_iter().find_map(|name| {
+        let path = dir.join(name);
+        instruction(root, &path).map(|s| (path, s))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -38,17 +82,19 @@ pub struct Skill {
     pub path: PathBuf,
 }
 
-fn skill(path: PathBuf) -> Option<Skill> {
-    let content = fs::read_to_string(&path).ok()?;
-    let mut lines = content.lines();
-    if lines.next()?.trim() != "---" {
+fn skill(root: &Path, path: PathBuf) -> Option<Skill> {
+    let mut lines = BufReader::new(regular(root, &path)?.take(LIMIT + 1)).lines();
+    if lines.next()?.ok()?.trim() != "---" {
         return None;
     }
     let mut name = None;
     let mut description = String::new();
     let mut multiline = false;
+    let mut closed = false;
     for line in lines {
+        let line = line.ok()?;
         if line.trim() == "---" {
+            closed = true;
             break;
         }
         if multiline && line.starts_with(char::is_whitespace) {
@@ -68,6 +114,9 @@ fn skill(path: PathBuf) -> Option<Skill> {
                 description = v.trim().trim_matches(['"', '\'']).to_owned();
             }
         }
+    }
+    if !closed {
+        return None;
     }
     Some(Skill {
         name: name?,
@@ -91,16 +140,29 @@ fn project_dirs<'a>(cwd: &'a Path, root: Option<&Path>) -> Vec<&'a Path> {
 
 fn discover_skills(dirs: &[&Path]) -> Vec<Skill> {
     let mut skills = BTreeMap::new();
-    let roots = [
-        home_dir().join(".claude/skills"),
-        home_dir().join(".agents/skills"),
-    ]
-    .into_iter()
-    .chain(dirs.iter().map(|dir| dir.join(".agents/skills")));
-    for root in roots {
+    let mut roots = vec![];
+    if let Ok(home) = home_dir() {
+        for name in [".claude/skills", ".agents/skills"] {
+            roots.push((home.clone(), home.join(name)));
+        }
+    }
+    if let Some(project) = dirs.first() {
+        roots.extend(
+            dirs.iter()
+                .map(|dir| (project.to_path_buf(), dir.join(".agents/skills"))),
+        );
+    }
+    for (base, root) in roots {
+        if !root
+            .ancestors()
+            .take_while(|p| *p != base)
+            .all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
-                if let Some(s) = skill(entry.path().join("SKILL.md")) {
+                if let Some(s) = skill(&base, entry.path().join("SKILL.md")) {
                     skills.insert(s.name.clone(), s);
                 }
             }
@@ -125,13 +187,15 @@ pub fn system_prompt(cwd: &Path) -> String {
         std::env::consts::OS,
         if root.is_some() { "yes" } else { "no" }
     );
-    let global = harn_home().join("AGENTS.md");
-    if let Ok(content) = fs::read_to_string(&global) {
+    if let Ok(home) = harn_home()
+        && let global = home.join("AGENTS.md")
+        && let Some(content) = instruction(&home, &global)
+    {
         let _ = writeln!(prompt, "## {}\n{content}", global.display());
     }
     let dirs = project_dirs(&cwd, root.as_deref());
     for dir in &dirs {
-        if let Some((path, content)) = instructions(dir) {
+        if let Some((path, content)) = instructions(dirs[0], dir) {
             let _ = writeln!(prompt, "## {}\n{content}", path.display());
         }
     }
@@ -154,6 +218,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_skips_links_oversize_and_incomplete_headers() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("AGENTS.md"), "outside").unwrap();
+        symlink(outside.path(), dir.path().join("linked")).unwrap();
+        assert!(instructions(dir.path(), &dir.path().join("linked")).is_none());
+        symlink(
+            outside.path().join("AGENTS.md"),
+            dir.path().join("AGENTS.md"),
+        )
+        .unwrap();
+        assert!(instructions(dir.path(), dir.path()).is_none());
+        fs::write(dir.path().join("CLAUDE.md"), vec![b'x'; LIMIT as usize + 1]).unwrap();
+        assert!(instructions(dir.path(), dir.path()).is_none());
+        let path = dir.path().join("SKILL.md");
+        fs::write(&path, "---\nname: truncated\n").unwrap();
+        assert!(skill(dir.path(), path).is_none());
+    }
+
+    #[test]
     fn project_paths_and_skill_frontmatter() {
         let dir = tempfile::tempdir().unwrap();
         let child = dir.path().join("a/b");
@@ -163,18 +248,37 @@ mod tests {
         );
         assert_eq!(project_dirs(&child, None), vec![child.as_path()]);
         fs::write(dir.path().join("CLAUDE.md"), "fallback").unwrap();
-        assert_eq!(instructions(dir.path()).unwrap().1, "fallback");
+        assert_eq!(instructions(dir.path(), dir.path()).unwrap().1, "fallback");
         fs::write(dir.path().join("AGENTS.md"), "preferred").unwrap();
-        assert_eq!(instructions(dir.path()).unwrap().1, "preferred");
+        assert_eq!(instructions(dir.path(), dir.path()).unwrap().1, "preferred");
         let path = dir.path().join("SKILL.md");
         fs::write(
             &path,
             "---\nname: test-skill\ndescription: >-\n  First line.\n  Second line.\n---\nBody",
         )
         .unwrap();
-        let entry = skill(path.clone()).unwrap();
+        let entry = skill(dir.path(), path.clone()).unwrap();
         assert_eq!(entry.name, "test-skill");
         assert_eq!(entry.description, "First line. Second line.");
         assert_eq!(entry.path, path);
+    }
+    #[test]
+    fn skill_ignores_body_and_skips_linked_directory() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("example/SKILL.md");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let mut data = b"---\nname: bounded-test-example\ndescription: useful\n---\n".to_vec();
+        data.extend(vec![0xff; LIMIT as usize + 1]);
+        fs::write(&path, data).unwrap();
+        assert_eq!(skill(outside.path(), path).unwrap().description, "useful");
+        fs::create_dir(dir.path().join(".agents")).unwrap();
+        symlink(outside.path(), dir.path().join(".agents/skills")).unwrap();
+        assert!(
+            !discover_skills(&[dir.path()])
+                .iter()
+                .any(|s| s.name == "bounded-test-example")
+        );
     }
 }

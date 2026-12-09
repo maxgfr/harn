@@ -33,7 +33,7 @@ harn -m ollama/qwen3 --cwd ./project "Summarize this repository"
 cat task.txt | harn -q
 ```
 
-With no prompt on a terminal, harn starts a line-based REPL. Enter sends a message. End a line with a backslash to continue on the next line. Ctrl-C cancels a turn; at the prompt, press it twice within two seconds to exit, or use Ctrl-D.
+With no prompt on a terminal, harn starts a line-based REPL. Use `--repl` to read commands and multiline prompts from a pipe. Enter sends a message. End a line with a backslash to continue on the next line. Ctrl-C cancels a turn; at the prompt, press it twice within two seconds to exit, or use Ctrl-D.
 
 ```sh
 harn
@@ -93,10 +93,10 @@ harn -m claude-code/sonnet
 harn -m ollama/qwen3
 ```
 
-Use `--reasoning <none|minimal|low|medium|high|xhigh>` to set reasoning effort.
-The command line wins over `HARN_REASONING`, which wins over the config key `"reasoning"`. If unset, harn leaves reasoning to the provider. In the REPL, use `/reasoning high` (or any other supported level) to change the setting for subsequent turns, including after model switches or `/new`.
+Use `--reasoning <none|minimal|low|medium|high|xhigh|max>` to set reasoning effort.
+The command line wins over `HARN_REASONING`, which wins over the config key `"reasoning"`. If unset, the provider chooses the effort level. In the REPL, use `/reasoning high` (or any other supported level) to change the setting for subsequent turns, including after model switches or `/new`.
 
-Responses API requests send effort and an automatic summary preference; Chat Completions requests send `reasoning_effort` (OpenRouter uses a `reasoning` object instead). Anthropic Messages enables extended thinking with budgets of 1,024, 2,048, 8,192, 24,576 and 48,000 tokens for minimal through xhigh respectively, with at least 8,192 tokens of additional output capacity. `none` omits the thinking block. Claude Code manages its own thinking and ignores this setting with a one-time note. Supported reasoning levels also depend on the selected model.
+Responses requests send effort and an automatic summary preference. Chat Completions sends `reasoning_effort`, and OpenRouter sends a `reasoning` object. On supported Claude 4.6 and later models, harn requests adaptive, summarized thinking and maps `minimal` to `low`. With `none`, Sonnet 5.5 uses between-tools thinking. Opus 5.5 and Fable always use thinking. Current models default to 64,000 output tokens. Older and unknown models default to 8,192. On supported older models, a manual thinking budget starts at 1,024 and stays below the output limit. Claude Code manages its own thinking.
 
 Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
 
@@ -123,7 +123,7 @@ Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_
 ```
 
 Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
-`ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` override the built-in endpoints.
+`ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` override the built-in API-key endpoints. The ChatGPT plan route uses `https://api.openai.com/v1` for inference and model discovery and `https://auth.openai.com` for authorization. Set `HARN_HOME` to an absolute path, or supply an absolute, existing `HOME` directory.
 
 ### Claude plans
 
@@ -137,7 +137,7 @@ harn -m claude-code/sonnet --claude-permission-mode plan "Review the build"
 harn -m claude-code/sonnet --claude-strip-api-key "Run the tests"
 ```
 
-In this mode, Claude Code runs its own tools and permission checks. It loads your Claude Code configuration, including CLAUDE.md, settings and hooks, by design. harn displays streamed text and tool events. Its native tool selection and turn limit do not restrict Claude Code. `--claude-permission-mode` defaults to `acceptEdits`. If `ANTHROPIC_API_KEY` is set, Claude may bill the API key instead of your plan; `--claude-strip-api-key` removes that variable only from the child process. The meter labels the CLI's reported API-equivalent cost (for example `≈$0.07 api-equiv`), not an actual subscription charge.
+In this mode, Claude Code runs its own tools and permission checks. It loads your Claude Code configuration, including CLAUDE.md, settings and hooks, by design. harn displays streamed text and tool events. Its native tool selection and turn limit do not restrict Claude Code. `--claude-permission-mode` defaults to `acceptEdits`. If `ANTHROPIC_API_KEY` is set, Claude may bill the API key instead of your plan; `--claude-strip-api-key` removes that variable only from the child process. The meter reports top-level turn tokens and the session’s cumulative API-equivalent cost. The JSON context count is null because the CLI supplies no per-step context measurement. Saved answers use the root result or the last root assistant text. Progress and subagent text appear in the live display. Extra arguments that conflict with harn’s model, output, session or permission flags are rejected.
 
 harn remembers the Claude conversation ID to resume it. Model switches and compaction start a fresh Claude conversation with a handoff. Use `HARN_CLAUDE_BIN` to select the official executable if it is not on PATH. The config can also set defaults:
 
@@ -163,34 +163,38 @@ harn logout chatgpt
 
 Use a slug returned by `harn models chatgpt`. Login opens your browser; `--no-browser` prints the authorization URL instead. Repeat login to reauthorize, or use `--new-account` to add a registration. `--account EMAIL` selects a saved account or unique label.
 
-Credentials are stored atomically in `$HARN_HOME/auth.json` with owner-only permissions. harn refreshes credentials when needed and never falls back to API billing in `chatgpt` mode. Logout revokes the session and removes local tokens, keeping the registration for later sign-in.
+Login and refresh verify ID-token signatures with the issuer’s RS256 keys. Keys are cached locally for one hour and refreshed for an unknown key ID. Identity-only grants appear as signed in with plan consent still required. Credentials are stored atomically in `$HARN_HOME/auth.json` with owner-only permissions. harn refreshes credentials when needed and never falls back to API billing in `chatgpt` mode. Logout revokes the session and removes local tokens, keeping the registration for later sign-in.
 
 ## How it works
 
-harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Connections have a 30-second connect timeout and a 300-second idle read timeout, not a total response timeout. SSE frames are limited to 8 MiB and invalid UTF-8 is rejected.
+harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. Exhaustion returns the partial answer with a failure status.
 
 ### Four tools
 
 | Tool | Behavior |
 | --- | --- |
-| `read` | Read numbered text lines. Offset starts at 1, limit defaults to 2,000 lines, long lines are truncated at 2,000 characters. |
+| `read` | Read numbered text lines. Offset starts at 1. Each call reads regular files, scans up to 32 MiB, and previews up to 2,000 lines of 2,000 characters with a 128 KiB page threshold. |
 | `write` | Create or replace a file, including missing parent directories. |
-| `edit` | Replace unique `oldText` snippets with `newText`. All replacements match the original file and may not overlap. Exact matches win; a fallback tolerates trailing whitespace and common typographic punctuation differences. Preserves BOM and CRLF line endings. |
+| `edit` | Replace unique `oldText` snippets with `newText`. All replacements match the original file and may not overlap. Exact matches win. A whole-line fallback tolerates trailing whitespace and common typographic punctuation differences. Bytes outside the replaced spans, including mixed line endings, are preserved. |
 | `bash` | Run a non-interactive shell command in the working directory. Default timeout: 120 seconds (1–86,400 seconds allowed). Cancellation or timeout terminates the process group. |
 
-Bash combines stdout and stderr in an owner-only spool under `$HARN_HOME/tmp/<id>/<n>.txt`. The model sees at most the first and last 20,000 characters, with the full-output path when truncated. Spool files older than seven days are removed at startup, best effort. Sensitive environment variable names (key, token, secret, password, credential, authorization, and passwd) and shell startup-file overrides are filtered. This is not a sandbox or a guarantee that commands cannot access secrets.
+Write and edit stage a sibling file, sync it and atomically rename it into place. They preserve ownership and access permissions and clear setuid/setgid bits on replacement. Existing symlinks resolve to their target. Other hard links retain the previous inode. Edit rechecks the original bytes immediately before replacement.
+
+Bash combines stdout and stderr in an owner-only spool under `$HARN_HOME/tmp/<id>/<n>.txt`. Each call captures up to 50 MiB, subject to a 512 MiB aggregate quota. Excess output is drained and discarded with a truncation notice. The preview contains up to 20,000 characters from each end of the captured output. The shell’s process group is terminated when the shell exits, times out or is cancelled. Seven-day-old spools are removed at startup.
+
+The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `EDITOR`, `VISUAL`, `PWD`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NVM_DIR`, `GPG_TTY` and `SSH_AUTH_SOCK`. Configured `api_key_env` names are always removed. Sensitive names containing KEY, TOKEN, SECRET, CREDENTIAL, AUTH, PASS, PRIVATE, COOKIE or SESSION are removed case-insensitively, with an explicit exception for the SSH agent socket. Provider variables, connection strings such as `DATABASE_URL` and shell startup overrides are outside the allowlist. Commands run with the user’s filesystem and SSH-agent access.
 
 ### Prompt and context
 
 The [base prompt](src/prompt.md) is about 200 words. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
 
-Skills are discovered in `~/.claude/skills`, `~/.agents/skills` and project `.agents/skills` directories. Only their names, descriptions and paths are added to the prompt. The model reads relevant instructions on demand.
+Automatic discovery accepts regular files through symlink-free paths beneath each scan root. Instruction files and skill frontmatter are limited to 64 KiB each. Skills are discovered in `~/.claude/skills`, `~/.agents/skills` and project `.agents/skills` directories. Only their names, descriptions and paths are added to the prompt. The model reads relevant instructions on demand.
 
 ### Sessions
 
-Transcripts live under `$HARN_HOME/sessions/<sanitized-cwd>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Files have mode 0600 and managed directories 0700. They may contain private code, prompts and tool results.
+Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
 
-The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records are `message`, `model_change`, `compaction` and `claude_session`. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Unanswered tool calls are given cancelled results on resume. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
+The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records are `message`, `tool_started`, `model_change`, `compaction` and `claude_session`. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
 
 ### JSON output
 
@@ -212,7 +216,7 @@ A Message contains role, tagged content blocks (`text`, `thinking`, `tool_call`,
 {"type":"result","data":{"text":"Done.","usage":{"input":100,"output":2,"cache_read":0,"cache_write":0},"session":"a1b2c3d4","is_error":false}}
 ```
 
-The result has the last assistant text for the prompt and total usage across its turns. Session is null with `--no-session` or before a session is created. JSON-mode errors and cancellation exit with code 1. In the REPL a result is emitted per turn; the process exits with code 1 if any turn failed.
+The result includes the final answer with its text continuations and total usage across the prompt’s turns. Human TTY output filters terminal control sequences. JSON and transcripts retain the original text. Session is null with `--no-session` or before a session is created. JSON-mode errors and cancellation exit with code 1. In the REPL a result is emitted per turn; both human and JSON sessions exit with code 1 after a failed turn, an invalid command or an unfinished multiline prompt.
 
 ## Limits
 
@@ -258,6 +262,10 @@ cargo build --release --locked
 ```
 
 Releases are automated by semantic-release on main. Use Conventional Commits: `feat:` for a minor version, `fix:` or `perf:` for a patch, and a `BREAKING CHANGE:` footer for a major version. The workflow runs the gates, updates the crate version and changelog, publishes to crates.io when configured, and builds the four release binaries and checksums. Do not create release tags or edit versions manually.
+
+The prepared release commit records `required` when registry publishing is configured and `binary-only` when the token is absent. Artifact builds resolve the full tag ref once, use the same validated commit for all four targets, and recheck the remote tag before upload. Protect `v*` tags against changes and deletion in repository settings.
+
+To recover an interrupted release, dispatch `recover-release.yml` with the expected tag and the full SHA of the original prepared release commit. Recovery verifies its release subject, version and ancestry on main. Required releases and legacy tags without an explicit binary-only policy require the matching crate version to be visible on crates.io before binaries can be published. If crate publication failed, finish that publication from the prepared commit first. A recorded binary-only release can publish GitHub binaries directly. Use `release.yml` to rebuild assets for an existing tag.
 
 ## License
 

@@ -8,8 +8,12 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+      prepared_sha:
+        description: Full SHA of the original prepared semantic-release commit
+        required: true
+        type: string
+
+permissions: {}
 
 concurrency:
   group: semantic-release-${{ github.repository }}
@@ -17,24 +21,33 @@ concurrency:
 
 jobs:
   reconcile:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.prepared_sha }}
+          persist-credentials: false
 
       - name: Validate requested version
         id: validate
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
+          PREPARED_SHA: ${{ inputs.prepared_sha }}
         run: |
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Expected a v<major>.<minor>.<patch> tag" >&2
             exit 1
           fi
+          [[ $PREPARED_SHA =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$PREPARED_SHA"
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git log -1 --format=%s)" = "chore(release): ${RELEASE_TAG#v} [skip ci]"
           crate_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$RELEASE_TAG" = "v$crate_version"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -46,10 +59,9 @@ jobs:
           RELEASE_TAG: ${{ steps.validate.outputs.tag }}
         run: |
           if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG" >/dev/null; then
-            test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$GITHUB_SHA"
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
           else
-            git tag "$RELEASE_TAG" "$GITHUB_SHA"
-            git push origin "refs/tags/$RELEASE_TAG"
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$(git rev-parse HEAD)"
           fi
 
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -64,3 +76,4 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.reconcile.outputs.tag }}
+      prepared_sha: ${{ inputs.prepared_sha }}

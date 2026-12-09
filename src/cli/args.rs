@@ -13,11 +13,12 @@ Options:
   -m, --model MODEL           Provider/model or configured alias
   -c, --continue              Continue the latest session in this directory
   -r, --resume ID             Resume a session by ID prefix or path
+      --repl                Read interactive commands and prompts, including from stdin
       --no-session            Do not read or save a session
       --json                  Emit JSONL events and a final result
   -q, --quiet                 Print final assistant text only
       --tools LIST            Native tools (default: read,write,edit,bash)
-      --reasoning LEVEL       none|minimal|low|medium|high|xhigh
+      --reasoning LEVEL       none|minimal|low|medium|high|xhigh|max
       --max-turns N           Maximum native model turns (default: 100)
       --cwd DIR               Working directory (default: current directory)
       --account EMAIL         Select a saved ChatGPT email or account label

@@ -1,12 +1,11 @@
 use super::{
-    Account, Engine, PLAN_SCOPE, RESOURCE, Result, Store, URL_SAFE_NO_PAD, error, now,
-    plan_disabled, post, random, token_endpoint, transport::auth_base,
+    Account, Engine, PLAN_SCOPE, RESOURCE, Result, Store, URL_SAFE_NO_PAD, error, plan_disabled,
+    post, random, token_endpoint, transport::auth_base,
 };
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::TcpListener,
     process::{Command, Stdio},
     thread,
@@ -57,7 +56,7 @@ fn authorize_url(fields: &[(&str, &str)]) -> String {
     format!("{}/api/accounts/authorize?{query}", auth_base())
 }
 
-fn callback(target: &str, state: &str, existing: Option<&str>) -> Result<(String, String)> {
+fn callback_fields(target: &str, state: &str) -> Result<BTreeMap<String, String>> {
     let (path, query) = target
         .split_once('?')
         .ok_or_else(|| error("invalid OAuth callback"))?;
@@ -78,6 +77,11 @@ fn callback(target: &str, state: &str, existing: Option<&str>) -> Result<(String
     if fields.get("state").map(String::as_str) != Some(state) {
         return Err(error("OAuth callback state mismatch"));
     }
+    Ok(fields)
+}
+
+fn callback(target: &str, state: &str, existing: Option<&str>) -> Result<(String, String)> {
+    let fields = callback_fields(target, state)?;
     if let Some(e) = fields.get("error") {
         return Err(if e == "access_denied" {
             plan_disabled()
@@ -119,32 +123,48 @@ fn wait_callback(
             Err(_) => return Err(error("OAuth callback listener failed")),
         };
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-        let mut line = String::new();
+        let until = deadline.min(Instant::now() + Duration::from_secs(3));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let mut bytes = vec![];
+        let mut chunk = [0; 1024];
         use std::io::Read;
-        let read = {
-            let mut reader = BufReader::new((&mut stream).take(16384));
-            let result = reader.read_line(&mut line);
-            let mut header = String::new();
-            while matches!(reader.read_line(&mut header), Ok(n) if n > 0) {
-                if header == "\r\n" || header == "\n" {
-                    break;
-                }
-                header.clear();
+        let mut complete = false;
+        while bytes.len() < 16384 && Instant::now() < until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+                break;
             }
-            result
-        };
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            }
+            if bytes.windows(4).any(|w| w == b"\r\n\r\n") || bytes.windows(2).any(|w| w == b"\n\n")
+            {
+                complete = true;
+                break;
+            }
+        }
+        let line = std::str::from_utf8(&bytes)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
         let target = line.split_whitespace().nth(1).unwrap_or("");
-        let is_callback =
-            target.split('?').next() == Some("/auth/callback") && line.starts_with("GET ");
+        let is_callback = complete
+            && target.split('?').next() == Some("/auth/callback")
+            && line.starts_with("GET ")
+            && matches!(
+                line.split_whitespace().nth(2),
+                Some("HTTP/1.1" | "HTTP/1.0")
+            );
         let result = callback(target, state, existing);
-        let status = if result.is_ok() {
+        let accepted = is_callback && result.is_ok();
+        let status = if accepted {
             "200 OK"
         } else {
             "400 Bad Request"
         };
-        let page = if result.is_ok() {
+        let page = if accepted {
             "<html><body>Authorization received. You can close this tab.</body></html>"
         } else {
             "<html><body>Authorization callback rejected. You can close this tab.</body></html>"
@@ -154,52 +174,14 @@ fn wait_callback(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
             page.len()
         );
-        if read.is_ok() && is_callback {
+        if accepted
+            || (is_callback
+                && callback_fields(target, state).is_ok_and(|fields| fields.contains_key("error")))
+        {
             return result;
         }
     }
     Err(error("timed out waiting for ChatGPT sign-in"))
-}
-
-fn validate_id_token(
-    token: &str,
-    client: &str,
-    nonce: &str,
-    timestamp: u64,
-    issuer: &str,
-) -> Result<Value> {
-    // Deliberate direct-token-endpoint exception: OIDC Core 3.1.3.7 permits
-    // TLS server validation in place of signature verification for this flow.
-    // Never accept an ID token from the callback or any other untrusted source.
-    let parts: Vec<_> = token.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        return Err(error("invalid ID token"));
-    }
-    let claims: Value = URL_SAFE_NO_PAD
-        .decode(parts[1])
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .ok_or_else(|| error("invalid ID token claims"))?;
-    if claims["iss"] != issuer {
-        return Err(error("ID token issuer mismatch"));
-    }
-    if claims["aud"] != client
-        && !claims["aud"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == client))
-    {
-        return Err(error("ID token audience mismatch"));
-    }
-    if claims["exp"].as_u64().is_none_or(|v| v <= timestamp) {
-        return Err(error("ID token expired"));
-    }
-    if claims["nonce"] != nonce {
-        return Err(error("ID token nonce mismatch"));
-    }
-    if claims["sub"].as_str().is_none_or(str::is_empty) {
-        return Err(error("ID token missing subject"));
-    }
-    Ok(claims)
 }
 
 pub fn login(
@@ -252,24 +234,16 @@ pub fn login(
     } else {
         fields.push(("agent_name_hint", "harn"));
     }
-    // Print a usable fallback URL without the ID token (account selector may appear).
-    eprintln!(
-        "Continue with ChatGPT in your browser:\n{}",
-        authorize_url(&fields)
-    );
+    let url = authorize_url(&fields);
+    eprintln!("Continue with ChatGPT in your browser:\n{}", url);
     if !no_browser {
-        if let Some(a) = &existing
-            && !a.id_token.is_empty()
-        {
-            fields.push(("id_token_hint", &a.id_token));
-        }
         let browser = if cfg!(target_os = "macos") {
             "open"
         } else {
             "xdg-open"
         };
         let _ = Command::new(browser)
-            .arg(authorize_url(&fields))
+            .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -295,7 +269,8 @@ pub fn login(
     let id = token["id_token"]
         .as_str()
         .ok_or_else(|| error("token response missing ID token"))?;
-    let claims = validate_id_token(id, &issued, &nonce, now(), "https://auth.openai.com")?;
+    let claims =
+        super::oidc::validate(&super::transport::agent(), store, id, &issued, Some(&nonce))?;
     let sub = claims["sub"].as_str().unwrap_or_default();
     if existing.as_ref().is_some_and(|a| a.sub != sub) {
         return Err(error("signed in as a different account; use --new-account"));
@@ -320,6 +295,7 @@ pub fn login(
         label,
         email,
         sub: sub.into(),
+        identity_nonce: Some(nonce),
         client_id: issued,
         id_token: id.into(),
         ..Default::default()
@@ -351,15 +327,14 @@ pub fn login(
         data.accounts[i] = account;
     }
     data.active = Some(i);
-    store.save(data)?;
-    eprintln!("ChatGPT account: {label}");
+    store.save(&data)?;
+    eprintln!("ChatGPT account: {}", crate::terminal::stderr(&label));
     if plan { Ok(()) } else { Err(plan_disabled()) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn pkce_vector() {
@@ -367,32 +342,6 @@ mod tests {
             challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-    }
-
-    #[test]
-    fn claims() {
-        let good = json!({"iss":"https://auth.openai.com","aud":["client"],"exp":200,"nonce":"nonce","sub":"sub"});
-        let check = |v: &Value| {
-            validate_id_token(
-                &format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(v.to_string())),
-                "client",
-                "nonce",
-                100,
-                "https://auth.openai.com",
-            )
-        };
-        assert!(check(&good).is_ok());
-        for (key, value) in [
-            ("iss", json!("wrong")),
-            ("aud", json!(["wrong"])),
-            ("nonce", json!("wrong")),
-            ("exp", json!(100)),
-            ("sub", json!("")),
-        ] {
-            let mut bad = good.clone();
-            bad[key] = value;
-            assert!(check(&bad).is_err());
-        }
     }
 
     #[test]

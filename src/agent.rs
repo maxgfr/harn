@@ -1,3 +1,6 @@
+mod event;
+pub use event::AgentEvent;
+mod compaction;
 use crate::{
     backend::Backend,
     context,
@@ -6,8 +9,6 @@ use crate::{
     session::{Session, summary_message},
     tools::{Tool, ToolCtx, ToolOutput},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{
@@ -15,31 +16,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum AgentEvent {
-    Provider(Event),
-    ToolStart {
-        id: String,
-        name: String,
-        args: Value,
-    },
-    ToolEnd {
-        id: String,
-        output: String,
-        is_error: bool,
-    },
-    TurnEnd {
-        turn: usize,
-        usage: Usage,
-        cumulative: Usage,
-        context_tokens: u64,
-        status: String,
-    },
-    Error(String),
-    Retry(String),
-}
 
 pub struct Agent {
     pub backend: Backend,
@@ -127,7 +103,7 @@ fn store_results(
     results: Vec<Block>,
 ) -> Result<(), ProviderError> {
     let message = Message::new(Role::User, results);
-    messages.push(message.clone());
+    crate::session::replay_message(messages, message.clone());
     if let Some(session) = session
         && let Err(e) = session.append_message(&message)
     {
@@ -138,7 +114,8 @@ fn store_results(
 }
 
 impl Agent {
-    pub fn attach_session(&mut self, session: Session) -> Result<(), ProviderError> {
+    pub fn attach_session(&mut self, mut session: Session) -> Result<(), ProviderError> {
+        session.claim().map_err(storage_error)?;
         let (_, messages, model, claude_id) = session.load().map_err(storage_error)?;
         self.session_id = session.header.id.clone();
         self.messages = messages;
@@ -169,90 +146,12 @@ impl Agent {
         {
             new.session_id = old.session_id.clone();
         }
+        if let Backend::Native(p) = &backend {
+            self.max_tokens = p.default_max_tokens();
+            self.tool_ctx.credential_vars = p.credential_vars().to_vec();
+        }
         self.model = model;
         self.backend = backend;
-        Ok(())
-    }
-
-    /// Summarize the transcript without tools; only replace history after a successful result.
-    pub fn compact(
-        &mut self,
-        focus: &str,
-        on: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), ProviderError> {
-        self.flush_pending_results()?;
-        if self.messages.is_empty() {
-            return Ok(());
-        }
-        let instruction = format!(
-            "Summarize the earlier conversation into a concise handoff note. Include goals, decisions, progress, files, and remaining work. Do not perform tasks or use tools. Focus: {focus}"
-        );
-        // Render history as data, not protocol tool calls (which some providers
-        // reject when the request intentionally has no tool definitions).
-        let mut history = self.messages.clone();
-        for message in &mut history {
-            message
-                .content
-                .retain(|block| !matches!(block, Block::Thinking { .. }));
-        }
-        let history = serde_json::to_string(&history)
-            .map_err(|_| ProviderError::new("could not encode conversation"))?;
-        let text = format!("{instruction}\n\nConversation:\n{history}");
-        let message = match &self.backend {
-            Backend::Native(provider) => {
-                let request = Request {
-                    system: "You are summarizing a conversation, not executing it.".into(),
-                    session_id: self.session_id.clone(),
-                    messages: vec![Message::text(Role::User, text)],
-                    tools: vec![],
-                    max_tokens: self.max_tokens,
-                    reasoning: self.reasoning.clone(),
-                };
-                stream_with_retry(provider.as_ref(), &request, &self.cancel, on)?
-            }
-            Backend::ClaudeCode(backend) => {
-                backend
-                    .summarize(&self.model, &self.cwd, &text, &self.cancel, on)?
-                    .message
-            }
-        };
-        if self.cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if matches!(
-            message.stop_reason,
-            Some(
-                StopReason::Error | StopReason::Aborted | StopReason::Length | StopReason::ToolUse
-            )
-        ) || message
-            .content
-            .iter()
-            .any(|b| matches!(b, Block::ToolCall { .. }))
-        {
-            return Err(ProviderError::new(
-                "compaction did not return a complete summary",
-            ));
-        }
-        let summary: String = message
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        if summary.trim().is_empty() {
-            return Err(ProviderError::new("empty compaction summary"));
-        }
-        if let Some(session) = &self.session {
-            session
-                .append_compaction(&summary, self.messages.len())
-                .map_err(storage_error)?;
-        }
-        self.messages = vec![summary_message(&summary)];
-        if let Backend::ClaudeCode(backend) = &mut self.backend {
-            backend.session_id = None;
-        }
         Ok(())
     }
 
@@ -271,8 +170,15 @@ impl Agent {
         tools: Vec<Box<dyn Tool>>,
         cwd: PathBuf,
     ) -> Self {
+        let max_tokens = match &backend {
+            Backend::Native(p) => p.default_max_tokens(),
+            _ => 8192,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        let tool_ctx = ToolCtx::new(cwd.clone(), cancel.clone());
+        let mut tool_ctx = ToolCtx::new(cwd.clone(), cancel.clone());
+        if let Backend::Native(p) = &backend {
+            tool_ctx.credential_vars = p.credential_vars().to_vec();
+        }
         let session_id = tool_ctx
             .spool_dir
             .file_name()
@@ -290,7 +196,7 @@ impl Agent {
             cwd,
             max_turns: 100,
             cancel,
-            max_tokens: 8192,
+            max_tokens,
             reasoning: None,
             pending_results: None,
         }
@@ -365,22 +271,20 @@ impl Agent {
                     .input
                     .saturating_add(usage.cache_read)
                     .saturating_add(usage.cache_write);
-                let context_tokens = input.saturating_add(usage.output);
                 let mut status = format!(
-                    "turn 1 · ctx {} · in {} (cache {}) · out {}",
-                    compact(context_tokens),
+                    "turn 1 · top-level in {} (cache {}) · out {}",
                     compact(input),
                     compact(usage.cache_read),
                     compact(usage.output)
                 );
                 if let Some(cost) = turn.cost {
-                    status.push_str(&format!(" · ≈${cost:.2} api-equiv"));
+                    status.push_str(&format!(" · session ≈${cost:.2} api-equiv"));
                 }
                 on(AgentEvent::TurnEnd {
                     turn: 1,
                     usage,
                     cumulative: usage,
-                    context_tokens,
+                    context_tokens: None,
                     status,
                 });
                 return Ok(());
@@ -390,19 +294,34 @@ impl Agent {
         self.tool_ctx.cancel = self.cancel.clone();
         let mut cumulative = Usage::default();
         let mut continuations = 0;
+        let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
+        let indices: std::collections::HashMap<_, _> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.clone(), i))
+            .collect();
+        let mut req = Request {
+            system: self.system.clone(),
+            session_id: self.session_id.clone(),
+            messages: vec![],
+            tools: specs,
+            max_tokens: self.max_tokens,
+            reasoning: self.reasoning.clone(),
+        };
         for turn in 1..=self.max_turns {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let req = Request {
-                system: self.system.clone(),
-                session_id: self.session_id.clone(),
-                messages: for_model(&self.messages, &self.model),
-                tools: self.tools.iter().map(|t| t.spec()).collect(),
-                max_tokens: self.max_tokens,
-                reasoning: self.reasoning.clone(),
+            let native_filter = provider.filters_history();
+            req.messages = if native_filter {
+                std::mem::take(&mut self.messages)
+            } else {
+                for_model(&self.messages, &self.model)
             };
             let result = stream_with_retry(provider.as_ref(), &req, &self.cancel, on);
+            if native_filter {
+                self.messages = std::mem::take(&mut req.messages);
+            }
             let assistant = match result {
                 Ok(m) => m,
                 Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
@@ -455,13 +374,13 @@ impl Agent {
                 turn,
                 usage,
                 cumulative,
-                context_tokens,
+                context_tokens: Some(context_tokens),
                 status,
             });
             let cancelled =
                 self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted);
             let failed = stop == Some(StopReason::Error);
-            let incomplete = stop == Some(StopReason::Length) && !calls.is_empty();
+            let incomplete = stop != Some(StopReason::ToolUse) && !calls.is_empty();
             if cancelled || failed || incomplete {
                 if !calls.is_empty() {
                     store_results(
@@ -480,12 +399,17 @@ impl Agent {
                 let e = ProviderError::new(if failed {
                     "provider stopped with an error"
                 } else {
-                    "output limit reached during tool calls"
+                    "provider did not complete tool calls"
                 });
                 on(AgentEvent::Error(e.to_string()));
                 return Err(e);
             }
             if calls.is_empty() {
+                if stop == Some(StopReason::ToolUse) {
+                    return Err(ProviderError::new(
+                        "provider requested tools without a completed call",
+                    ));
+                }
                 if stop == Some(StopReason::Length) && continuations < 2 {
                     continuations += 1;
                     push(
@@ -498,12 +422,22 @@ impl Agent {
                     )?;
                     continue;
                 }
+                if stop == Some(StopReason::Length) {
+                    return Err(ProviderError::new(
+                        "answer incomplete after two output-limit continuations",
+                    ));
+                }
                 return Ok(());
             }
-            let mut results = Vec::new();
+            continuations = 0;
             for (id, name, args) in calls {
                 if self.cancel.load(Ordering::Relaxed) {
-                    results.push(cancelled_tool_result(id));
+                    store_results(
+                        &mut self.messages,
+                        &self.session,
+                        &mut self.pending_results,
+                        vec![cancelled_tool_result(id)],
+                    )?;
                     continue;
                 }
                 on(AgentEvent::ToolStart {
@@ -515,28 +449,32 @@ impl Agent {
                     ToolOutput::error("cancelled")
                 } else if !args.is_object() {
                     ToolOutput::error("invalid JSON tool arguments (expected an object)")
-                } else if let Some(tool) = self.tools.iter().find(|t| t.spec().name == name) {
+                } else if let Some(tool) = indices.get(&name).map(|&i| &self.tools[i]) {
+                    if let Some(session) = &self.session {
+                        session.tool_started(&id).map_err(storage_error)?;
+                    }
                     tool.run(&args, &self.tool_ctx)
                 } else {
                     ToolOutput::error(format!("unknown tool: {name}"))
                 };
-                on(AgentEvent::ToolEnd {
+                let end = AgentEvent::ToolEnd {
                     id: id.clone(),
                     output: output.content.clone(),
                     is_error: output.is_error,
-                });
-                results.push(Block::ToolResult {
-                    call_id: id,
-                    content: output.content,
-                    is_error: output.is_error,
-                });
+                };
+                let saved = store_results(
+                    &mut self.messages,
+                    &self.session,
+                    &mut self.pending_results,
+                    vec![Block::ToolResult {
+                        call_id: id,
+                        content: output.content,
+                        is_error: output.is_error,
+                    }],
+                );
+                on(end);
+                saved?;
             }
-            store_results(
-                &mut self.messages,
-                &self.session,
-                &mut self.pending_results,
-                results,
-            )?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }

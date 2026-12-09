@@ -1,0 +1,159 @@
+use super::*;
+fn paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| entry.map(|e| e.path())).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_session(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        && path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
+impl Session {
+    pub fn open(id_or_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_at(&harn_home()?, id_or_path.as_ref())
+    }
+
+    pub(super) fn open_at(root: &Path, id_or_path: &Path) -> io::Result<Self> {
+        let prefix = id_or_path.to_string_lossy();
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Self::from_path(id_or_path.into(), false);
+        }
+        Self::protect_dirs(root)?;
+        let mut matches = Vec::new();
+        for dir in paths(&root.join("sessions"))?
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            for path in paths(&dir)?.into_iter().filter(|p| is_session(p)) {
+                if path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.rsplit_once('_'))
+                    .is_some_and(|(_, id)| id.starts_with(prefix.as_ref()))
+                {
+                    matches.push(path);
+                }
+            }
+        }
+        match matches.len() {
+            0 => Err(io::Error::new(io::ErrorKind::NotFound, "session not found")),
+            1 => Self::from_path(matches.remove(0), true),
+            _ => Err(io::Error::other(
+                "ambiguous session ID; specify a longer prefix",
+            )),
+        }
+    }
+
+    fn from_path(path: PathBuf, managed: bool) -> io::Result<Self> {
+        let header = read_header(&mut BufReader::new(open_regular(&path, false)?))?;
+        Ok(Self {
+            path,
+            header,
+            managed,
+            lease: None,
+        })
+    }
+
+    pub fn list(cwd: &Path) -> io::Result<Vec<SessionInfo>> {
+        Self::list_at(&harn_home()?, cwd)
+    }
+
+    fn protect_dirs(root: &Path) -> io::Result<()> {
+        let sessions = root.join("sessions");
+        match sessions.symlink_metadata() {
+            Ok(m) if m.is_dir() => {
+                private_dir(root)?;
+                private_dir(&sessions)?;
+            }
+            Ok(_) => return Err(invalid("sessions must be a directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_at(root: &Path, cwd: &Path) -> io::Result<Vec<SessionInfo>> {
+        Self::protect_dirs(root)?;
+        let mut list = Vec::new();
+        let mut dirs = vec![slug(cwd)];
+        let old = legacy_slug(cwd);
+        if old.len() <= 255 {
+            dirs.push(old);
+        }
+        for dir in dirs {
+            let dir = root.join("sessions").join(dir);
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            private_dir(&dir)?;
+            for path in paths(&dir)?.into_iter().filter(|p| is_session(p)) {
+                match Self::preview(&path, cwd) {
+                    Ok(Some(entry)) => list.push(entry),
+                    Ok(None) => {}
+                    Err(e) => eprintln!(
+                        "harn: {}",
+                        crate::terminal::stderr(&format!(
+                            "skipped session {}: {e}",
+                            path.display()
+                        ))
+                    ),
+                }
+            }
+        }
+        list.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.session.path.cmp(&a.1.session.path))
+        });
+        Ok(list.into_iter().map(|(_, info)| info).collect())
+    }
+
+    fn preview(path: &Path, cwd: &Path) -> io::Result<Option<(SystemTime, SessionInfo)>> {
+        let file = open_regular(path, false)?;
+        let modified = file.metadata()?.modified()?;
+        let mut reader = BufReader::new(file).take(128 * 1024);
+        let header = read_header(&mut reader)?;
+        if header.cwd != cwd {
+            return Ok(None);
+        }
+        let model = header.model.parse().map_err(io::Error::other)?;
+        let mut line = Vec::new();
+        let mut first_user_line = String::new();
+        while reader.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
+            match serde_json::from_slice(&line).map_err(|_| invalid("invalid session record"))? {
+                Entry::Message { message, .. } if message.role == Role::User => {
+                    if let Some(text) = message.content.iter().find_map(|b| match b {
+                        Block::Text { text } => Some(text),
+                        _ => None,
+                    }) {
+                        first_user_line =
+                            text.lines().next().unwrap_or("").chars().take(60).collect();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            line.clear();
+        }
+        Ok(Some((
+            modified,
+            SessionInfo {
+                session: Self {
+                    path: path.to_owned(),
+                    header,
+                    managed: true,
+                    lease: None,
+                },
+                model,
+                first_user_line,
+            },
+        )))
+    }
+
+    pub fn latest_for(cwd: &Path) -> io::Result<Option<Self>> {
+        Ok(Self::list(cwd)?.into_iter().next().map(|info| info.session))
+    }
+}

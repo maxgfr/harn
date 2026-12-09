@@ -108,3 +108,56 @@ fn rejects_invalid_reasoning_settings() {
     std::fs::write(config, r#"{"reasoning":"invalid"}"#).unwrap();
     run(&[], None);
 }
+
+#[test]
+fn rejects_untrusted_home_before_config() {
+    let dir = tempfile::tempdir().unwrap();
+    for home in ["", ".", "/a-missing-home-directory-for-harn-tests"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+            .current_dir(dir.path())
+            .env_remove("HARN_HOME")
+            .env("HOME", home)
+            .arg("sessions")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HOME must be"));
+    }
+    assert!(!dir.path().join(".harn").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .env("HARN_HOME", "relative")
+        .arg("sessions")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn repl_reports_incomplete_input_and_command_failures() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    for mode in [vec!["--repl"], vec!["--repl", "--json"]] {
+        for (input, expected) in [
+            ("/unknown\n/quit\n", "Unknown command"),
+            ("unfinished\\\n", "incomplete multiline"),
+        ] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_harn"))
+                .args(&mode)
+                .env("HARN_HOME", dir.path())
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
+        }
+    }
+}

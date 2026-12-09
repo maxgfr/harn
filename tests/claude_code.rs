@@ -42,11 +42,11 @@ fn stream_display_usage_and_resume() {
     assert_eq!(text, "Checking.Done.");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { name, args, .. } if name == "Read" && args["file_path"] == "sample.txt")));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { id, output, is_error: false } if id == "toolu_1" && output == "sample")));
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnEnd { usage, status, .. } if *usage == Usage { input:100, output:20, cache_read:30, cache_write:5 } && status.contains("≈$0.01 api-equiv"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnEnd { usage, status, context_tokens:None, .. } if *usage == Usage { input:100, output:20, cache_read:30, cache_write:5 } && status.contains("session ≈$0.01 api-equiv") && status.contains("top-level"))));
     assert_eq!(
         agent.messages[1].content,
         vec![Block::Text {
-            text: "Checking.Done.".into()
+            text: "Done.".into()
         }]
     );
     let Backend::ClaudeCode(backend) = &agent.backend else {
@@ -243,7 +243,7 @@ fn repl_interrupt_resets_cancel_flag() {
     input.write_all(b"second\n/quit\n").unwrap();
     drop(input);
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("turn cancelled"));
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -306,4 +306,70 @@ fn cli_reasoning_is_ignored_with_one_note_across_turns() {
     let args = fs::read_to_string(dir.path().join("args.txt")).unwrap();
     assert!(!args.contains("reasoning"));
     assert!(!args.contains("thinking"));
+}
+
+#[test]
+fn conflicting_claude_extra_arguments_are_rejected_before_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    for arg in [
+        "--permission-mode=acceptEdits",
+        "--dangerously-skip-permissions",
+        "--resume",
+    ] {
+        let config = ClaudeCodeConfig {
+            permission_mode: "plan".into(),
+            args: vec![arg.into()],
+        };
+        let backend = ClaudeCode::new(config, true).with_bin(dir.path().join("missing"));
+        let mut agent = Agent::with_backend(
+            Backend::ClaudeCode(backend),
+            "claude-code/test".parse().unwrap(),
+            vec![],
+            dir.path().to_owned(),
+        );
+        assert!(
+            agent
+                .prompt("hello", &mut |_| {})
+                .unwrap_err()
+                .to_string()
+                .contains("managed flag")
+        );
+    }
+}
+
+#[test]
+fn parent_fallback_excludes_subagent_and_progress() {
+    for (prompt, expected) in [
+        ("nested", "Checking.Final.Worker."),
+        ("partial-only", "Final."),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent(&dir);
+        let mut shown = String::new();
+        agent
+            .prompt(prompt, &mut |event| {
+                if let AgentEvent::Provider(Event::TextDelta(text)) = event {
+                    shown.push_str(&text);
+                }
+            })
+            .unwrap();
+        assert_eq!(shown, expected);
+        assert_eq!(
+            agent.messages[1].content,
+            vec![Block::Text {
+                text: "Final.".into()
+            }]
+        );
+    }
+}
+
+#[test]
+fn exited_parent_with_open_pipes_finishes_and_oversized_record_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = agent(&dir);
+    let start = std::time::Instant::now();
+    a.prompt("retained-pipes", &mut |_| {}).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let err = agent(&dir).prompt("oversized", &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("exceeds 8 MiB"));
 }

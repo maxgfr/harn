@@ -32,9 +32,9 @@ fn list_sessions(cwd: &Path, to_stderr: bool) -> Result<()> {
             h.id, h.created, info.model, info.first_user_line
         );
         if to_stderr {
-            eprintln!("{line}");
+            eprintln!("{}", harn::terminal::stderr(&line));
         } else {
-            println!("{line}");
+            println!("{}", harn::terminal::stdout(&line));
         }
     }
     Ok(())
@@ -57,7 +57,7 @@ fn make_backend(model: &ModelRef, config: &Config, opts: &Options) -> Result<Bac
             )
         };
         if model.provider == "chatgpt" {
-            let info = Store::default()
+            let info = Store::from_env()?
                 .sign_in_status(opts.account.as_deref())
                 .map_err(|e| setup_error(&e.to_string()))?;
             if !info.as_ref().is_some_and(|s| s.signed_in) {
@@ -91,9 +91,7 @@ impl Signals {
         let handle = signals.clone();
         ctrlc::set_handler(move || {
             if !interactive || handle.active.load(Ordering::SeqCst) {
-                if handle.cancel.swap(true, Ordering::SeqCst) && !interactive {
-                    std::process::exit(130);
-                }
+                handle.cancel.store(true, Ordering::SeqCst);
             } else {
                 let mut last = handle.last_idle.lock().unwrap();
                 if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
@@ -144,8 +142,8 @@ impl App {
             agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
             if !self.opts.no_session {
-                let session = match &self.pending_session {
-                    Some(session) => session.clone(),
+                let session = match self.pending_session.take() {
+                    Some(session) => session,
                     None => Session::create(&self.opts.cwd, &self.model)?,
                 };
                 agent.attach_session(session)?;
@@ -175,7 +173,7 @@ impl App {
             session.append_model_change(&model)?;
         }
         self.model = model;
-        eprintln!("Model: {}", self.model);
+        eprintln!("Model: {}", harn::terminal::stderr(&self.model.to_string()));
         Ok(())
     }
 
@@ -223,8 +221,7 @@ impl App {
                 return Ok(ExitCode::FAILURE);
             }
         };
-        let start = agent.messages.len();
-        let mut output = output::TurnOutput::new(json, quiet);
+        let mut output = output::TurnOutput::new(json, quiet, signals.cancel.clone());
         let result = if compact {
             agent.compact(text, &mut |event| output.event(event))
         } else {
@@ -235,12 +232,12 @@ impl App {
             if !output.error_seen {
                 output.event(AgentEvent::Error(e.to_string()));
             }
-            eprintln!("harn: {e}");
+            eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));
         } else if cancelled {
             output.event(AgentEvent::Error("turn cancelled".into()));
             eprintln!("harn: turn cancelled");
         }
-        output.finish(agent, start, result.is_err() || cancelled, compact)?;
+        output.finish(agent, result.is_err() || cancelled)?;
         Ok(if cancelled && !json {
             ExitCode::from(130)
         } else if result.is_err() || cancelled {
@@ -267,7 +264,7 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     opts.validate()?;
-    tools::bash::cleanup_spools(&harn::config::harn_home().join("tmp"));
+    tools::bash::cleanup_spools(&harn::config::harn_home()?.join("tmp"));
     let command = opts.prompt.first().map(String::as_str);
     if matches!(command, Some("login" | "logout" | "models"))
         && opts.prompt.get(1).is_some_and(|s| s == "chatgpt")
@@ -278,7 +275,7 @@ pub fn run() -> Result<ExitCode> {
         if opts.prompt.len() != 2 {
             return Err("unexpected ChatGPT command arguments".into());
         }
-        let store = Store::default();
+        let store = Store::from_env()?;
         match command.unwrap() {
             "login" => {
                 if opts.new_account && opts.account.is_some() {
@@ -293,11 +290,8 @@ pub fn run() -> Result<ExitCode> {
             }
             "logout" => store.logout(opts.account.as_deref())?,
             "models" => {
-                for (slug, name) in store
-                    .session(opts.account.as_deref())?
-                    .models(&auth::api_base())?
-                {
-                    println!("{slug}  {name}");
+                for (slug, name) in store.session(opts.account.as_deref())?.models()? {
+                    println!("{}", harn::terminal::stdout(&format!("{slug}  {name}")));
                 }
             }
             _ => unreachable!(),
@@ -341,14 +335,15 @@ pub fn run() -> Result<ExitCode> {
         println!("{}", args::HELP);
         return Ok(ExitCode::SUCCESS);
     }
-    let pending_session = if let Some(id) = &opts.resume {
+    let mut pending_session = if let Some(id) = &opts.resume {
         Some(Session::open(id)?)
     } else if opts.latest {
         Some(Session::latest_for(&opts.cwd)?.ok_or("no sessions in this directory")?)
     } else {
         None
     };
-    if let Some(session) = &pending_session {
+    if let Some(session) = &mut pending_session {
+        session.claim()?;
         // A resumed conversation continues in its original working directory.
         opts.cwd = session.header.cwd.canonicalize()?;
     }
@@ -379,7 +374,7 @@ pub fn run() -> Result<ExitCode> {
         let initial_failed =
             !text.trim().is_empty() && app.turn(&text, false)? != ExitCode::SUCCESS;
         let code = repl::run(&mut app)?;
-        Ok(if app.opts.json && initial_failed {
+        Ok(if initial_failed {
             ExitCode::FAILURE
         } else {
             code

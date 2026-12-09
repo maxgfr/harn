@@ -1,4 +1,5 @@
 //! Append-only local conversation transcripts. A newline commits each record.
+mod discovery;
 use crate::{
     config::{harn_home, private_dir, private_file},
     message::{Block, Message, Role},
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -26,16 +27,43 @@ pub struct Header {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Entry {
     Session(Header),
-    Message { message: Message },
-    ModelChange { model: String },
-    Compaction { summary: String, replaced: usize },
-    ClaudeSession { id: String },
+    Message {
+        message: Message,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        journaled: bool,
+    },
+    ModelChange {
+        model: String,
+    },
+    Compaction {
+        summary: String,
+        replaced: usize,
+    },
+    ClaudeSession {
+        id: String,
+    },
+    ToolStarted {
+        id: String,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct LockedFile(File);
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly inherit the open file description.
+        // Release the lease here even if that child has not reached exec yet.
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Debug)]
 pub struct Session {
     pub path: PathBuf,
     pub header: Header,
+    managed: bool,
+    lease: Option<std::sync::Mutex<LockedFile>>,
 }
 
 #[derive(Debug)]
@@ -70,7 +98,7 @@ pub fn timestamp(time: SystemTime) -> String {
     )
 }
 
-fn slug(cwd: &Path) -> String {
+fn legacy_slug(cwd: &Path) -> String {
     cwd.to_string_lossy()
         .chars()
         .map(|c| {
@@ -83,6 +111,14 @@ fn slug(cwd: &Path) -> String {
         .collect()
 }
 
+fn slug(cwd: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let prefix: String = legacy_slug(cwd).chars().take(64).collect();
+    let digest = Sha256::digest(cwd.as_os_str().as_encoded_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}")
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -91,14 +127,29 @@ fn write_entry(file: &mut File, entry: &Entry) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(entry).map_err(io::Error::other)?;
     bytes.push(b'\n');
     file.write_all(&bytes)?;
-    file.flush()
+    file.sync_data()
 }
 
-fn records(path: &Path) -> io::Result<Vec<Entry>> {
-    let file = File::open(path)?;
-    private_file(&file)?;
-    file.lock_shared()?;
-    read_records(&file)
+fn open_regular(path: &Path, append: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(append)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("session must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_header(reader: &mut impl BufRead) -> io::Result<Header> {
+    let mut line = Vec::new();
+    reader.take(64 * 1024).read_until(b'\n', &mut line)?;
+    if !line.ends_with(b"\n") {
+        return Err(invalid("incomplete session header"));
+    }
+    let entry = serde_json::from_slice(&line).map_err(|_| invalid("invalid session header"))?;
+    header(&[entry])
 }
 
 fn read_records(file: &File) -> io::Result<Vec<Entry>> {
@@ -129,7 +180,7 @@ pub(crate) fn summary_message(summary: &str) -> Message {
     )
 }
 
-fn replay_message(messages: &mut Vec<Message>, message: Message) {
+pub(crate) fn replay_message(messages: &mut Vec<Message>, message: Message) {
     let result_only = |m: &Message| {
         m.role != Role::Assistant
             && !m.content.is_empty()
@@ -165,7 +216,7 @@ fn replay(entries: &[Entry]) -> io::Result<Loaded> {
     let mut claude = None;
     for entry in &entries[1..] {
         match entry {
-            Entry::Message { message } => replay_message(&mut messages, message.clone()),
+            Entry::Message { message, .. } => replay_message(&mut messages, message.clone()),
             Entry::ModelChange { model: next } => {
                 model = next.parse().map_err(io::Error::other)?;
                 claude = None;
@@ -175,27 +226,16 @@ fn replay(entries: &[Entry]) -> io::Result<Loaded> {
                 claude = None;
             }
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
+            Entry::ToolStarted { .. } => {}
             Entry::Session(_) => return Err(invalid("duplicate session header")),
         }
     }
     Ok((header, messages, model, claude))
 }
 
-fn paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    match fs::read_dir(dir) {
-        Ok(entries) => entries.map(|entry| entry.map(|e| e.path())).collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e),
-    }
-}
-
-fn is_session(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file()
-}
-
 impl Session {
     pub fn create(cwd: &Path, model: &ModelRef) -> io::Result<Self> {
-        Self::create_at(&harn_home(), cwd, model)
+        Self::create_at(&harn_home()?, cwd, model)
     }
 
     fn create_at(root: &Path, cwd: &Path, model: &ModelRef) -> io::Result<Self> {
@@ -210,7 +250,7 @@ impl Session {
             let id = format!("{:08x}", u32::from_ne_bytes(random));
             let created = timestamp(SystemTime::now());
             let path = dir.join(format!("{created}_{id}.jsonl"));
-            let mut file = match OpenOptions::new()
+            let file = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -229,131 +269,70 @@ impl Session {
             };
             private_file(&file)?;
             file.lock()?;
-            write_entry(&mut file, &Entry::Session(header.clone()))?;
-            return Ok(Self { path, header });
+            let mut writer = LockedFile(file);
+            write_entry(&mut writer.0, &Entry::Session(header.clone()))?;
+            return Ok(Self {
+                path,
+                header,
+                managed: true,
+                lease: None,
+            });
         }
     }
 
-    pub fn open(id_or_path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open_at(&harn_home(), id_or_path.as_ref())
-    }
-
-    fn open_at(root: &Path, id_or_path: &Path) -> io::Result<Self> {
-        Self::protect_dirs(root)?;
-        if id_or_path.is_file() {
-            return Self::from_path(id_or_path.into());
-        }
-        let prefix = id_or_path.to_string_lossy();
-        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "session not found"));
-        }
-        let mut matches = Vec::new();
-        for dir in paths(&root.join("sessions"))?
-            .into_iter()
-            .filter(|p| p.is_dir())
-        {
-            for path in paths(&dir)?.into_iter().filter(|p| is_session(p)) {
-                if path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.rsplit_once('_'))
-                    .is_some_and(|(_, id)| id.starts_with(prefix.as_ref()))
-                {
-                    matches.push(path);
-                }
-            }
-        }
-        match matches.len() {
-            0 => Err(io::Error::new(io::ErrorKind::NotFound, "session not found")),
-            1 => Self::from_path(matches.remove(0)),
-            _ => Err(io::Error::other(
-                "ambiguous session ID; specify a longer prefix",
-            )),
-        }
-    }
-
-    fn from_path(path: PathBuf) -> io::Result<Self> {
-        let header = header(&records(&path)?)?;
-        Ok(Self { path, header })
-    }
-
-    pub fn list(cwd: &Path) -> io::Result<Vec<SessionInfo>> {
-        Self::list_at(&harn_home(), cwd)
-    }
-
-    fn protect_dirs(root: &Path) -> io::Result<()> {
-        let sessions = root.join("sessions");
-        if sessions.is_dir() {
-            private_dir(root)?;
-            private_dir(&sessions)?;
-            for path in paths(&sessions)? {
-                if path.symlink_metadata()?.is_dir() {
-                    private_dir(&path)?;
-                }
-            }
+    /// Keep a single writer from history repair through the last turn using that history.
+    pub fn claim(&mut self) -> io::Result<()> {
+        if self.lease.is_none() {
+            self.lease = Some(std::sync::Mutex::new(self.locked_file()?));
         }
         Ok(())
     }
 
-    fn list_at(root: &Path, cwd: &Path) -> io::Result<Vec<SessionInfo>> {
-        Self::protect_dirs(root)?;
-        let mut list = Vec::new();
-        for path in paths(&root.join("sessions").join(slug(cwd)))?
-            .into_iter()
-            .filter(|p| is_session(p))
-        {
-            let entries = records(&path)?;
-            if entries.is_empty() {
-                continue;
-            }
-            let (header, _, model, _) = replay(&entries)?;
-            if header.cwd != cwd {
-                continue;
-            }
-            let first_user_line = entries
-                .iter()
-                .find_map(|entry| match entry {
-                    Entry::Message { message } if message.role == Role::User => {
-                        message.content.iter().find_map(|b| match b {
-                            Block::Text { text } => {
-                                Some(text.lines().next().unwrap_or("").chars().take(60).collect())
-                            }
-                            _ => None,
-                        })
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let modified = fs::metadata(&path)?.modified()?;
-            list.push((
-                modified,
-                SessionInfo {
-                    session: Self { path, header },
-                    model,
-                    first_user_line,
-                },
-            ));
-        }
-        list.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.session.path.cmp(&a.1.session.path))
-        });
-        Ok(list.into_iter().map(|(_, info)| info).collect())
-    }
-
-    pub fn latest_for(cwd: &Path) -> io::Result<Option<Self>> {
-        Ok(Self::list(cwd)?.into_iter().next().map(|info| info.session))
-    }
-
     pub fn load(&self) -> io::Result<Loaded> {
-        let mut file = self.locked_file()?;
-        let mut loaded = replay(&read_records(&file)?)?;
-        let pending = crate::message::pending_tool_results(&loaded.1);
+        self.with_file(Self::load_locked)
+    }
+
+    fn load_locked(file: &mut File) -> io::Result<Loaded> {
+        file.rewind()?;
+        let entries = read_records(file)?;
+        let mut loaded = replay(&entries)?;
+        let started: std::collections::HashSet<_> = entries
+            .iter()
+            .rev()
+            .take_while(
+                |e| !matches!(e, Entry::Message {message,..} if message.role == Role::Assistant),
+            )
+            .filter_map(|e| match e {
+                Entry::ToolStarted { id } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut pending = crate::message::pending_tool_results(&loaded.1);
+        let journaled = entries
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Entry::Message { message, journaled } if message.role == Role::Assistant => {
+                    Some(*journaled)
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        for block in &mut pending {
+            if let Block::ToolResult {
+                call_id, content, ..
+            } = block
+                && (!journaled || started.contains(call_id.as_str()))
+            {
+                *content = "[harn] outcome unknown after interruption; inspect current state before repeating".into();
+            }
+        }
         if !pending.is_empty() {
             let message = Message::new(Role::User, pending);
             Self::append_locked(
-                &mut file,
+                file,
                 Entry::Message {
+                    journaled: false,
                     message: message.clone(),
                 },
             )?;
@@ -362,18 +341,46 @@ impl Session {
         Ok(loaded)
     }
 
-    fn locked_file(&self) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&self.path)?;
-        private_file(&file)?;
-        file.lock()?;
-        Ok(file)
+    fn with_file<T>(&self, action: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+        if let Some(lease) = &self.lease {
+            let mut lease = lease
+                .lock()
+                .map_err(|_| io::Error::other("session writer interrupted"))?;
+            let meta = self.path.symlink_metadata()?;
+            let held = lease.0.metadata()?;
+            if meta.dev() != held.dev() || meta.ino() != held.ino() {
+                return Err(invalid("session file replaced"));
+            }
+            return action(&mut lease.0);
+        }
+        action(&mut self.locked_file()?.0)
+    }
+
+    fn locked_file(&self) -> io::Result<LockedFile> {
+        let file = open_regular(&self.path, true)?;
+        file.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => io::Error::other("session is busy"),
+            fs::TryLockError::Error(e) => e,
+        })?;
+        let writer = LockedFile(file);
+        let file = &writer.0;
+        let current = read_header(&mut BufReader::new(file))?;
+        if current.id != self.header.id {
+            return Err(invalid("session identity changed"));
+        }
+        if self.managed {
+            if file.metadata()?.nlink() != 1 {
+                return Err(invalid(
+                    "managed session must have a single directory entry",
+                ));
+            }
+            private_file(file)?;
+        }
+        Ok(writer)
     }
 
     fn append(&self, entry: Entry) -> io::Result<()> {
-        Self::append_locked(&mut self.locked_file()?, entry)
+        self.with_file(|file| Self::append_locked(file, entry))
     }
 
     fn append_locked(file: &mut File, entry: Entry) -> io::Result<()> {
@@ -397,11 +404,21 @@ impl Session {
         if end != original_end {
             file.set_len(end)?;
         }
-        write_entry(file, &entry)
+        if let Err(e) = write_entry(file, &entry) {
+            file.set_len(end)?;
+            file.sync_data()?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tool_started(&self, id: &str) -> io::Result<()> {
+        self.append(Entry::ToolStarted { id: id.into() })
     }
 
     pub fn append_message(&self, message: &Message) -> io::Result<()> {
         self.append(Entry::Message {
+            journaled: message.role == Role::Assistant,
             message: message.clone(),
         })
     }
@@ -425,116 +442,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn private_permissions_and_repair_missing_results_on_load() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("project");
-        let home = root.path().join("harn");
-        let model = "anthropic/test".parse().unwrap();
-        let session = Session::create_at(&home, &cwd, &model).unwrap();
-        for path in [
-            &home,
-            &home.join("sessions"),
-            session.path.parent().unwrap(),
-        ] {
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-        }
-        assert_eq!(
-            fs::metadata(&session.path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::set_permissions(&session.path, fs::Permissions::from_mode(0o644)).unwrap();
-        let calls = ["done", "pending"]
-            .into_iter()
-            .map(|id| Block::ToolCall {
-                id: id.into(),
-                name: "read".into(),
-                arguments: serde_json::json!({"path":"x"}),
-            })
-            .collect();
-        session
-            .append_message(&Message::new(Role::Assistant, calls))
-            .unwrap();
-        session
-            .append_message(&Message::new(
-                Role::User,
-                vec![Block::ToolResult {
-                    call_id: "done".into(),
-                    content: "ok".into(),
-                    is_error: false,
-                }],
-            ))
-            .unwrap();
-        let user_text = Message::text(Role::User, "previous failed resume");
-        session.append_message(&user_text).unwrap();
-        let (_, messages, _, _) = session.load().unwrap();
-        assert_eq!(messages.len(), 3);
-        assert_eq!(messages[2], user_text);
-        assert_eq!(messages[1].content.len(), 2);
-        assert!(
-            matches!(&messages[1].content[1], Block::ToolResult {call_id, is_error: true, content} if call_id == "pending" && content == "[harn] cancelled")
-        );
-        let contents = fs::read_to_string(&session.path).unwrap();
-        assert_eq!(session.load().unwrap().1, messages);
-        assert_eq!(fs::read_to_string(&session.path).unwrap(), contents);
-        assert_eq!(
-            fs::metadata(&session.path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn utc_timestamp() {
-        assert_eq!(timestamp(UNIX_EPOCH), "19700101T000000");
-        assert_eq!(
-            timestamp(UNIX_EPOCH + Duration::from_secs(1709210096)),
-            "20240229T123456"
-        );
-    }
-
-    #[test]
-    fn round_trip_and_repair() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("a/b");
-        let model = "anthropic/test".parse().unwrap();
-        let s = Session::create_at(root.path(), &cwd, &model).unwrap();
-        let msg = Message::text(Role::User, "hello\nworld");
-        s.append_message(&msg).unwrap();
-        s.append_claude_session("abc").unwrap();
-        let mut file = OpenOptions::new().append(true).open(&s.path).unwrap();
-        file.write_all(b"{\"type\":\"mess").unwrap();
-        let (_, msgs, loaded_model, claude) = s.load().unwrap();
-        assert_eq!(msgs, vec![msg]);
-        assert_eq!(loaded_model, model);
-        assert_eq!(claude.as_deref(), Some("abc"));
-        let next = "openai/test".parse().unwrap();
-        s.append_model_change(&next).unwrap();
-        s.append_compaction("summary", 1).unwrap();
-        let (_, msgs, loaded_model, claude) = s.load().unwrap();
-        assert_eq!(msgs, vec![summary_message("summary")]);
-        assert_eq!(loaded_model, next);
-        assert_eq!(claude, None);
-        assert_eq!(
-            Session::open_at(root.path(), Path::new(&s.header.id[..6]))
-                .unwrap()
-                .path,
-            s.path
-        );
-        let second = Session::create_at(root.path(), &cwd, &next).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        second
-            .append_message(&Message::text(Role::User, "latest"))
-            .unwrap();
-        let list = Session::list_at(root.path(), &cwd).unwrap();
-        assert_eq!(list[0].session.path, second.path);
-        assert_eq!(list[1].first_user_line, "hello");
-    }
-}
+mod tests;

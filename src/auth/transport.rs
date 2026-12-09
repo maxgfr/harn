@@ -2,11 +2,27 @@ use super::{Account, ProviderError};
 use serde_json::Value;
 use std::{thread, time::Duration};
 
+pub(super) const ISSUER: &str = "https://auth.openai.com";
+
+// The binary integration fixtures use a numeric loopback listener with a fresh port.
+fn loopback(value: &str) -> Option<String> {
+    let port = value.strip_prefix("http://127.0.0.1:")?;
+    let port: u16 = port.parse().ok()?;
+    (port != 0 && value == format!("http://127.0.0.1:{port}")).then(|| value.to_owned())
+}
+fn test_origin() -> Option<String> {
+    if std::env::var("HARN_TEST_LOOPBACK").as_deref() != Ok("1") {
+        return None;
+    }
+    loopback(&std::env::var("HARN_TEST_OPENAI_ORIGIN").ok()?)
+}
 pub(super) fn auth_base() -> String {
-    std::env::var("HARN_OPENAI_AUTH_BASE")
-        .unwrap_or_else(|_| "https://auth.openai.com".into())
-        .trim_end_matches('/')
-        .into()
+    test_origin().unwrap_or_else(|| ISSUER.into())
+}
+pub(crate) fn resource_base() -> String {
+    test_origin()
+        .map(|base| format!("{base}/v1"))
+        .unwrap_or_else(|| super::RESOURCE.into())
 }
 
 pub(super) fn token_endpoint() -> String {
@@ -26,10 +42,16 @@ impl Failure {
     }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+pub(super) fn agent() -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder();
+    if test_origin().is_some() {
+        builder = builder.proxy(None);
+    }
+    builder
         .http_status_as_error(false)
         .max_redirects(0)
+        .timeout_resolve(Some(Duration::from_secs(3)))
+        .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into()
@@ -71,11 +93,25 @@ fn response(
 }
 
 pub(super) fn post(url: &str, fields: &[(&str, &str)]) -> Result<Value, Failure> {
-    response(agent().post(url).send_form(fields.iter().copied()))
+    post_with(&agent(), url, fields)
+}
+pub(super) fn post_with(
+    agent: &ureq::Agent,
+    url: &str,
+    fields: &[(&str, &str)],
+) -> Result<Value, Failure> {
+    response(agent.post(url).send_form(fields.iter().copied()))
 }
 
 pub(super) fn get(url: &str, token: Option<&str>) -> Result<Value, Failure> {
-    let mut req = agent().get(url);
+    get_with(&agent(), url, token)
+}
+pub(super) fn get_with(
+    agent: &ureq::Agent,
+    url: &str,
+    token: Option<&str>,
+) -> Result<Value, Failure> {
+    let mut req = agent.get(url);
     if let Some(token) = token {
         req = req.header("authorization", format!("Bearer {token}"));
     }
@@ -117,4 +153,22 @@ pub(super) fn revoke(account: &Account) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_numeric_loopback_test_origins() {
+        assert!(loopback("http://127.0.0.1:9080").is_some());
+        for v in [
+            "http://localhost:80",
+            "http://127.0.0.1:80@other",
+            "http://127.0.0.1:99/path",
+            "http://127.0.0.1:0",
+            "https://example.org",
+        ] {
+            assert!(loopback(v).is_none());
+        }
+    }
 }

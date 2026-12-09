@@ -1,4 +1,6 @@
 mod login;
+mod oidc;
+pub(crate) use transport::resource_base;
 mod transport;
 
 use crate::{
@@ -70,6 +72,8 @@ struct Account {
     access_token: String,
     refresh_token: String,
     id_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_nonce: Option<String>,
     scopes: Vec<String>,
     expires_at: u64,
 }
@@ -79,6 +83,7 @@ impl Account {
         self.access_token.clear();
         self.refresh_token.clear();
         self.id_token.clear();
+        self.identity_nonce = None;
         self.expires_at = 0;
     }
 
@@ -165,7 +170,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         private_file(&f)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        File::open(
+            path.parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?,
+        )?
+        .sync_all()
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -178,9 +188,9 @@ pub struct Store {
     root: PathBuf,
 }
 
-impl Default for Store {
-    fn default() -> Self {
-        Self::new(harn_home())
+impl Store {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self::new(harn_home().map_err(|e| error(e.to_string()))?))
     }
 }
 
@@ -199,9 +209,9 @@ impl Store {
         }
         let account = &accounts.accounts[accounts.select(selector)?];
         Ok(Some(SignInStatus {
-            signed_in: !account.refresh_token.is_empty(),
+            signed_in: !account.id_token.is_empty() || !account.refresh_token.is_empty(),
             expires_at: account.expires_at,
-            plan_scope: account.check_plan().is_ok(),
+            plan_scope: !account.refresh_token.is_empty() && account.check_plan().is_ok(),
         }))
     }
 
@@ -225,13 +235,24 @@ impl Store {
         }
     }
 
-    fn save(&self, accounts: Accounts) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&AuthFile { chatgpt: accounts })
+    fn save(&self, accounts: &Accounts) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({"chatgpt":accounts}))
             .map_err(|_| error("could not encode credentials"))?;
         atomic_write(&self.root.join("auth.json"), &bytes)
     }
 
+    fn save_rotation(&self, accounts: &Accounts) -> Result<()> {
+        self.save(accounts)
+            .or_else(|_| self.save(accounts))
+            .map_err(|_| {
+                error("ChatGPT rotated its credentials but local storage failed; sign in again")
+            })
+    }
+
     fn lock(&self) -> Result<File> {
+        self.lock_cancellable(&Default::default())
+    }
+    fn lock_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<File> {
         private_dir(&self.root).map_err(disk)?;
         let file = OpenOptions::new()
             .read(true)
@@ -242,7 +263,18 @@ impl Store {
             .open(self.root.join("auth.lock"))
             .map_err(disk)?;
         private_file(&file).map_err(disk)?;
-        file.lock().map_err(disk)?;
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(error("cancelled"));
+            }
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(disk(e)),
+            }
+        }
         Ok(file)
     }
 
@@ -292,7 +324,7 @@ impl Store {
             );
         }
         account.clear();
-        self.save(data)
+        self.save(&data)
     }
 }
 
@@ -312,7 +344,14 @@ impl ChatGptSession {
 
     // Passing the rejected access token forces a refresh unless another process already replaced it.
     pub fn access_token(&self, rejected: Option<&str>) -> Result<String> {
-        let _lock = self.store.lock()?;
+        self.access_token_cancellable(rejected, &Default::default())
+    }
+    pub(crate) fn access_token_cancellable(
+        &self,
+        rejected: Option<&str>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String> {
+        let _lock = self.store.lock_cancellable(cancel)?;
         let mut data = self.store.load()?;
         let i = self.index(&data)?;
         let account = &mut data.accounts[i];
@@ -329,30 +368,50 @@ impl ChatGptSession {
         {
             return Ok(account.access_token.clone());
         }
-        match post(
-            &token_endpoint(),
-            &[
-                ("grant_type", "refresh_token"),
-                ("client_id", &account.client_id),
-                ("refresh_token", &account.refresh_token),
-                ("resource", RESOURCE),
-            ],
-        ) {
-            Ok(token) => account.apply(&token, false)?,
-            Err(e) if e.terminal => {
-                account.clear();
-                self.store.save(data)?;
-                return Err(need_login());
+        crate::provider::with_cancel(transport::agent(), cancel, |agent| {
+            let account = &mut data.accounts[i];
+            match transport::post_with(
+                agent,
+                &token_endpoint(),
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", &account.client_id),
+                    ("refresh_token", &account.refresh_token),
+                    ("resource", RESOURCE),
+                ],
+            ) {
+                Ok(token) => {
+                    if let Some(id) = token.get("id_token") {
+                        let claims = oidc::validate(
+                            agent,
+                            &self.store,
+                            id.as_str()
+                                .ok_or_else(|| error("invalid replacement ID token"))?,
+                            &account.client_id,
+                            None,
+                        )?;
+                        oidc::check_continuity(account, &claims)?;
+                        if claims["sub"] != account.sub {
+                            return Err(error("replacement ID token subject mismatch"));
+                        }
+                    }
+                    account.apply(&token, false)?;
+                }
+                Err(e) if e.terminal => {
+                    account.clear();
+                    self.store.save(&data)?;
+                    return Err(need_login());
+                }
+                Err(e) => return Err(e.into_provider("ChatGPT refresh failed")),
             }
-            Err(e) => return Err(e.into_provider("ChatGPT refresh failed")),
-        }
-        let result = account.check_plan().map(|()| account.access_token.clone());
-        self.store.save(data)?;
-        result
+            let result = account.check_plan().map(|()| account.access_token.clone());
+            self.store.save_rotation(&data)?;
+            result
+        })
     }
 
-    pub fn models(&self, base: &str) -> Result<Vec<(String, String)>> {
-        let url = format!("{}/models", base.trim_end_matches('/'));
+    pub fn models(&self) -> Result<Vec<(String, String)>> {
+        let url = format!("{}/models", resource_base());
         let token = self.access_token(None)?;
         let reply = match get(&url, Some(&token)) {
             Err(e) if e.status == Some(401) => get(&url, Some(&self.access_token(Some(&token))?)),
@@ -380,62 +439,4 @@ pub fn api_base() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn private_atomic_storage_and_host_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().into());
-        let host = store.host_id().unwrap();
-        assert_eq!(host.len(), "urn:uuid:".len() + 36);
-        assert_eq!(&host[23..24], "4");
-        assert_eq!(store.host_id().unwrap(), host);
-        let _lock = store.lock().unwrap();
-        store
-            .save(Accounts {
-                active: Some(0),
-                accounts: vec![Account {
-                    email: "test@example.test".into(),
-                    label: "test".into(),
-                    client_id: "issued".into(),
-                    sub: "subject".into(),
-                    access_token: "fake-access".into(),
-                    refresh_token: "fake-refresh".into(),
-                    id_token: "fake-id".into(),
-                    scopes: vec![PLAN_SCOPE.into()],
-                    expires_at: 123,
-                }],
-            })
-            .unwrap();
-        let path = dir.path().join("auth.json");
-        assert_eq!(
-            fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::set_permissions(
-            dir.path().join("auth.json"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let data = store.load().unwrap();
-        assert_eq!(
-            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(dir.path().join("auth.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(data.active, Some(0));
-        assert!(data.accounts[0].access_token == "fake-access");
-        assert!(data.accounts[0].refresh_token == "fake-refresh");
-        assert_eq!(data.select(Some("test@example.test")).unwrap(), 0);
-    }
-}
+mod tests;

@@ -36,16 +36,19 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
 }
 
-pub fn home_dir() -> PathBuf {
+pub fn home_dir() -> io::Result<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or_else(|| io::Error::other("HOME must be an absolute existing directory"))
 }
 
-pub fn harn_home() -> PathBuf {
-    env::var_os("HARN_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".harn"))
+pub fn harn_home() -> io::Result<PathBuf> {
+    match env::var_os("HARN_HOME").map(PathBuf::from) {
+        Some(p) if p.is_absolute() => Ok(p),
+        Some(_) => Err(io::Error::other("HARN_HOME must be absolute")),
+        None => Ok(home_dir()?.join(".harn")),
+    }
 }
 
 impl Config {
@@ -83,7 +86,7 @@ impl Config {
     }
 
     pub fn load() -> io::Result<Self> {
-        match fs::read(harn_home().join("config.json")) {
+        match fs::read(harn_home()?.join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
@@ -93,9 +96,9 @@ impl Config {
 
 pub fn validate_reasoning(level: &str) -> Result<(), crate::provider::ProviderError> {
     match level {
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => Ok(()),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),
         _ => Err(crate::provider::ProviderError::new(
-            "reasoning must be one of: none, minimal, low, medium, high, xhigh",
+            "reasoning must be one of: none, minimal, low, medium, high, xhigh, max",
         )),
     }
 }

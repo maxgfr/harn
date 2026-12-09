@@ -1,6 +1,6 @@
 use harn::{
     agent::{Agent, AgentEvent},
-    message::{Block, Role, Usage},
+    message::{Block, StopReason, Usage},
     provider::Event,
 };
 use serde_json::json;
@@ -8,12 +8,15 @@ use std::io::{self, IsTerminal, Write};
 
 use super::args::Result;
 
-pub fn status(line: &str) {
+pub fn status(line: &str) -> Result<()> {
+    let line = harn::terminal::stderr(line);
+    let mut err = io::stderr().lock();
     if io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        eprintln!("\x1b[2m{line}\x1b[0m");
+        writeln!(err, "\x1b[2m{line}\x1b[0m")?;
     } else {
-        eprintln!("{line}");
+        writeln!(err, "{line}")?;
     }
+    Ok(())
 }
 
 pub fn json_line(value: &impl serde::Serialize) -> Result<()> {
@@ -31,7 +34,7 @@ pub fn result(text: &str, usage: Usage, session: Option<&str>, is_error: bool) -
 }
 
 pub fn failure(message: &str, json: bool, session: Option<&str>) -> Result<()> {
-    eprintln!("harn: {message}");
+    eprintln!("harn: {}", harn::terminal::stderr(message));
     if json {
         json_line(&AgentEvent::Error(message.into()))?;
         result("", Usage::default(), session, true)?;
@@ -42,6 +45,9 @@ pub fn failure(message: &str, json: bool, session: Option<&str>) -> Result<()> {
 pub struct TurnOutput {
     json: bool,
     quiet: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    filter: harn::terminal::Filter,
+    continuation: bool,
     pub usage: Usage,
     pub done_text: String,
     needs_newline: bool,
@@ -50,10 +56,17 @@ pub struct TurnOutput {
 }
 
 impl TurnOutput {
-    pub fn new(json: bool, quiet: bool) -> Self {
+    pub fn new(
+        json: bool,
+        quiet: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             json,
             quiet,
+            cancel,
+            filter: Default::default(),
+            continuation: false,
             usage: Usage::default(),
             done_text: String::new(),
             needs_newline: false,
@@ -90,7 +103,7 @@ impl TurnOutput {
         }
         match &event {
             AgentEvent::Provider(Event::Done(message)) => {
-                self.done_text = message
+                let text: String = message
                     .content
                     .iter()
                     .filter_map(|b| match b {
@@ -98,6 +111,11 @@ impl TurnOutput {
                         _ => None,
                     })
                     .collect();
+                if !self.continuation {
+                    self.done_text.clear();
+                }
+                self.done_text.push_str(&text);
+                self.continuation = message.stop_reason == Some(StopReason::Length);
                 self.usage += message.usage.unwrap_or_default();
             }
             AgentEvent::TurnEnd { cumulative, .. } => self.usage = *cumulative,
@@ -105,75 +123,62 @@ impl TurnOutput {
                 self.needs_newline = !text.ends_with('\n');
             }
             AgentEvent::Error(_) => self.error_seen = true,
-            AgentEvent::Retry(line) => {
-                status(line);
+            AgentEvent::Retry(line) if self.write_error.is_none() => {
+                self.write_error = status(line).err();
             }
             _ => {}
         }
-        if self.write_error.is_some() {
-            return;
-        }
-        if self.json {
-            self.write_error = json_line(&event).err();
-        } else if !self.quiet {
-            match event {
-                AgentEvent::Provider(Event::TextDelta(text)) => {
-                    let mut out = io::stdout().lock();
-                    self.write_error = out
-                        .write_all(text.as_bytes())
-                        .and_then(|_| out.flush())
-                        .err()
-                        .map(Into::into);
-                }
-                AgentEvent::ToolStart { name, args, .. } => {
-                    let bash = name.eq_ignore_ascii_case("bash");
-                    let detail = if bash {
-                        args["description"].as_str()
-                    } else {
-                        args["path"].as_str().or(args["file_path"].as_str())
+        if self.write_error.is_none() {
+            if self.json {
+                self.write_error = json_line(&event).err();
+            } else if !self.quiet {
+                match event {
+                    AgentEvent::Provider(Event::TextDelta(text)) => {
+                        let text = if io::stdout().is_terminal() {
+                            self.filter.push(&text)
+                        } else {
+                            text
+                        };
+                        let mut out = io::stdout().lock();
+                        self.write_error = out
+                            .write_all(text.as_bytes())
+                            .and_then(|_| out.flush())
+                            .err()
+                            .map(Into::into);
                     }
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or("");
-                    let separator = if bash { ": " } else { " " };
-                    status(&format!("● {name}{separator}{detail}"));
+                    AgentEvent::ToolStart { name, args, .. } => {
+                        let bash = name.eq_ignore_ascii_case("bash");
+                        let detail = if bash {
+                            args["description"].as_str()
+                        } else {
+                            args["path"].as_str().or(args["file_path"].as_str())
+                        }
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                        let separator = if bash { ": " } else { " " };
+                        self.write_error = status(&format!("● {name}{separator}{detail}")).err();
+                    }
+                    AgentEvent::TurnEnd { status: line, .. } => {
+                        self.write_error = status(&line).err()
+                    }
+                    _ => {}
                 }
-                AgentEvent::TurnEnd { status: line, .. } => status(&line),
-                _ => {}
             }
+        }
+        if self.write_error.is_some() {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
-    pub fn finish(
-        mut self,
-        agent: &Agent,
-        start: usize,
-        error: bool,
-        compacting: bool,
-    ) -> Result<()> {
+    pub fn finish(mut self, agent: &Agent, error: bool) -> Result<()> {
         self.end_text();
         if let Some(e) = self.write_error {
             return Err(e);
         }
-        let text = if compacting {
-            self.done_text
-        } else {
-            agent
-                .messages
-                .get(start..)
-                .and_then(|messages| messages.iter().rev().find(|m| m.role == Role::Assistant))
-                .map(|m| {
-                    m.content
-                        .iter()
-                        .filter_map(|b| match b {
-                            Block::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<String>()
-                })
-                .unwrap_or(self.done_text)
-        };
+        let text = self.done_text;
         if self.json {
             result(
                 &text,
@@ -184,7 +189,7 @@ impl TurnOutput {
         } else {
             let mut out = io::stdout().lock();
             if self.quiet {
-                out.write_all(text.as_bytes())?;
+                out.write_all(harn::terminal::stdout(&text).as_bytes())?;
                 if !text.is_empty() && !text.ends_with('\n') {
                     writeln!(out)?;
                 }

@@ -1,5 +1,7 @@
-use super::{Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse};
-use crate::message::{Block, Message, Role, StopReason, Usage, for_model};
+use super::{
+    Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse, with_http,
+};
+use crate::message::{Block, Message, Replay, Role, StopReason, Usage, keep_thinking};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -13,6 +15,43 @@ pub struct Anthropic {
     api_key: String,
 }
 
+fn adaptive(model: &str) -> bool {
+    let id = model.strip_prefix("claude-").unwrap_or(model);
+    if id.starts_with("fable-5") {
+        return true;
+    }
+    [
+        "opus-4-6",
+        "opus-4-7",
+        "opus-4-8",
+        "opus-5",
+        "sonnet-4-6",
+        "sonnet-5",
+        "haiku-5-5",
+        "mythos",
+    ]
+    .iter()
+    .any(|family| {
+        id == *family
+            || id
+                .strip_prefix(family)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+    })
+}
+fn legacy(model: &str) -> bool {
+    let id = model.strip_prefix("claude-").unwrap_or(model);
+    if id.starts_with("3-") || id.starts_with("2-") || id.starts_with("2.") {
+        return true;
+    }
+    let mut parts = id.split('-');
+    matches!(parts.next(), Some("opus" | "sonnet" | "haiku"))
+        && parts.next() == Some("4")
+        && parts.next().is_none_or(|n| {
+            n.parse::<u32>()
+                .is_ok_and(|v| v < 6 || (n.len() == 8 && n.starts_with("20")))
+        })
+}
+
 impl Anthropic {
     pub fn new(model: ModelRef, base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
@@ -23,11 +62,12 @@ impl Anthropic {
     }
 
     fn payload(&self, req: &Request) -> Value {
-        let mut messages: Vec<Value> = for_model(&req.messages, &self.model).iter().map(|m| {
+        let mut messages: Vec<Value> = req.messages.iter().map(|m| {
             let blocks: Vec<Value> = m.content.iter().filter_map(|b| Some(match b {
                 Block::Text { text } => json!({"type":"text","text":text}),
-                Block::Thinking { text, signature: Some(sig), .. } => json!({"type":"thinking","thinking":text,"signature":sig}),
+                Block::Thinking { .. } if !keep_thinking(m,&self.model,"anthropic") => return None,
                 Block::Thinking { opaque: Some(item), .. } => item.clone(),
+                Block::Thinking { text, signature: Some(sig), .. } => json!({"type":"thinking","thinking":text,"signature":sig}),
                 Block::Thinking { .. } => return None,
                 Block::ToolCall { id, name, arguments } => json!({"type":"tool_use","id":id,"name":name,"input":if arguments.is_object() { arguments.clone() } else { json!({}) }}),
                 Block::ToolResult { call_id, content, is_error } => json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error}),
@@ -50,23 +90,42 @@ impl Anthropic {
                 json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
         }
         if !req.tools.is_empty() {
-            body["tools"] = json!(req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
+            body["tools"] = json!(req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters,"eager_input_streaming":true})).collect::<Vec<_>>());
         }
-        if let Some(reasoning) = req.reasoning.as_deref() {
-            let budget = match reasoning {
+        let model = &self.model.model;
+        let effort = req.reasoning.as_deref();
+        if adaptive(model) {
+            if effort == Some("none") {
+                if model.contains("sonnet-5-5") {
+                    body["thinking"] = json!({"type":"between_tools"});
+                } else if model.contains("opus-5-5") || model.contains("fable-5") {
+                    static NOTE: std::sync::Once = std::sync::Once::new();
+                    NOTE.call_once(|| eprintln!("This Claude model always uses thinking."));
+                }
+            } else {
+                body["thinking"] = json!({"type":"adaptive","display":"summarized"});
+                if let Some(level @ ("minimal" | "low" | "medium" | "high" | "xhigh" | "max")) =
+                    effort
+                {
+                    body["output_config"] =
+                        json!({"effort": if level == "minimal" { "low" } else { level }});
+                }
+            }
+        } else if legacy(model)
+            && req.max_tokens > 1024
+            && let Some(level) = effort
+        {
+            let budget = match level {
                 "minimal" => Some(1024),
                 "low" => Some(2048),
                 "medium" => Some(8192),
                 "high" => Some(24576),
-                "xhigh" => Some(48000),
-                // Retain explicit token budgets for library callers.
-                other => other.parse::<u32>().ok(),
+                "xhigh" | "max" => Some(48000),
+                n => n.parse::<u32>().ok(),
             };
-            if let Some(budget) = budget {
-                body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
-                body["max_tokens"] = json!(req.max_tokens.max(budget.saturating_add(8192)));
-            } else if reasoning == "adaptive" {
-                body["thinking"] = json!({"type":"adaptive"});
+            if let Some(n) = budget {
+                body["thinking"] =
+                    json!({"type":"enabled","budget_tokens":n.clamp(1024,req.max_tokens-1)});
             }
         }
         body
@@ -96,157 +155,211 @@ fn update_usage(usage: &mut Usage, value: &Value) {
 }
 
 impl Provider for Anthropic {
+    fn default_max_tokens(&self) -> u32 {
+        if adaptive(&self.model.model) {
+            64000
+        } else {
+            8192
+        }
+    }
+    fn filters_history(&self) -> bool {
+        true
+    }
     fn stream(
         &self,
         req: &Request,
         on: &mut dyn FnMut(&Event),
         cancel: &AtomicBool,
     ) -> Result<Message, ProviderError> {
-        let mut message = Message::assistant(&self.model);
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(finish(message, cancel, on));
-        }
-        let base = self.base_url.trim_end_matches('/');
-        let url = if base.ends_with("/v1") {
-            format!("{base}/messages")
-        } else {
-            format!("{base}/v1/messages")
-        };
-        let body = http_post(
-            &url,
-            &[
-                ("x-api-key", &self.api_key),
-                ("anthropic-version", "2023-06-01"),
-            ],
-            &self.payload(req),
-        )?;
-        let mut sse = Sse::new(BufReader::new(body.into_reader()));
-        let mut blocks = BTreeMap::<u64, Pending>::new();
-        let mut usage = Usage::default();
-        let mut completed = false;
-        while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
-            if frame.data == "[DONE]" {
-                break;
+        with_http(false, cancel, |agent| {
+            let mut message = Message::assistant(&self.model);
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(finish(message, cancel, on));
             }
-            let v: Value = serde_json::from_str(&frame.data)
-                .map_err(|_| ProviderError::new("invalid Anthropic stream JSON"))?;
-            let index = v["index"].as_u64().unwrap_or(0);
-            match v["type"].as_str().or(frame.event.as_deref()).unwrap_or("") {
-                "message_start" => update_usage(&mut usage, &v["message"]["usage"]),
-                "content_block_start" => {
-                    let b = &v["content_block"];
-                    let block = match b["type"].as_str().unwrap_or("") {
-                        "text" => {
-                            let text = string(&b["text"]);
-                            if !text.is_empty() {
-                                on(&Event::TextDelta(text.clone()));
-                            }
-                            Block::Text { text }
-                        }
-                        "thinking" => {
-                            let text = string(&b["thinking"]);
-                            if !text.is_empty() {
-                                on(&Event::ThinkingDelta(text.clone()));
-                            }
-                            Block::Thinking {
-                                text,
-                                signature: b["signature"].as_str().map(str::to_owned),
-                                opaque: None,
-                            }
-                        }
-                        "redacted_thinking" => Block::Thinking {
-                            text: String::new(),
-                            signature: None,
-                            opaque: Some(b.clone()),
-                        },
-                        "tool_use" => {
-                            let id = string(&b["id"]);
-                            let name = string(&b["name"]);
-                            on(&Event::ToolCallStart {
-                                id: id.clone(),
-                                name: name.clone(),
-                            });
-                            Block::ToolCall {
-                                id,
-                                name,
-                                arguments: b["input"].clone(),
-                            }
-                        }
-                        _ => continue,
-                    };
-                    blocks.insert(
-                        index,
-                        Pending {
-                            block,
-                            args: String::new(),
-                        },
-                    );
-                }
-                "content_block_delta" => {
-                    let d = &v["delta"];
-                    if let Some(p) = blocks.get_mut(&index) {
-                        match (&mut p.block, d["type"].as_str().unwrap_or("")) {
-                            (Block::Text { text }, "text_delta") => {
-                                let delta = string(&d["text"]);
-                                text.push_str(&delta);
-                                on(&Event::TextDelta(delta));
-                            }
-                            (Block::Thinking { text, .. }, "thinking_delta") => {
-                                let delta = string(&d["thinking"]);
-                                text.push_str(&delta);
-                                on(&Event::ThinkingDelta(delta));
-                            }
-                            (Block::Thinking { signature, .. }, "signature_delta") => signature
-                                .get_or_insert_with(String::new)
-                                .push_str(&string(&d["signature"])),
-                            (Block::ToolCall { id, .. }, "input_json_delta") => {
-                                let delta = string(&d["partial_json"]);
-                                p.args.push_str(&delta);
-                                on(&Event::ToolCallDelta {
-                                    id: id.clone(),
-                                    partial_json: delta,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                "message_delta" => {
-                    update_usage(&mut usage, &v["usage"]);
-                    message.stop_reason =
-                        Some(match v["delta"]["stop_reason"].as_str().unwrap_or("") {
-                            "tool_use" => StopReason::ToolUse,
-                            "max_tokens" => StopReason::Length,
-                            _ => StopReason::Stop,
-                        });
-                }
-                "message_stop" => {
-                    completed = true;
+            let base = self.base_url.trim_end_matches('/');
+            let url = if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            let body = http_post(
+                agent,
+                &url,
+                &[
+                    ("x-api-key", &self.api_key),
+                    ("anthropic-version", "2023-06-01"),
+                ],
+                &self.payload(req),
+            )?;
+            let mut sse = Sse::new(BufReader::new(body.into_reader()));
+            message.replay = Some(Replay {
+                api: "anthropic".into(),
+                ..Default::default()
+            });
+            let mut blocks = BTreeMap::<u64, Pending>::new();
+            let mut usage = Usage::default();
+            let mut completed = false;
+            while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
+                if frame.data == "[DONE]" {
                     break;
                 }
-                "error" => return Err(ProviderError::stream_error(&v["error"])),
-                _ => {}
-            }
-        }
-        if !completed && !cancel.load(Ordering::Relaxed) {
-            return Err(ProviderError::io(std::io::Error::from(
-                std::io::ErrorKind::UnexpectedEof,
-            )));
-        }
-        message.content = blocks
-            .into_values()
-            .map(|mut p| {
-                if let Block::ToolCall { arguments, .. } = &mut p.block
-                    && !p.args.is_empty()
-                {
-                    *arguments = serde_json::from_str(&p.args).unwrap_or(Value::String(p.args));
+                let v: Value = serde_json::from_str(&frame.data)
+                    .map_err(|_| ProviderError::new("invalid Anthropic stream JSON"))?;
+                let index = super::item_index(v["index"].as_u64().unwrap_or(0))?;
+                match v["type"].as_str().or(frame.event.as_deref()).unwrap_or("") {
+                    "message_start" => update_usage(&mut usage, &v["message"]["usage"]),
+                    "content_block_start" => {
+                        let b = &v["content_block"];
+                        let block = match b["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                let text = string(&b["text"]);
+                                if !text.is_empty() {
+                                    on(&Event::TextDelta(text.clone()));
+                                }
+                                Block::Text { text }
+                            }
+                            "thinking" => {
+                                let text = string(&b["thinking"]);
+                                if !text.is_empty() {
+                                    on(&Event::ThinkingDelta(text.clone()));
+                                }
+                                Block::Thinking {
+                                    text,
+                                    signature: b["signature"].as_str().map(str::to_owned),
+                                    opaque: Some(b.clone()),
+                                }
+                            }
+                            "redacted_thinking" => Block::Thinking {
+                                text: String::new(),
+                                signature: None,
+                                opaque: Some(b.clone()),
+                            },
+                            "tool_use" => {
+                                let id = string(&b["id"]);
+                                let name = string(&b["name"]);
+                                on(&Event::ToolCallStart {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                });
+                                Block::ToolCall {
+                                    id,
+                                    name,
+                                    arguments: b["input"].clone(),
+                                }
+                            }
+                            _ => continue,
+                        };
+                        blocks.insert(
+                            index,
+                            Pending {
+                                block,
+                                args: String::new(),
+                            },
+                        );
+                    }
+                    "content_block_delta" => {
+                        let d = &v["delta"];
+                        if let Some(p) = blocks.get_mut(&index) {
+                            match (&mut p.block, d["type"].as_str().unwrap_or("")) {
+                                (Block::Text { text }, "text_delta") => {
+                                    let delta = string(&d["text"]);
+                                    text.push_str(&delta);
+                                    on(&Event::TextDelta(delta));
+                                }
+                                (Block::Thinking { text, .. }, "thinking_delta") => {
+                                    let delta = string(&d["thinking"]);
+                                    text.push_str(&delta);
+                                    on(&Event::ThinkingDelta(delta));
+                                }
+                                (Block::Thinking { signature, .. }, "signature_delta") => signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(&string(&d["signature"])),
+                                (Block::ToolCall { id, .. }, "input_json_delta") => {
+                                    let delta = string(&d["partial_json"]);
+                                    p.args.push_str(&delta);
+                                    on(&Event::ToolCallDelta {
+                                        id: id.clone(),
+                                        partial_json: delta,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "message_delta" => {
+                        update_usage(&mut usage, &v["usage"]);
+                        message.stop_reason =
+                            Some(match v["delta"]["stop_reason"].as_str().unwrap_or("") {
+                                "tool_use" => StopReason::ToolUse,
+                                "max_tokens" => StopReason::Length,
+                                "end_turn" | "stop_sequence" => StopReason::Stop,
+                                "refusal" => {
+                                    let d = v["delta"]
+                                        .get("stop_details")
+                                        .unwrap_or(&v["stop_details"]);
+                                    return Err(ProviderError::new(format!(
+                                        "Anthropic refusal{}{}",
+                                        d["category"]
+                                            .as_str()
+                                            .map(|s| format!(" ({s})"))
+                                            .unwrap_or_default(),
+                                        d["explanation"]
+                                            .as_str()
+                                            .map(|s| format!(": {s}"))
+                                            .unwrap_or_default()
+                                    )));
+                                }
+                                reason => {
+                                    return Err(ProviderError::new(format!(
+                                        "Anthropic stopped: {reason}"
+                                    )));
+                                }
+                            });
+                    }
+                    "message_stop" => {
+                        completed = true;
+                        break;
+                    }
+                    "error" => return Err(ProviderError::stream_error(&v["error"])),
+                    _ => {}
                 }
-                p.block
-            })
-            .collect();
-        message.usage = Some(usage);
-        message.stop_reason.get_or_insert(StopReason::Stop);
-        Ok(finish(message, cancel, on))
+            }
+            if !completed && !cancel.load(Ordering::Relaxed) {
+                return Err(ProviderError::io(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            message.content = blocks
+                .into_values()
+                .map(|mut p| {
+                    if let Block::ToolCall { arguments, .. } = &mut p.block
+                        && !p.args.is_empty()
+                    {
+                        *arguments = serde_json::from_str(&p.args).unwrap_or(Value::String(p.args));
+                    }
+                    if let Block::Thinking {
+                        text,
+                        signature,
+                        opaque: Some(raw),
+                    } = &mut p.block
+                        && raw["type"] == "thinking"
+                    {
+                        if raw.get("thinking").is_some() || !text.is_empty() {
+                            raw["thinking"] = json!(text);
+                        }
+                        if let Some(sig) = signature {
+                            raw["signature"] = json!(sig);
+                        }
+                    }
+                    p.block
+                })
+                .collect();
+            message.usage = Some(usage);
+            if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
+                return Err(ProviderError::new("missing Anthropic stop reason"));
+            }
+            Ok(finish(message, cancel, on))
+        })
     }
 }
 
@@ -256,48 +369,87 @@ mod tests {
 
     #[test]
     fn reasoning_budgets_and_output_capacity() {
-        let provider = Anthropic::new(
-            "anthropic/test".parse().unwrap(),
-            "http://localhost",
-            "fake",
-        );
-        let mut request = Request {
+        let mut req = Request {
             system: String::new(),
             session_id: String::new(),
             messages: vec![],
             tools: vec![],
             max_tokens: 8192,
-            reasoning: None,
+            reasoning: Some("high".into()),
         };
-        for level in [None, Some("none")] {
-            request.reasoning = level.map(str::to_owned);
-            let body = provider.payload(&request);
-            assert!(body.get("thinking").is_none());
-            assert_eq!(body["max_tokens"], 8192);
-        }
-        for (level, budget) in [
-            ("minimal", 1024),
-            ("low", 2048),
-            ("medium", 8192),
-            ("high", 24576),
-            ("xhigh", 48000),
-            ("4096", 4096),
+        let provider = |name: &str| {
+            Anthropic::new(format!("anthropic/claude-{name}").parse().unwrap(), "", "")
+        };
+        assert_eq!(
+            provider("haiku-4-5").payload(&req)["thinking"]["budget_tokens"],
+            8191
+        );
+        assert!(provider("unknown").payload(&req).get("thinking").is_none());
+        for family in [
+            "opus-4-6",
+            "opus-4-7",
+            "opus-4-8",
+            "opus-5",
+            "opus-5-5",
+            "sonnet-4-6",
+            "sonnet-5",
+            "sonnet-5-5",
+            "haiku-5-5",
+            "fable-5-v2",
+            "mythos-preview",
         ] {
-            request.reasoning = Some(level.into());
-            let body = provider.payload(&request);
+            let p = provider(family);
+            assert_eq!(p.default_max_tokens(), 64000);
+            req.reasoning = None;
+            let default = p.payload(&req);
+            assert_eq!(default["thinking"]["type"], "adaptive");
+            assert!(default.get("output_config").is_none());
+            req.reasoning = Some("minimal".into());
+            let body = p.payload(&req);
             assert_eq!(
                 body["thinking"],
-                json!({"type":"enabled","budget_tokens":budget})
+                json!({"type":"adaptive","display":"summarized"})
             );
-            assert_eq!(body["max_tokens"], budget + 8192);
+            assert_eq!(body["output_config"]["effort"], "low");
+            req.reasoning = Some("none".into());
+            let body = p.payload(&req);
+            assert!(body.get("output_config").is_none());
+            assert_eq!(
+                body["thinking"],
+                if family == "sonnet-5-5" {
+                    json!({"type":"between_tools"})
+                } else {
+                    Value::Null
+                }
+            );
         }
-        request.max_tokens = 64000;
-        assert_eq!(provider.payload(&request)["max_tokens"], 64000);
-        request.reasoning = Some("adaptive".into());
-        assert_eq!(
-            provider.payload(&request)["thinking"],
-            json!({"type":"adaptive"})
-        );
+    }
+
+    #[test]
+    fn replays_empty_signed_block_verbatim_across_anthropic_models() {
+        let original: ModelRef = "internal/old".parse().unwrap();
+        let mut m = Message::assistant(&original);
+        m.replay = Some(Replay {
+            api: "anthropic".into(),
+            ..Default::default()
+        });
+        let wire = json!({"type":"thinking","thinking":"","signature":"signed","extra":"original"});
+        m.content.push(Block::Thinking {
+            text: String::new(),
+            signature: Some("signed".into()),
+            opaque: Some(wire.clone()),
+        });
+        let req = Request {
+            system: String::new(),
+            session_id: String::new(),
+            tools: vec![],
+            messages: vec![m],
+            max_tokens: 1024,
+            reasoning: None,
+        };
+        let provider = Anthropic::new("other/new".parse().unwrap(), "", "");
+        assert_eq!(provider.payload(&req)["messages"][0]["content"][0], wire);
+        assert_eq!(req.messages[0].model.as_ref(), Some(&original));
     }
 
     #[test]

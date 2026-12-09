@@ -15,6 +15,7 @@ use std::{
 pub const KEYS: [&str; 3] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 
 fn check(ok: bool, text: &str) {
+    let text = harn::terminal::stdout(text);
     println!("{} {text}", if ok { "✓" } else { "✗" });
 }
 
@@ -23,7 +24,7 @@ pub fn key_present(name: &str) -> bool {
 }
 
 fn writable() -> bool {
-    let root = harn_home();
+    let Ok(root) = harn_home() else { return false };
     if fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -78,15 +79,17 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
         );
         usable |= present;
     }
-    match Store::default().sign_in_status(account) {
+    match Store::from_env().and_then(|store| store.sign_in_status(account)) {
         Ok(Some(info)) => {
             check(info.signed_in, "ChatGPT sign-in");
             if info.signed_in {
-                let expires = UNIX_EPOCH.checked_add(Duration::from_secs(info.expires_at));
-                println!(
-                    "– ChatGPT token expiry (UTC): {}",
-                    expires.map(timestamp).unwrap_or_else(|| "unknown".into())
-                );
+                if info.expires_at != 0 {
+                    let expires = UNIX_EPOCH.checked_add(Duration::from_secs(info.expires_at));
+                    println!(
+                        "– ChatGPT token expiry (UTC): {}",
+                        expires.map(timestamp).unwrap_or_else(|| "unknown".into())
+                    );
+                }
                 check(
                     info.plan_scope,
                     &format!("ChatGPT plan scope: {PLAN_SCOPE}"),
