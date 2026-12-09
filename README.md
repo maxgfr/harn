@@ -28,8 +28,8 @@ Start with an API key, a local model or a signed-in subscription.
 ```sh
 export ANTHROPIC_API_KEY=...
 harn "Run the tests and explain the failures"
-harn -m openai/gpt-5 --tools read,bash "Explain the build"
-harn -m ollama/llama3.2 --cwd ./project "Summarize this repository"
+harn -m openai/gpt-6.2-sol --reasoning high --tools read,bash "Explain the build"
+harn -m ollama/qwen3 --cwd ./project "Summarize this repository"
 cat task.txt | harn -q
 ```
 
@@ -50,6 +50,7 @@ A resumed session uses its original working directory and model unless you expli
 | REPL command | Action |
 | --- | --- |
 | `/model PROVIDER/MODEL` | Switch model (aliases work too). |
+| `/reasoning LEVEL` | Set reasoning effort for subsequent turns; omit LEVEL to show the current setting. |
 | `/models` | List provider routes and aliases. |
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
@@ -63,7 +64,7 @@ Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`
 
 `harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, local Ollama endpoint, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
-Run `harn --help` for all options, including `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
+Run `harn --help` for all options, including `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
 
 ## Models and subscriptions
 
@@ -80,11 +81,29 @@ Run `harn --help` for all options, including `--max-turns` (default 100), `--too
 
 Select a model with `-m provider/model`. Override the built-in default (`anthropic/claude-sonnet-5-5`) with `HARN_MODEL` or a config default. The command line wins over both.
 
+Example model selections:
+
+```sh
+harn -m chatgpt/gpt-6.2-sol --reasoning high
+harn -m openai/gpt-6.2-sol
+harn -m anthropic/claude-sonnet-5-5
+harn -m anthropic/claude-opus-5-5
+harn -m openrouter/anthropic/claude-sonnet-5.5
+harn -m claude-code/sonnet
+harn -m ollama/qwen3
+```
+
+Use `--reasoning <none|minimal|low|medium|high|xhigh>` to set reasoning effort.
+The command line wins over `HARN_REASONING`, which wins over the config key `"reasoning"`. If unset, harn leaves reasoning to the provider. In the REPL, use `/reasoning high` (or any other supported level) to change the setting for subsequent turns, including after model switches or `/new`.
+
+Responses API requests send effort and an automatic summary preference; Chat Completions requests send `reasoning_effort` (OpenRouter uses a `reasoning` object instead). Anthropic Messages enables extended thinking with budgets of 1,024, 2,048, 8,192, 24,576 and 48,000 tokens for minimal through xhigh respectively, with at least 8,192 tokens of additional output capacity. `none` omits the thinking block. Claude Code manages its own thinking and ignores this setting with a one-time note. Supported reasoning levels also depend on the selected model.
+
 Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
 
 ```json
 {
   "default_model": "local/my-model",
+  "reasoning": "medium",
   "aliases": {
     "local": "local/my-model",
     "sonnet": "claude-code/sonnet"
@@ -138,7 +157,7 @@ harn uses OpenAI's documented [Sign in with ChatGPT for open-source apps](https:
 ```sh
 harn login chatgpt
 harn models chatgpt
-harn -m chatgpt/MODEL_SLUG "Explain this project"
+harn -m chatgpt/gpt-6.2-sol "Explain this project"
 harn logout chatgpt
 ```
 

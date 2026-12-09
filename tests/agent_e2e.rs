@@ -242,6 +242,7 @@ fn cli(dir: &tempfile::TempDir, url: &str) -> std::process::Command {
         .env("ANTHROPIC_API_KEY", "fixture-key")
         .env("HARN_MODEL", "anthropic/test")
         .env_remove("HARN_FORCE_REPL")
+        .env_remove("HARN_REASONING")
         .current_dir(dir.path())
         .stdin(std::process::Stdio::null());
     command
@@ -424,4 +425,93 @@ fn retry_after_partial_output_persists_only_success() {
     assert_eq!(transcript.matches("accepted").count(), 1);
     let requests = handle.join().unwrap();
     assert_eq!(requests[0], requests[1]);
+}
+
+#[test]
+fn reasoning_precedence_and_repl_updates() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![text_response("ok"); 8]);
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    let config = home.join("config.json");
+    let run = |env: Option<&str>, level: Option<&str>| {
+        let mut cmd = cli(&dir, &url);
+        if let Some(env) = env {
+            cmd.env("HARN_REASONING", env);
+        }
+        if let Some(level) = level {
+            cmd.args(["--reasoning", level]);
+        }
+        json_events(
+            cmd.args(["--json", "--no-session", "hello"])
+                .output()
+                .unwrap(),
+        );
+    };
+    run(None, None);
+    std::fs::write(&config, r#"{"reasoning":"low"}"#).unwrap();
+    run(None, None);
+    run(Some("medium"), None);
+    run(Some("medium"), Some("xhigh"));
+    let mut child = cli(&dir, &url)
+        .args(["--repl", "--no-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(
+        b"/reasoning high\nfirst\n/reasoning medium\n/compact\n/reasoning invalid\nsecond\n/model anthropic/other\n/reasoning none\n/new\nthird\n/quit\n",
+    ).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("reasoning must be one of"));
+    let requests = handle.join().unwrap();
+    let budgets = [
+        None,
+        Some(2048),
+        Some(8192),
+        Some(48000),
+        Some(24576),
+        Some(8192),
+        Some(8192),
+        None,
+    ];
+    for (request, budget) in requests.iter().zip(budgets) {
+        if let Some(budget) = budget {
+            assert_eq!(
+                request["thinking"],
+                json!({"type":"enabled","budget_tokens":budget})
+            );
+            assert_eq!(request["max_tokens"], budget + 8192);
+        } else {
+            assert!(request.get("thinking").is_none());
+            assert_eq!(request["max_tokens"], 8192);
+        }
+    }
+    assert_eq!(requests[7]["model"], "other");
+}
+
+#[test]
+fn streamed_text_precedes_status_with_exactly_one_newline() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![text_response("ok"), text_response("ok\n")]);
+    let path = dir.path().join("combined.txt");
+    for _ in 0..2 {
+        let file = std::fs::File::create(&path).unwrap();
+        let status = cli(&dir, &url)
+            .args(["--no-session", "hello"])
+            .stdout(Stdio::from(file.try_clone().unwrap()))
+            .stderr(Stdio::from(file))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let combined = std::fs::read_to_string(&path).unwrap();
+        assert!(combined.starts_with("ok\nturn 1 ·"), "{combined:?}");
+        assert_eq!(combined.lines().count(), 2);
+    }
+    handle.join().unwrap();
 }

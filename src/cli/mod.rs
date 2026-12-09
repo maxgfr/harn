@@ -123,6 +123,8 @@ struct App {
     opts: Options,
     config: Config,
     model: ModelRef,
+    reasoning: Option<String>,
+    warned_claude_reasoning: bool,
     pending_session: Option<Session>,
     agent: Option<Agent>,
     signals: Arc<Signals>,
@@ -139,6 +141,7 @@ impl App {
             let mut agent =
                 Agent::with_backend(backend, self.model.clone(), tools, self.opts.cwd.clone());
             agent.max_turns = self.opts.max_turns;
+            agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
             if !self.opts.no_session {
                 let session = match &self.pending_session {
@@ -176,6 +179,16 @@ impl App {
         Ok(())
     }
 
+    fn set_reasoning(&mut self, level: &str) -> Result<()> {
+        harn::config::validate_reasoning(level)?;
+        self.reasoning = Some(level.into());
+        if let Some(agent) = &mut self.agent {
+            agent.reasoning = self.reasoning.clone();
+        }
+        eprintln!("Reasoning: {level}");
+        Ok(())
+    }
+
     fn new_session(&mut self) -> Result<()> {
         let session = if self.opts.no_session {
             None
@@ -189,6 +202,15 @@ impl App {
     }
 
     fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
+        if self.model.provider == "claude-code"
+            && self.reasoning.is_some()
+            && !self.warned_claude_reasoning
+        {
+            eprintln!(
+                "Note: Claude Code manages its own thinking; ignoring harn's reasoning setting."
+            );
+            self.warned_claude_reasoning = true;
+        }
         let json = self.opts.json;
         let quiet = self.opts.quiet;
         let signals = self.signals.clone();
@@ -341,11 +363,14 @@ pub fn run() -> Result<ExitCode> {
     if let Some(names) = &opts.tools {
         tools::select(names)?;
     }
+    let reasoning = config.resolve_reasoning(opts.reasoning.as_deref())?;
     let signals = Signals::install(repl)?;
     let mut app = App {
         opts,
         config,
         model,
+        reasoning,
+        warned_claude_reasoning: false,
         pending_session,
         agent: None,
         signals,

@@ -84,3 +84,27 @@ fn json_reports_missing_credentials_without_creating_session() {
     );
     assert!(!dir.path().join("sessions").exists());
 }
+
+#[test]
+fn rejects_invalid_reasoning_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let run = |args: &[&str], env: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harn"));
+        command
+            .env("HARN_HOME", dir.path())
+            .env_remove("HARN_REASONING")
+            .env_remove("HARN_FORCE_REPL")
+            .stdin(std::process::Stdio::null());
+        if let Some(env) = env {
+            command.env("HARN_REASONING", env);
+        }
+        let output = command.args(args).arg("hello").output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reasoning must be one of"));
+    };
+    run(&["--reasoning", "invalid"], None);
+    run(&[], Some("invalid"));
+    std::fs::write(config, r#"{"reasoning":"invalid"}"#).unwrap();
+    run(&[], None);
+}

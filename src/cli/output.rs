@@ -62,7 +62,32 @@ impl TurnOutput {
         }
     }
 
+    // Finish streamed text on stdout before displaying any subsequent diagnostic
+    // on stderr, including when both streams share the same terminal or file.
+    fn end_text(&mut self) {
+        if self.json || self.quiet || !self.needs_newline || self.write_error.is_some() {
+            return;
+        }
+        let mut out = io::stdout().lock();
+        self.write_error = out
+            .write_all(b"\n")
+            .and_then(|_| out.flush())
+            .err()
+            .map(Into::into);
+        self.needs_newline = false;
+    }
+
     pub fn event(&mut self, event: AgentEvent) {
+        if matches!(
+            &event,
+            AgentEvent::Provider(Event::Done(_))
+                | AgentEvent::ToolStart { .. }
+                | AgentEvent::TurnEnd { .. }
+                | AgentEvent::Retry(_)
+                | AgentEvent::Error(_)
+        ) {
+            self.end_text();
+        }
         match &event {
             AgentEvent::Provider(Event::Done(message)) => {
                 self.done_text = message
@@ -81,9 +106,6 @@ impl TurnOutput {
             }
             AgentEvent::Error(_) => self.error_seen = true,
             AgentEvent::Retry(line) => {
-                if self.needs_newline && !self.json && !self.quiet && io::stderr().is_terminal() {
-                    eprintln!();
-                }
                 status(line);
             }
             _ => {}
@@ -123,7 +145,14 @@ impl TurnOutput {
         }
     }
 
-    pub fn finish(self, agent: &Agent, start: usize, error: bool, compacting: bool) -> Result<()> {
+    pub fn finish(
+        mut self,
+        agent: &Agent,
+        start: usize,
+        error: bool,
+        compacting: bool,
+    ) -> Result<()> {
+        self.end_text();
         if let Some(e) = self.write_error {
             return Err(e);
         }
@@ -156,14 +185,9 @@ impl TurnOutput {
             let mut out = io::stdout().lock();
             if self.quiet {
                 out.write_all(text.as_bytes())?;
-            }
-            let needs_newline = if self.quiet {
-                !text.is_empty() && !text.ends_with('\n')
-            } else {
-                self.needs_newline
-            };
-            if needs_newline {
-                writeln!(out)?;
+                if !text.is_empty() && !text.ends_with('\n') {
+                    writeln!(out)?;
+                }
             }
             out.flush()?;
             Ok(())

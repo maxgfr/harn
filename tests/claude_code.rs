@@ -247,7 +247,7 @@ fn repl_interrupt_resets_cancel_flag() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("turn cancelled"));
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "Checking.Done.\n"
+        "Checking.\nDone.\n"
     );
     assert!(
         fs::read_to_string(dir.path().join("prompt.txt"))
@@ -255,4 +255,55 @@ fn repl_interrupt_resets_cancel_flag() {
             .ends_with("Current user request:\nsecond")
     );
     assert!(!dir.path().join("survived").exists());
+}
+
+#[test]
+fn cli_reasoning_is_ignored_with_one_note_across_turns() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bin =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .env("HARN_HOME", dir.path().join("harn"))
+        .env("HARN_CLAUDE_BIN", &bin)
+        .env_remove("ANTHROPIC_API_KEY")
+        .current_dir(dir.path())
+        .args([
+            "-m",
+            "claude-code/sonnet",
+            "--repl",
+            "--no-session",
+            "--reasoning",
+            "high",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"first\n/reasoning low\n/new\nsecond\n/quit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Checking.\nDone.\nChecking.\nDone.\n"
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .matches("Claude Code manages its own thinking")
+            .count(),
+        1
+    );
+    let args = fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(!args.contains("reasoning"));
+    assert!(!args.contains("thinking"));
 }

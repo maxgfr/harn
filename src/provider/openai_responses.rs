@@ -359,3 +359,33 @@ impl Provider for OpenAiResponses {
         Ok(finish(message, cancel, on))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 8192,
+            reasoning: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_payload() {
+        let adapter =
+            OpenAiResponses::new("openai/test".parse().unwrap(), "http://localhost", None);
+        let mut request = request();
+        assert!(adapter.payload(&request).get("reasoning").is_none());
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+            request.reasoning = Some(level.into());
+            let body = adapter.payload(&request);
+            assert_eq!(body["reasoning"], json!({"effort":level,"summary":"auto"}));
+            assert!(body.get("reasoning_effort").is_none());
+        }
+    }
+}

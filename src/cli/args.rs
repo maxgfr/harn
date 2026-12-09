@@ -17,6 +17,7 @@ Options:
       --json                  Emit JSONL events and a final result
   -q, --quiet                 Print final assistant text only
       --tools LIST            Native tools (default: read,write,edit,bash)
+      --reasoning LEVEL       none|minimal|low|medium|high|xhigh
       --max-turns N           Maximum native model turns (default: 100)
       --cwd DIR               Working directory (default: current directory)
       --account EMAIL         Select a saved ChatGPT email or account label
@@ -35,12 +36,19 @@ Commands:
 Examples:
   harn                         Start an interactive session
   harn -c
+  harn -m chatgpt/gpt-6.2-sol --reasoning high 'Explain this project'
+  harn -m openai/gpt-6.2-sol 'Explain this project'
+  harn -m anthropic/claude-sonnet-5-5 'Explain this project'
+  harn -m anthropic/claude-opus-5-5 'Explain this project'
+  harn -m openrouter/anthropic/claude-sonnet-5.5 'Explain this project'
   harn -m claude-code/sonnet 'Explain this project'
+  harn -m ollama/qwen3 'Explain this project'
   cat task.txt | harn --json
 
 Environment:
   HARN_HOME                   Config, credentials and sessions (default: ~/.harn)
   HARN_MODEL                  Default model (overrides config default)
+  HARN_REASONING              Default reasoning (CLI > env > config)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
 
@@ -52,6 +60,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Options {
     pub model: Option<String>,
+    pub reasoning: Option<String>,
     pub tools: Option<String>,
     pub max_turns: usize,
     pub cwd: PathBuf,
@@ -75,6 +84,7 @@ impl Options {
     pub fn parse() -> Result<Self> {
         let mut opts = Self {
             model: None,
+            reasoning: None,
             tools: None,
             max_turns: 100,
             cwd: std::env::current_dir()?,
@@ -99,6 +109,7 @@ impl Options {
                 Long("help") | Short('h') => opts.help = true,
                 Long("version") | Short('V') => opts.version = true,
                 Long("model") | Short('m') => opts.model = Some(parser.value()?.string()?),
+                Long("reasoning") => opts.reasoning = Some(parser.value()?.string()?),
                 Long("tools") => opts.tools = Some(parser.value()?.string()?),
                 Long("max-turns") => opts.max_turns = parser.value()?.parse()?,
                 Long("cwd") => opts.cwd = PathBuf::from(parser.value()?),
@@ -123,6 +134,9 @@ impl Options {
     }
 
     pub fn validate(&mut self) -> Result<()> {
+        if let Some(level) = &self.reasoning {
+            harn::config::validate_reasoning(level)?;
+        }
         if self.max_turns == 0 {
             return Err("--max-turns must be positive".into());
         }

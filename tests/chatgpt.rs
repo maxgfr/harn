@@ -314,6 +314,8 @@ fn plan_namespaced_tool_history() {
         &[
             "-m",
             "chatgpt/test",
+            "--reasoning",
+            "high",
             "--cwd",
             dir.path().to_str().unwrap(),
             "read the sample",
@@ -328,6 +330,11 @@ fn plan_namespaced_tool_history() {
     let first: Value = serde_json::from_str(&requests[0].body).unwrap();
     let second: Value = serde_json::from_str(&requests[1].body).unwrap();
     assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+    assert_eq!(
+        first["reasoning"],
+        json!({"effort":"high","summary":"auto"})
+    );
+    assert_eq!(second["reasoning"], first["reasoning"]);
     let input = second["input"].as_array().unwrap();
     assert_eq!(input[1]["encrypted_content"], "opaque");
     assert_eq!(input[2]["namespace"], "harn");

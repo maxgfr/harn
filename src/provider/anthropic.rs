@@ -53,8 +53,18 @@ impl Anthropic {
             body["tools"] = json!(req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
         }
         if let Some(reasoning) = req.reasoning.as_deref() {
-            if let Ok(budget) = reasoning.parse::<u32>() {
+            let budget = match reasoning {
+                "minimal" => Some(1024),
+                "low" => Some(2048),
+                "medium" => Some(8192),
+                "high" => Some(24576),
+                "xhigh" => Some(48000),
+                // Retain explicit token budgets for library callers.
+                other => other.parse::<u32>().ok(),
+            };
+            if let Some(budget) = budget {
                 body["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+                body["max_tokens"] = json!(req.max_tokens.max(budget.saturating_add(8192)));
             } else if reasoning == "adaptive" {
                 body["thinking"] = json!({"type":"adaptive"});
             }
@@ -243,6 +253,52 @@ impl Provider for Anthropic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_budgets_and_output_capacity() {
+        let provider = Anthropic::new(
+            "anthropic/test".parse().unwrap(),
+            "http://localhost",
+            "fake",
+        );
+        let mut request = Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 8192,
+            reasoning: None,
+        };
+        for level in [None, Some("none")] {
+            request.reasoning = level.map(str::to_owned);
+            let body = provider.payload(&request);
+            assert!(body.get("thinking").is_none());
+            assert_eq!(body["max_tokens"], 8192);
+        }
+        for (level, budget) in [
+            ("minimal", 1024),
+            ("low", 2048),
+            ("medium", 8192),
+            ("high", 24576),
+            ("xhigh", 48000),
+            ("4096", 4096),
+        ] {
+            request.reasoning = Some(level.into());
+            let body = provider.payload(&request);
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"enabled","budget_tokens":budget})
+            );
+            assert_eq!(body["max_tokens"], budget + 8192);
+        }
+        request.max_tokens = 64000;
+        assert_eq!(provider.payload(&request)["max_tokens"], 64000);
+        request.reasoning = Some("adaptive".into());
+        assert_eq!(
+            provider.payload(&request)["thinking"],
+            json!({"type":"adaptive"})
+        );
+    }
 
     #[test]
     fn malformed_opaque_user_content_does_not_panic_when_caching() {

@@ -10,6 +10,7 @@ use std::{
 };
 
 const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
+/reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh)
 /models                List available provider routes
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
@@ -31,6 +32,8 @@ fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
         "/help" => eprintln!("{HELP}"),
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
         "/model" => eprintln!("Model: {} (use /model PROVIDER/MODEL to switch)", app.model),
+        "/reasoning" if !arg.is_empty() => app.set_reasoning(arg)?,
+        "/reasoning" => eprintln!("Reasoning: {}", app.reasoning.as_deref().unwrap_or("unset")),
         "/models" => {
             eprintln!(
                 "Providers: anthropic, openai, openrouter, chatgpt, claude-code, ollama, lmstudio"

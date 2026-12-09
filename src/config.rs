@@ -25,6 +25,7 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub aliases: BTreeMap<String, String>,
     pub default_model: Option<String>,
+    pub reasoning: Option<String>,
     pub claude_code: ClaudeCodeConfig,
 }
 
@@ -67,12 +68,35 @@ impl Config {
             .unwrap_or_else(|| crate::DEFAULT_MODEL.into())
     }
 
+    pub fn resolve_reasoning(
+        &self,
+        cli: Option<&str>,
+    ) -> Result<Option<String>, crate::provider::ProviderError> {
+        cli.map(str::to_owned)
+            .or_else(|| env::var("HARN_REASONING").ok())
+            .or_else(|| self.reasoning.clone())
+            .map(|level| {
+                validate_reasoning(&level)?;
+                Ok(level)
+            })
+            .transpose()
+    }
+
     pub fn load() -> io::Result<Self> {
         match fs::read(harn_home().join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
+    }
+}
+
+pub fn validate_reasoning(level: &str) -> Result<(), crate::provider::ProviderError> {
+    match level {
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => Ok(()),
+        _ => Err(crate::provider::ProviderError::new(
+            "reasoning must be one of: none, minimal, low, medium, high, xhigh",
+        )),
     }
 }
 

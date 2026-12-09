@@ -63,7 +63,11 @@ impl OpenAiChat {
             body["tools"] = json!(req.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
         }
         if let Some(reasoning) = &req.reasoning {
-            body["reasoning_effort"] = json!(reasoning);
+            if self.model.provider == "openrouter" {
+                body["reasoning"] = json!({"effort":reasoning});
+            } else {
+                body["reasoning_effort"] = json!(reasoning);
+            }
         }
         body
     }
@@ -200,5 +204,47 @@ impl Provider for OpenAiChat {
         }
         message.stop_reason.get_or_insert(StopReason::Stop);
         Ok(finish(message, cancel, on))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 8192,
+            reasoning: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_payload() {
+        for provider in ["openai", "openrouter", "ollama", "custom"] {
+            let adapter = OpenAiChat::new(
+                format!("{provider}/test").parse().unwrap(),
+                "http://localhost",
+                None,
+            );
+            let mut request = request();
+            let body = adapter.payload(&request);
+            assert!(body.get("reasoning").is_none());
+            assert!(body.get("reasoning_effort").is_none());
+            for level in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+                request.reasoning = Some(level.into());
+                let body = adapter.payload(&request);
+                if provider == "openrouter" {
+                    assert_eq!(body["reasoning"], json!({"effort":level}));
+                    assert!(body.get("reasoning_effort").is_none());
+                } else {
+                    assert_eq!(body["reasoning_effort"], level);
+                    assert!(body.get("reasoning").is_none());
+                }
+            }
+        }
     }
 }
