@@ -1,0 +1,52 @@
+# harn contributor instructions
+
+harn is an ultra-light coding agent harness built as a single Rust crate with a library and a CLI. Its goal is to support four tools, a short prompt, and multiple model providers with minimal overhead.
+
+## Architecture
+
+Planned modules:
+
+- `src/message.rs` defines shared messages and tool calls.
+- `src/provider/{sse,anthropic,openai_responses,openai_chat}.rs` handle streaming events and model provider protocols.
+- `src/backend/claude_code.rs` delegates Claude subscription requests to the official CLI.
+- `src/auth.rs` handles supported authentication methods.
+- `src/tools/{bash,read,write,edit}.rs` implement the four tools.
+- `src/agent.rs` owns the agent loop.
+- `src/context.rs` assembles the prompt and conversation context.
+- `src/session.rs` owns session persistence.
+- `src/main.rs` handles CLI arguments and dispatch.
+
+## Invariants
+
+1. Keep the dependency set tiny; prefer the standard library.
+2. Do not introduce an async runtime.
+3. Never implement or use Claude OAuth. Claude subscriptions are supported only through the unmodified official `claude` CLI.
+4. Maintain compatibility with Rust 1.89 or newer.
+
+## Changing behavior
+
+- Add regression tests for user-facing behavior changes.
+- Keep the CLI help and README synchronized.
+- Keep the library and binary in a single crate.
+
+## Required gates
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+CI runs on Linux and macOS, checks the minimum supported Rust version, and smoke-tests the release binary with `--version`.
+
+## Release process
+
+Automated via semantic-release on every push to `main`:
+
+1. Use Conventional Commits. `feat:` releases a minor version, `fix:` and `perf:` release a patch, and a `BREAKING CHANGE:` footer releases a major version. Non-release commits such as `docs:`, `test:`, and `ci:` do not publish.
+2. The semantic-release workflow runs the Rust gates before analyzing commits.
+3. `.version-hook.sh` updates `Cargo.toml` and `Cargo.lock`. Semantic-release updates `CHANGELOG.md`, creates the release commit and `v<crate-version>` tag, publishes to crates.io if `CARGO_REGISTRY_TOKEN` is set, and creates a draft GitHub release.
+4. A successful semantic release calls `release.yml` synchronously. It checks the tag against the crate version, builds the four macOS and Linux binaries, creates individual `.sha256` files and `checksums.txt`, attaches them, and then publishes the release.
+
+Never edit the crate version or create release tags by hand. Use the manual dispatch of `release.yml` to rebuild the assets of an existing tag. If semantic-release fails after preparing the version or tag, use `recover-release.yml` with the expected `v<version>` to reconcile the tag and draft release before rebuilding the assets.
