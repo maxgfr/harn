@@ -23,6 +23,10 @@ pub enum AgentEvent {
         context_tokens: Option<u64>,
         status: String,
     },
+    Compacted {
+        messages: usize,
+        tokens: u64,
+    },
     Error(String),
     Retry(String),
 }

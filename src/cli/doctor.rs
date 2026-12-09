@@ -66,6 +66,18 @@ fn executable(name: &std::ffi::OsStr) -> bool {
 
 pub fn run(config: &Config, account: Option<&str>) -> bool {
     check(writable(), "HARN_HOME writable");
+    let probe = |network| {
+        std::env::current_exe().and_then(|exe| harn::sandbox::Policy::available(network, exe))
+    };
+    match probe(true) {
+        Ok(()) => {
+            check(true, "Workspace sandbox available");
+            if let Err(e) = probe(false) {
+                check(false, &format!("Sandbox network blocking unavailable: {e}"));
+            }
+        }
+        Err(e) => check(false, &format!("Workspace sandbox unavailable: {e}")),
+    }
     match config.resolve_model(&config.default_model_name()) {
         Ok(model) => check(true, &format!("Default model: {model}")),
         Err(_) => check(false, "Default model: invalid"),
@@ -130,18 +142,29 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
     if key_present("ANTHROPIC_API_KEY") {
         println!("– Warning: claude may bill ANTHROPIC_API_KEY instead of your subscription");
     }
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_millis(300)))
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
-    let ollama = client
-        .get("http://localhost:11434/api/version")
-        .call()
-        .is_ok();
-    check(ollama, "Ollama reachable at localhost:11434");
-    usable |= ollama;
+    let ollama = config.providers.get("ollama");
+    let base = ollama.map_or(harn::provider::ollama::DEFAULT_BASE, |p| &p.base_url);
+    let key = ollama
+        .and_then(|p| p.api_key_env.as_ref())
+        .and_then(|k| env::var(k).ok());
+    let inspector = harn::provider::ollama::Inspector::new(base, key.as_deref());
+    let models = inspector.loaded_models();
+    check(models.is_some(), "Ollama reachable");
+    usable |= models.is_some();
+    for (model, loaded) in models.unwrap_or_default() {
+        let maximum = inspector.maximum(&model);
+        let ctx = harn::provider::ollama::Context { loaded, maximum };
+        let maximum = maximum.map_or("unknown".into(), |n| n.to_string());
+        let advice = if loaded < 32768 && ctx.maximum.is_some_and(|max| max > loaded) {
+            ctx.advice(loaded)
+        } else {
+            String::new()
+        };
+        println!(
+            "– Ollama {}: loaded {loaded} tokens, model maximum {maximum}. {advice}",
+            harn::terminal::stdout(&model)
+        );
+    }
     check(executable("bash".as_ref()), "bash present");
     for (name, provider) in &config.providers {
         let available = matches!(

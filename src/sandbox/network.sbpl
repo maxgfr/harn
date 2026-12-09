@@ -1,0 +1,7 @@
+(allow network*)
+(allow mach-lookup
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.TrustEvaluationAgent")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.trustd"))

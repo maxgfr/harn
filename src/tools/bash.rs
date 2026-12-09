@@ -105,8 +105,8 @@ pub fn cleanup_spools(root: &Path) {
 }
 
 // Keep bounded output in memory, preserving UTF-8 characters across chunks.
-fn preview(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+fn preview(file: &mut File, path: &Path) -> io::Result<String> {
+    file.rewind()?;
     let len = file.metadata()?.len();
     if len > 160_000 {
         let mut sample = vec![0; 80_000];
@@ -192,11 +192,16 @@ const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
 
 // Reserve space under a directory lock. An active writer counts as a full call
 // until it closes its locked file, including when a process exits unexpectedly.
-fn reserve(path: &Path) -> io::Result<(File, u64)> {
+fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<(File, u64)> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("invalid spool path"))?;
-    crate::config::private_dir(dir)?;
+    let directory = if let Some(policy) = sandbox {
+        policy.spool_handle(dir)?
+    } else {
+        crate::config::private_dir(dir)?;
+        File::open(dir)?
+    };
     let managed_root = crate::config::harn_home().ok().map(|p| p.join("tmp"));
     let shared = managed_root
         .as_deref()
@@ -223,7 +228,11 @@ fn reserve(path: &Path) -> io::Result<(File, u64)> {
             {
                 continue;
             }
-            let file = match File::open(entry.path()) {
+            let file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(entry.path())
+            {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -239,11 +248,19 @@ fn reserve(path: &Path) -> io::Result<(File, u64)> {
     if limit == 0 {
         return Err(io::Error::other("bash spool quota reached"));
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    use nix::{
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+    let filename = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid spool filename"))?;
+    let file = File::from(openat(
+        &directory,
+        filename,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )?);
     file.lock()?;
     Ok((file, limit))
 }
@@ -282,7 +299,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         return Err("bash requires an absolute spool directory".into());
     }
     let path = ctx.next_spool();
-    let (mut file, mut left) = reserve(&path).map_err(|e| e.to_string())?;
+    let (mut file, mut left) = reserve(&path, ctx.sandbox.as_ref()).map_err(|e| e.to_string())?;
     let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     nix::fcntl::fcntl(
         &reader,
@@ -290,7 +307,10 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     )
     .map_err(|e| e.to_string())?;
     let stderr = writer.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("bash");
+    let mut cmd = match &ctx.sandbox {
+        Some(policy) => policy.command("bash").map_err(|e| e.to_string())?,
+        None => Command::new("bash"),
+    };
     cmd.args(["-c", command])
         .current_dir(&ctx.cwd)
         .process_group(0)
@@ -351,7 +371,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         }
     }
     let elapsed = start.elapsed();
-    let mut content = preview(&path).map_err(|e| e.to_string())?;
+    let mut content = preview(&mut file, &path).map_err(|e| e.to_string())?;
     if truncated {
         content.push_str("\n[harn] spool limit reached; additional output discarded");
     }

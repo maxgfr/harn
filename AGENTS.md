@@ -12,6 +12,8 @@ Modules:
 - `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication.
 - `src/config.rs` resolves the home directory, model aliases and provider configuration.
 - `src/tools/{bash,read,write,edit}.rs` implement the four tools.
+- `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
+- `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
 - `src/agent.rs` owns the agent loop.
 - `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
 - `src/session.rs` owns session persistence.
@@ -39,6 +41,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --locked
 cargo build --release --locked
 ```
+
+Linux sandbox integration tests require Landlock ABI 3+, Bubblewrap at `/usr/bin/bwrap`, and usable namespaces. Run `cargo test --locked --test sandbox -- --ignored` locally to check external HTTPS with shell networking enabled and disabled.
 
 CI runs on Linux and macOS, checks the minimum supported Rust version, and smoke-tests the release binary with `--version`.
 

@@ -4,6 +4,7 @@ use http::streaming_agent;
 pub(crate) use http::with_cancel;
 use http::{http_post, with_http};
 pub mod anthropic;
+pub mod ollama;
 pub mod openai_chat;
 pub mod openai_responses;
 pub mod sse;
@@ -103,6 +104,8 @@ pub struct ProviderError {
     pub retry_after: Option<Duration>,
     pub request_id: Option<String>,
     message: String,
+    detail: Option<String>,
+    pub(crate) io_kind: Option<std::io::ErrorKind>,
     transient: bool,
     no_retry: bool,
 }
@@ -115,6 +118,8 @@ impl ProviderError {
             retry_after: None,
             request_id: None,
             message: message.into(),
+            detail: None,
+            io_kind: None,
             transient: false,
             no_retry: false,
         }
@@ -152,6 +157,11 @@ impl ProviderError {
         } else {
             "connection interrupted while reading stream"
         });
+        e.io_kind = Some(if timeout {
+            std::io::ErrorKind::TimedOut
+        } else {
+            error.kind()
+        });
         e.transient = timeout
             || matches!(
                 error.kind(),
@@ -166,7 +176,7 @@ impl ProviderError {
     }
 }
 
-// Do not format response bodies or transport details, which may echo credentials.
+// Debug uses the same bounded, redacted diagnostic as Display.
 impl fmt::Debug for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
@@ -177,6 +187,9 @@ impl fmt::Display for ProviderError {
         write!(f, "{}", self.message)?;
         if let Some(status) = self.status {
             write!(f, " (HTTP {status})")?;
+        }
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
         }
         if let Some(after) = self.retry_after
             && after > Duration::from_secs(60)
@@ -284,6 +297,24 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     Some(date.duration_since(now).unwrap_or_default())
 }
 
+fn openai_max_tokens(model: &str) -> u32 {
+    if model.starts_with("gpt-4o-mini")
+        || model.starts_with("gpt-4o-2024-08")
+        || model.starts_with("gpt-4o-2024-11")
+        || model == "gpt-4o"
+    {
+        16384
+    } else if model.starts_with("gpt-4o")
+        || model.starts_with("gpt-4-")
+        || model == "gpt-4"
+        || model.starts_with("gpt-3.5")
+    {
+        4096
+    } else {
+        32000
+    }
+}
+
 const MAX_ITEMS: usize = 4096;
 fn item_index(index: u64) -> Result<u64, ProviderError> {
     if index < MAX_ITEMS as u64 {
@@ -379,7 +410,7 @@ fn build(
                 "https://openrouter.ai/api/v1".into(),
                 Some("OPENROUTER_API_KEY"),
             ),
-            "ollama" => ("openai-chat", "http://localhost:11434/v1".into(), None),
+            "ollama" => ("openai-chat", ollama::DEFAULT_BASE.into(), None),
             "lmstudio" => ("openai-chat", "http://localhost:1234/v1".into(), None),
             _ => return Err(ProviderError::new("unknown model provider")),
         }

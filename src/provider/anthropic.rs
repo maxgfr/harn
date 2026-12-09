@@ -96,11 +96,14 @@ impl Anthropic {
         let effort = req.reasoning.as_deref();
         if adaptive(model) {
             if effort == Some("none") {
-                if model.contains("sonnet-5-5") {
+                let id = model.strip_prefix("claude-").unwrap_or(model);
+                if id.starts_with("sonnet-5-5") {
                     body["thinking"] = json!({"type":"between_tools"});
-                } else if model.contains("opus-5-5") || model.contains("fable-5") {
-                    static NOTE: std::sync::Once = std::sync::Once::new();
-                    NOTE.call_once(|| eprintln!("This Claude model always uses thinking."));
+                } else if ["opus-5-5", "fable-5", "mythos-"]
+                    .iter()
+                    .any(|prefix| id.starts_with(prefix))
+                {
+                    body["output_config"] = json!({"effort":"low"});
                 }
             } else {
                 body["thinking"] = json!({"type":"adaptive","display":"summarized"});
@@ -158,6 +161,16 @@ impl Provider for Anthropic {
     fn default_max_tokens(&self) -> u32 {
         if adaptive(&self.model.model) {
             64000
+        } else if ["sonnet-4", "haiku-4-5", "opus-4", "3-7-sonnet"]
+            .iter()
+            .any(|family| {
+                self.model
+                    .model
+                    .trim_start_matches("claude-")
+                    .starts_with(family)
+            })
+        {
+            32000
         } else {
             8192
         }
@@ -189,7 +202,7 @@ impl Provider for Anthropic {
                     ("x-api-key", &self.api_key),
                     ("anthropic-version", "2023-06-01"),
                 ],
-                &self.payload(req),
+                &self.payload(req).to_string(),
             )?;
             let mut sse = Sse::new(BufReader::new(body.into_reader()));
             message.replay = Some(Replay {
@@ -413,7 +426,13 @@ mod tests {
             assert_eq!(body["output_config"]["effort"], "low");
             req.reasoning = Some("none".into());
             let body = p.payload(&req);
-            assert!(body.get("output_config").is_none());
+            let always = family == "opus-5-5"
+                || family.starts_with("fable-5")
+                || family.starts_with("mythos-");
+            assert_eq!(
+                body["output_config"]["effort"],
+                if always { json!("low") } else { Value::Null }
+            );
             assert_eq!(
                 body["thinking"],
                 if family == "sonnet-5-5" {
@@ -423,6 +442,22 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn unprefixed_mythos_is_adaptive_and_always_thinks() {
+        let p = Anthropic::new("anthropic/mythos-preview".parse().unwrap(), "", "");
+        let mut req = Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 32000,
+            reasoning: None,
+        };
+        assert_eq!(p.payload(&req)["thinking"]["type"], "adaptive");
+        req.reasoning = Some("none".into());
+        assert_eq!(p.payload(&req)["output_config"]["effort"], "low");
     }
 
     #[test]

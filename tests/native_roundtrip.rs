@@ -161,7 +161,7 @@ fn responses_tool_and_reasoning_roundtrip() {
     let requests = handle.join().unwrap();
     assert_eq!(requests[0]["instructions"], "Test prompt");
     assert_eq!(requests[0]["tools"][0]["type"], "function");
-    assert_eq!(requests[0]["max_output_tokens"], 8192);
+    assert_eq!(requests[0]["max_output_tokens"], 32000);
     assert_eq!(
         requests[0]["include"],
         json!(["reasoning.encrypted_content"])

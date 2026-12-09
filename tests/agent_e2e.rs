@@ -142,14 +142,11 @@ fn repl_compaction_alias_and_no_session() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "answer\nhandoff\nafter\n"
-    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "answer\nafter\n");
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
-            .contains("/compact")
+            .contains("[harn] compacted 2 messages into a 2-token summary")
     );
     assert!(!dir.path().join("harn/sessions").exists());
     let requests = handle.join().unwrap();
@@ -256,11 +253,11 @@ fn reasoning_precedence_and_repl_updates() {
     let budgets = [
         None,
         Some(2048),
-        Some(8191),
-        Some(8191),
-        Some(8191),
-        Some(8191),
-        Some(8191),
+        Some(8192),
+        Some(31999),
+        Some(24576),
+        Some(8192),
+        Some(8192),
         None,
     ];
     for (request, budget) in requests.iter().zip(budgets) {
@@ -269,11 +266,17 @@ fn reasoning_precedence_and_repl_updates() {
                 request["thinking"],
                 json!({"type":"enabled","budget_tokens":budget})
             );
-            assert_eq!(request["max_tokens"], 8192);
         } else {
             assert!(request.get("thinking").is_none());
-            assert_eq!(request["max_tokens"], 8192);
         }
+        assert_eq!(
+            request["max_tokens"],
+            if request["model"] == "other" {
+                8192
+            } else {
+                32000
+            }
+        );
     }
     assert_eq!(requests[7]["model"], "other");
 }
@@ -376,4 +379,175 @@ fn eager_tool_input_requires_a_valid_json_object() {
         let requests = server.join().unwrap();
         assert_eq!(requests[1]["messages"][2]["content"][0]["is_error"], true);
     }
+}
+
+#[test]
+fn output_limit_setting_and_recovery_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let truncated = vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"partial","name":"write","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let (url, server) = server(vec![
+        text_response("ok"),
+        truncated,
+        text_response("recovered"),
+    ]);
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.json"), r#"{"max_tokens":1500}"#).unwrap();
+    for extra in [vec![], vec!["--max-tokens", "700"]] {
+        let out = cli(&dir, &url)
+            .args(extra)
+            .args(["--no-session", "--quiet", "hello"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["max_tokens"], 1500);
+    assert_eq!(requests[1]["max_tokens"], 700);
+    let result = &requests[2]["messages"][2]["content"][0];
+    assert_eq!(result["tool_use_id"], "partial");
+    assert_eq!(result["is_error"], true);
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .contains("max_tokens=700")
+    );
+}
+
+#[test]
+fn interrupted_stream_names_the_io_error_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = server(vec![
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}),
+        ],
+        text_response("complete"),
+    ]);
+    let out = cli(&dir, &url)
+        .args(["--no-session", "--quiet", "hello"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!(
+        "[harn] retrying ({})…",
+        std::io::ErrorKind::UnexpectedEof
+    )));
+    assert_eq!(out.stdout, b"complete\n");
+    server.join().unwrap();
+}
+
+#[test]
+fn sandbox_config_env_and_cli_reach_prompt_and_shell() {
+    let dir = tempfile::tempdir_in(harn::config::home_dir().unwrap()).unwrap();
+    let work = dir.path().join("work");
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&work).unwrap();
+    let call = vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"probe","name":"bash","input":{"command":"touch \"$HOME/harn-sandbox-probe\""}}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let (url, server) = server(
+        (0..4)
+            .flat_map(|_| [call.clone(), text_response("ok")])
+            .collect(),
+    );
+    for (config, env, flags, expected) in [
+        (
+            r#"{"sandbox":"workspace","network":false}"#,
+            None,
+            vec![],
+            Some("off"),
+        ),
+        ("{}", Some("workspace"), vec![], Some("on")),
+        (
+            "{}",
+            Some("off"),
+            vec!["--sandbox", "--no-network"],
+            Some("off"),
+        ),
+        ("{}", None, vec![], None),
+    ] {
+        std::fs::write(home.join("config.json"), config).unwrap();
+        let mut cmd = cli(&dir, &url);
+        cmd.env_remove("HARN_SANDBOX")
+            .env("HOME", dir.path())
+            .current_dir(&work);
+        if let Some(mode) = env {
+            cmd.env("HARN_SANDBOX", mode);
+        }
+        let output = cmd
+            .args(flags)
+            .args(["--json", "--no-session", "probe"])
+            .output()
+            .unwrap();
+        let events = json_events(output);
+        let result = events.iter().find(|e| e["type"] == "tool_end").unwrap();
+        assert_eq!(result["data"]["is_error"], expected.is_some());
+        assert_eq!(
+            dir.path().join("harn-sandbox-probe").exists(),
+            expected.is_none()
+        );
+    }
+    for (request, expected) in
+        server
+            .join()
+            .unwrap()
+            .iter()
+            .step_by(2)
+            .zip([Some("off"), Some("on"), Some("off"), None])
+    {
+        let prompt = request["system"][0]["text"].as_str().unwrap();
+        let environment = prompt
+            .split("<environment>")
+            .nth(1)
+            .unwrap()
+            .split("</environment>")
+            .next()
+            .unwrap();
+        assert_eq!(
+            environment.contains("Shell commands run in a sandbox"),
+            expected.is_some()
+        );
+        if let Some(network) = expected {
+            assert!(environment.contains(&format!("network is {network}.")));
+        }
+    }
+}
+
+#[test]
+fn unavailable_policy_is_fatal_unless_best_effort_is_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = server(vec![text_response("ok")]);
+    let run = |flag| {
+        cli(&dir, &url)
+            .env("TMPDIR", dir.path().join("unavailable-temp-root"))
+            .args([flag, "--no-session", "--json", "hello"])
+            .output()
+            .unwrap()
+    };
+    let strict = run("--sandbox");
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("cannot enable workspace sandbox"));
+    let fallback = run("--sandbox=best-effort");
+    assert!(String::from_utf8_lossy(&fallback.stderr).contains("without confinement"));
+    assert_eq!(json_events(fallback).last().unwrap()["data"]["text"], "ok");
+    let requests = server.join().unwrap();
+    assert!(
+        !requests[0]["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Shell commands run in a sandbox:")
+    );
 }

@@ -13,6 +13,7 @@ pub struct OpenAiChat {
     model: ModelRef,
     base_url: String,
     api_key: Option<String>,
+    monitor: std::cell::RefCell<super::ollama::Monitor>,
 }
 
 impl OpenAiChat {
@@ -21,6 +22,7 @@ impl OpenAiChat {
             model,
             base_url: base_url.into(),
             api_key,
+            monitor: Default::default(),
         }
     }
 
@@ -43,7 +45,7 @@ impl OpenAiChat {
                         if let Some(value) = opaque.as_ref().filter(|v|v.is_array()) {details=Some(value);}
                     }
                     Block::Thinking {..} => {}
-                    Block::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":match arguments { Value::String(raw) => raw.clone(), other => other.to_string() }}})),
+                    Block::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::message::wire_arguments(m,arguments)}})),
                     Block::ToolResult { call_id, content, .. } => results.push(json!({"role":"tool","tool_call_id":call_id,"content":content})),
                 }
             }
@@ -115,6 +117,13 @@ fn merge_details(
 }
 
 impl Provider for OpenAiChat {
+    fn default_max_tokens(&self) -> u32 {
+        if self.model.provider == "openai" {
+            super::openai_max_tokens(&self.model.model)
+        } else {
+            8192
+        }
+    }
     fn filters_history(&self) -> bool {
         true
     }
@@ -136,7 +145,19 @@ impl Provider for OpenAiChat {
                 .map(|a| ("authorization", a))
                 .into_iter()
                 .collect();
-            let body = http_post(agent, &url, &headers, &self.payload(req))?;
+            let payload = self.payload(req).to_string();
+            let body = http_post(agent, &url, &headers, &payload)?;
+            if self.model.provider == "ollama"
+                && let Some(warning) = self.monitor.borrow_mut().check(
+                    &req.session_id,
+                    &self.base_url,
+                    &self.model.model,
+                    self.api_key.as_deref(),
+                    payload.len(),
+                )
+            {
+                eprintln!("{}", crate::terminal::stderr(&warning));
+            }
             let mut sse = Sse::new(BufReader::new(body.into_reader()));
             message.replay = Some(crate::message::Replay {
                 api: "openai-chat".into(),

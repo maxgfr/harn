@@ -144,11 +144,11 @@ fn aggregate_quota_reserves_capacity_for_simultaneous_writers() {
     let dir = tempfile::tempdir().unwrap();
     let used = File::create(dir.path().join("0.txt")).unwrap();
     used.set_len(TOTAL_LIMIT - CALL_LIMIT - 9).unwrap();
-    let (active, limit) = reserve(&dir.path().join("1.txt")).unwrap();
+    let (active, limit) = reserve(&dir.path().join("1.txt"), None).unwrap();
     assert_eq!(limit, CALL_LIMIT);
-    let (_last, limit) = reserve(&dir.path().join("2.txt")).unwrap();
+    let (_last, limit) = reserve(&dir.path().join("2.txt"), None).unwrap();
     assert_eq!(limit, 9);
-    assert!(reserve(&dir.path().join("3.txt")).is_err());
+    assert!(reserve(&dir.path().join("3.txt"), None).is_err());
     drop(active);
-    assert_eq!(reserve(&dir.path().join("4.txt")).unwrap().1, 9);
+    assert_eq!(reserve(&dir.path().join("4.txt"), None).unwrap().1, 9);
 }

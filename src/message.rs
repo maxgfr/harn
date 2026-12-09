@@ -141,6 +141,15 @@ pub(crate) fn keep_thinking(m: &Message, model: &ModelRef, api: &str) -> bool {
         || (api == "anthropic" && m.model.as_ref().is_some_and(|m| m.provider == "anthropic"))
 }
 
+/// Some chat servers parse historical arguments as JSON on every request.
+pub(crate) fn wire_arguments(message: &Message, args: &Value) -> String {
+    match args {
+        Value::String(_) if message.stop_reason == Some(StopReason::Length) => "{}".into(),
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    }
+}
+
 pub fn for_model(messages: &[Message], model: &ModelRef) -> Vec<Message> {
     messages
         .iter()

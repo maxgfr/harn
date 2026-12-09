@@ -15,6 +15,9 @@ impl Tool for Write {
         )
     }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(policy) = &ctx.sandbox {
+            return policy.file_tool("write", args, ctx);
+        }
         output((|| {
             let path = ctx.resolve(arg(args, "path")?)?;
             let content = arg(args, "content")?;

@@ -55,16 +55,16 @@ A resumed session uses its original working directory and model unless you expli
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
 | `/sessions` | List sessions in this directory. |
-| `/compact [focus]` | Summarize active context without tools. |
+| `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands. |
 | `/quit` | Exit. |
 
 Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
-`harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, local Ollama endpoint, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
+`harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
-Run `harn --help` for all options, including `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
+Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
 
 ## Models and subscriptions
 
@@ -96,7 +96,9 @@ harn -m ollama/qwen3
 Use `--reasoning <none|minimal|low|medium|high|xhigh|max>` to set reasoning effort.
 The command line wins over `HARN_REASONING`, which wins over the config key `"reasoning"`. If unset, the provider chooses the effort level. In the REPL, use `/reasoning high` (or any other supported level) to change the setting for subsequent turns, including after model switches or `/new`.
 
-Responses requests send effort and an automatic summary preference. Chat Completions sends `reasoning_effort`, and OpenRouter sends a `reasoning` object. On supported Claude 4.6 and later models, harn requests adaptive, summarized thinking and maps `minimal` to `low`. With `none`, Sonnet 5.5 uses between-tools thinking. Opus 5.5 and Fable always use thinking. Current models default to 64,000 output tokens. Older and unknown models default to 8,192. On supported older models, a manual thinking budget starts at 1,024 and stays below the output limit. Claude Code manages its own thinking.
+Responses requests send effort and an automatic summary preference. Chat Completions sends `reasoning_effort`, and OpenRouter sends a `reasoning` object. On supported Claude 4.6 and later models, harn requests adaptive, summarized thinking and maps `minimal` to `low`. With `none`, Sonnet 5.5 uses between-tools thinking. Opus 5.5, Fable 5 and Mythos always think and use low effort with `none`. Mythos also supports adaptive thinking. On supported older models, a manual thinking budget starts at 1,024 and stays below the output limit. Claude Code manages its own thinking.
+
+Use `--max-tokens N` to override the positive integer `max_tokens` in config. Adaptive Claude models default to 64,000. Supported Claude 4 and 3.7 models and modern OpenAI models default to 32,000. Older OpenAI models use smaller limits, and unknown Chat Completions endpoints default to 8,192. The ChatGPT plan route leaves the output limit to the server.
 
 Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
 
@@ -123,6 +125,13 @@ Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_
 ```
 
 Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
+
+### Local models
+
+Ollama 0.40.19 accepts Chat Completions requests with `options.num_ctx` but ignores the field. The model's advertised maximum can therefore be much larger than its loaded context. harn checks `/api/show` and `/api/ps` once for the active Ollama model in a session, after the first request loads it. If the estimated prompt grows beyond the loaded context, harn warns once on stderr. The estimate includes messages and tool schemas.
+
+Run `harn doctor` to see the loaded and maximum context sizes. To increase the loaded size, set `OLLAMA_CONTEXT_LENGTH=32768` in the **Ollama server's environment** and restart Ollama. On macOS with the Ollama app, run `launchctl setenv OLLAMA_CONTEXT_LENGTH 32768`, then quit and reopen the app. Choose a size that fits the model and available memory. [Ollama context length](https://docs.ollama.com/context-length) · [Ollama 0.40.19 Chat Completions adapter](https://github.com/ollama/ollama/blob/v0.40.19/openai/openai.go)
+
 `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` override the built-in API-key endpoints. The ChatGPT plan route uses `https://api.openai.com/v1` for inference and model discovery and `https://auth.openai.com` for authorization. Set `HARN_HOME` to an absolute path, or supply an absolute, existing `HOME` directory.
 
 ### Claude plans
@@ -167,7 +176,7 @@ Login and refresh verify ID-token signatures with the issuer’s RS256 keys. Key
 
 ## How it works
 
-harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. Exhaustion returns the partial answer with a failure status.
+harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. If a tool-call turn is cut off, harn records an error result for each call and asks the model to retry in smaller pieces. Three consecutive truncated tool-call turns end the prompt. Exhaustion returns the partial answer with a failure status.
 
 ### Four tools
 
@@ -182,7 +191,7 @@ Write and edit stage a sibling file, sync it and atomically rename it into place
 
 Bash combines stdout and stderr in an owner-only spool under `$HARN_HOME/tmp/<id>/<n>.txt`. Each call captures up to 50 MiB, subject to a 512 MiB aggregate quota. Excess output is drained and discarded with a truncation notice. The preview contains up to 20,000 characters from each end of the captured output. The shell’s process group is terminated when the shell exits, times out or is cancelled. Seven-day-old spools are removed at startup.
 
-The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `EDITOR`, `VISUAL`, `PWD`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NVM_DIR`, `GPG_TTY` and `SSH_AUTH_SOCK`. Configured `api_key_env` names are always removed. Sensitive names containing KEY, TOKEN, SECRET, CREDENTIAL, AUTH, PASS, PRIVATE, COOKIE or SESSION are removed case-insensitively, with an explicit exception for the SSH agent socket. Provider variables, connection strings such as `DATABASE_URL` and shell startup overrides are outside the allowlist. Commands run with the user’s filesystem and SSH-agent access.
+The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `EDITOR`, `VISUAL`, `PWD`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NVM_DIR`, `GPG_TTY` and `SSH_AUTH_SOCK`. Configured `api_key_env` names are always removed. Sensitive names containing KEY, TOKEN, SECRET, CREDENTIAL, AUTH, PASS, PRIVATE, COOKIE or SESSION are removed case-insensitively, with an explicit exception for the SSH agent socket. Provider variables, connection strings such as `DATABASE_URL` and shell startup overrides are outside the allowlist. By default, commands run with the user’s filesystem and SSH-agent access.
 
 ### Prompt and context
 
@@ -203,7 +212,8 @@ The first JSONL record is a `session` header with version, ID, working directory
 | Type | Data |
 | --- | --- |
 | `provider` | Tagged provider event: `text_delta` or `thinking_delta` (string), `tool_call_start` ({id, name}), `tool_call_delta` ({id, partial_json}), or `done` (Message). |
-| `retry` | Diagnostic string marking abandonment of partial stream output. |
+| `retry` | Retry diagnostic, including the I/O error kind for interrupted streams. |
+| `compacted` | Counts of messages summarized and output tokens. The summary is stored in the transcript. |
 | `tool_start` | {id, name, args} |
 | `tool_end` | {id, output, is_error} |
 | `turn_end` | {turn, usage, cumulative, context_tokens, status} |
@@ -218,11 +228,22 @@ A Message contains role, tagged content blocks (`text`, `thinking`, `tool_call`,
 
 The result includes the final answer with its text continuations and total usage across the prompt’s turns. Human TTY output filters terminal control sequences. JSON and transcripts retain the original text. Session is null with `--no-session` or before a session is created. JSON-mode errors and cancellation exit with code 1. In the REPL a result is emitted per turn; both human and JSON sessions exit with code 1 after a failed turn, an invalid command or an unfinished multiline prompt.
 
+## Safety
+
+The sandbox is off by default. Run `harn --sandbox --cwd ./project` to confine native shell commands, their descendants, and the `write` and `edit` tools. They can write in the workspace, the system temporary directories and the current session’s spool directory. Files elsewhere remain readable with your usual permissions. Shell networking is enabled by default.
+
+Use `harn --sandbox --no-network` for offline shell commands. Provider requests, session persistence and authentication run in the parent harn process. The Claude Code backend manages its own tools and sandbox. harn prints a note when its sandbox flags are used with that backend.
+
+Set `HARN_SANDBOX=workspace` or add `{"sandbox":"workspace","network":false}` to `$HARN_HOME/config.json`. The CLI sandbox setting takes precedence over the environment, then config. Either `--no-network` or `"network":false` also enables confinement on its own.
+
+macOS uses the system `/usr/bin/sandbox-exec`. Linux requires Landlock ABI 3 or newer and the system `/usr/bin/bwrap` (Bubblewrap) with usable namespaces. Read-only mounts protect file metadata operations outside the writable roots, and a seccomp filter blocks socket creation when networking is disabled. Run `harn doctor` to probe the installed sandbox. Strict mode stops before sending the prompt if setup fails. `--sandbox=best-effort` explicitly allows an unconfined run after a startup warning, including shell network access.
+
+Use a container or VM for untrusted projects. The workspace may include executable code and configuration, and the assistant can read files outside it. Choose a narrow workspace and keep credentials and `HARN_HOME` outside the writable roots.
+
 ## Limits
 
 - No TUI. The interface is a line-based prompt.
 - No native MCP support.
-- No sandbox. Tools run with your user's privileges. Use a container or VM for untrusted work.
 - No automatic context compaction. Use `/compact` when needed.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.
 - Windows is not supported. macOS and Linux only.

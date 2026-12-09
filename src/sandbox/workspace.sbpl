@@ -1,0 +1,7 @@
+(version 1)
+(deny default)
+(allow process-exec process-fork file-read* file-map-executable sysctl-read)
+(allow signal process-info* (target same-sandbox))
+(allow file-write-data (require-all (vnode-type CHARACTER-DEVICE)
+                                    (require-any (literal "/dev/null") (literal "/dev/tty"))))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))

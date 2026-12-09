@@ -115,12 +115,22 @@ impl TurnOutput {
                     self.done_text.clear();
                 }
                 self.done_text.push_str(&text);
-                self.continuation = message.stop_reason == Some(StopReason::Length);
+                self.continuation = message.stop_reason == Some(StopReason::Length)
+                    && !message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, Block::ToolCall { .. }));
                 self.usage += message.usage.unwrap_or_default();
             }
             AgentEvent::TurnEnd { cumulative, .. } => self.usage = *cumulative,
             AgentEvent::Provider(Event::TextDelta(text)) if !text.is_empty() => {
                 self.needs_newline = !text.ends_with('\n');
+            }
+            AgentEvent::Compacted { messages, tokens } if self.write_error.is_none() => {
+                self.write_error = status(&format!(
+                    "[harn] compacted {messages} messages into a {tokens}-token summary"
+                ))
+                .err();
             }
             AgentEvent::Error(_) => self.error_seen = true,
             AgentEvent::Retry(line) if self.write_error.is_none() => {

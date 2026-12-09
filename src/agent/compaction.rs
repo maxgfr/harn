@@ -25,6 +25,11 @@ impl Agent {
         let history = serde_json::to_string(&history)
             .map_err(|_| ProviderError::new("could not encode conversation"))?;
         let text = format!("{instruction}\n\nConversation:\n{history}");
+        let mut status_only = |event| {
+            if matches!(event, AgentEvent::Retry(_) | AgentEvent::Error(_)) {
+                on(event);
+            }
+        };
         let message = match &self.backend {
             Backend::Native(provider) => {
                 let request = Request {
@@ -35,11 +40,17 @@ impl Agent {
                     max_tokens: self.max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
-                stream_with_retry(provider.as_ref(), &request, &self.cancel, on)?
+                stream_with_retry(provider.as_ref(), &request, &self.cancel, &mut status_only)?
             }
             Backend::ClaudeCode(backend) => {
                 backend
-                    .summarize(&self.model, &self.cwd, &text, &self.cancel, on)?
+                    .summarize(
+                        &self.model,
+                        &self.cwd,
+                        &text,
+                        &self.cancel,
+                        &mut status_only,
+                    )?
                     .message
             }
         };
@@ -76,10 +87,17 @@ impl Agent {
                 .append_compaction(&summary, self.messages.len())
                 .map_err(storage_error)?;
         }
+        let messages = self.messages.len();
         self.messages = vec![summary_message(&summary)];
         if let Backend::ClaudeCode(backend) = &mut self.backend {
             backend.session_id = None;
         }
+        let tokens = message
+            .usage
+            .map(|u| u.output)
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| summary.len().div_ceil(4) as u64);
+        on(AgentEvent::Compacted { messages, tokens });
         Ok(())
     }
 }

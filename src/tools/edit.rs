@@ -176,6 +176,9 @@ impl Tool for Edit {
     }
 
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
+        if let Some(policy) = &ctx.sandbox {
+            return policy.file_tool("edit", args, ctx);
+        }
         output((|| {
             let path = ctx.resolve(arg(args, "path")?)?;
             let edits: Vec<Replacement> = match args.get("edits") {

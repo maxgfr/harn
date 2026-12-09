@@ -57,22 +57,27 @@ fn stream_with_retry(
     cancel: &AtomicBool,
     on: &mut dyn FnMut(AgentEvent),
 ) -> Result<Message, ProviderError> {
-    let mut partial = false;
+    let mut retry = None;
     let message = with_retry(cancel, || {
-        if partial {
-            on(AgentEvent::Retry("[harn] retrying…".into()));
+        if let Some(line) = retry.take() {
+            on(AgentEvent::Retry(line));
         }
-        partial = false;
-        provider.stream(
+        let result = provider.stream(
             request,
             &mut |event| {
                 if !matches!(event, Event::Done(_)) {
-                    partial = true;
                     on(AgentEvent::Provider(event.clone()));
                 }
             },
             cancel,
-        )
+        );
+        if let Err(e) = &result {
+            retry = Some(match e.io_kind {
+                Some(kind) => format!("[harn] retrying ({kind})…"),
+                None => "[harn] retrying…".into(),
+            });
+        }
+        result
     })?;
     on(AgentEvent::Provider(Event::Done(message.clone())));
     Ok(message)
@@ -294,14 +299,23 @@ impl Agent {
         self.tool_ctx.cancel = self.cancel.clone();
         let mut cumulative = Usage::default();
         let mut continuations = 0;
+        let mut truncated_turns = 0;
         let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
         let indices: std::collections::HashMap<_, _> = specs
             .iter()
             .enumerate()
             .map(|(i, s)| (s.name.clone(), i))
             .collect();
+        let mut system = self.system.clone();
+        if let Some(policy) = &self.tool_ctx.sandbox {
+            let at = system
+                .find("\n</environment>\n")
+                .map_or(system.len(), |pos| pos + 1);
+            let network = if policy.network { "on" } else { "off" };
+            system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
+        }
         let mut req = Request {
-            system: self.system.clone(),
+            system,
             session_id: self.session_id.clone(),
             messages: vec![],
             tools: specs,
@@ -379,6 +393,37 @@ impl Agent {
             });
             let cancelled =
                 self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted);
+            if !cancelled && stop == Some(StopReason::Length) && !calls.is_empty() {
+                let limit = if self.model.provider == "chatgpt" {
+                    "server-controlled max_tokens".into()
+                } else {
+                    format!("max_tokens={}", req.max_tokens)
+                };
+                let content = format!(
+                    "[harn] this tool call was cut off by the output limit ({limit}) before its arguments were complete; retry with smaller pieces (e.g. write a shorter file, then use edit to append)"
+                );
+                let results = calls
+                    .into_iter()
+                    .map(|(call_id, _, _)| Block::ToolResult {
+                        call_id,
+                        content: content.clone(),
+                        is_error: true,
+                    })
+                    .collect();
+                store_results(
+                    &mut self.messages,
+                    &self.session,
+                    &mut self.pending_results,
+                    results,
+                )?;
+                truncated_turns += 1;
+                if truncated_turns == 3 {
+                    return Err(ProviderError::new("output limit reached during tool calls"));
+                }
+                continuations = 0;
+                continue;
+            }
+            truncated_turns = 0;
             let failed = stop == Some(StopReason::Error);
             let incomplete = stop != Some(StopReason::ToolUse) && !calls.is_empty();
             if cancelled || failed || incomplete {

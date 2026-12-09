@@ -26,6 +26,9 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     pub default_model: Option<String>,
     pub reasoning: Option<String>,
+    pub max_tokens: Option<std::num::NonZeroU32>,
+    pub sandbox: Option<String>,
+    pub network: Option<bool>,
     pub claude_code: ClaudeCodeConfig,
 }
 

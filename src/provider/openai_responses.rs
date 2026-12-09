@@ -94,7 +94,7 @@ impl OpenAiResponses {
                             input.push(json!({"role":"assistant","content":format!("Previous tool call {name} ({id}): {arguments}")}));
                             continue;
                         }
-                        let mut item = json!({"type":"function_call","call_id":id,"name":name,"arguments":match arguments {Value::String(raw)=>raw.clone(), other=>other.to_string()}});
+                        let mut item = json!({"type":"function_call","call_id":id,"name":name,"arguments":crate::message::wire_arguments(m,arguments)});
                         if let Some(ns) = m
                             .replay
                             .as_ref()
@@ -152,7 +152,7 @@ impl OpenAiResponses {
         req: &Request,
     ) -> Result<ureq::Body, ProviderError> {
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
-        let payload = self.payload(req);
+        let payload = self.payload(req).to_string();
         let send = |token: Option<&str>| {
             let auth = token.map(|t| format!("Bearer {t}"));
             let headers: Vec<_> = auth
@@ -322,6 +322,9 @@ impl Item {
 }
 
 impl Provider for OpenAiResponses {
+    fn default_max_tokens(&self) -> u32 {
+        super::openai_max_tokens(&self.model.model)
+    }
     fn filters_history(&self) -> bool {
         true
     }

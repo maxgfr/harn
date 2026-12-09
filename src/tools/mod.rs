@@ -56,6 +56,7 @@ pub struct ToolCtx {
     pub cancel: Arc<AtomicBool>,
     pub spool_dir: PathBuf,
     pub filter_env: bool,
+    pub sandbox: Option<crate::sandbox::Policy>,
     pub credential_vars: Vec<String>,
     counter: AtomicU64,
 }
@@ -82,6 +83,7 @@ impl ToolCtx {
                 .map(|p| p.join("tmp").join(session))
                 .unwrap_or_default(),
             filter_env: true,
+            sandbox: None,
             credential_vars: vec![],
             counter: AtomicU64::new(0),
         }

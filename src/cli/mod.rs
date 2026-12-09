@@ -117,12 +117,62 @@ impl Signals {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SandboxMode {
+    Off,
+    Workspace,
+    BestEffort,
+}
+
+impl SandboxMode {
+    fn resolve(opts: &Options, config: &Config) -> Result<Self> {
+        let env = std::env::var_os("HARN_SANDBOX");
+        let value = match opts.sandbox.as_deref() {
+            Some(cli) => cli,
+            None => match env.as_ref() {
+                Some(env) => env.to_str().ok_or("invalid HARN_SANDBOX")?,
+                None => config.sandbox.as_deref().unwrap_or("off"),
+            },
+        };
+        match value {
+            "off" if !opts.no_network && config.network != Some(false) => Ok(Self::Off),
+            "workspace" | "off" => Ok(Self::Workspace),
+            "best-effort" => Ok(Self::BestEffort),
+            _ => Err("sandbox must be off, workspace or best-effort".into()),
+        }
+    }
+
+    fn policy(self, ctx: &tools::ToolCtx, network: bool) -> Result<Option<harn::sandbox::Policy>> {
+        if self == Self::Off {
+            return Ok(None);
+        }
+        match harn::sandbox::Policy::workspace(
+            &ctx.cwd,
+            &ctx.spool_dir,
+            network,
+            std::env::current_exe()?,
+        ) {
+            Ok(policy) => Ok(Some(policy)),
+            Err(e) if self == Self::BestEffort => {
+                output::status(&format!(
+                    "[harn] sandbox unavailable ({e}); running native tools without confinement"
+                ))?;
+                Ok(None)
+            }
+            Err(e) => Err(format!("cannot enable workspace sandbox: {e}").into()),
+        }
+    }
+}
+
 struct App {
     opts: Options,
     config: Config,
     model: ModelRef,
     reasoning: Option<String>,
     warned_claude_reasoning: bool,
+    warned_claude_sandbox: bool,
+    sandbox: SandboxMode,
+    network: bool,
     pending_session: Option<Session>,
     agent: Option<Agent>,
     signals: Arc<Signals>,
@@ -138,7 +188,13 @@ impl App {
             };
             let mut agent =
                 Agent::with_backend(backend, self.model.clone(), tools, self.opts.cwd.clone());
+            if matches!(agent.backend, Backend::Native(_)) {
+                agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
+            }
             agent.max_turns = self.opts.max_turns;
+            if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
+                agent.max_tokens = n.get();
+            }
             agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
             if !self.opts.no_session {
@@ -166,7 +222,19 @@ impl App {
         let model = self.config.resolve_model(name)?;
         if let Some(agent) = &mut self.agent {
             let backend = make_backend(&model, &self.config, &self.opts)?;
+            let policy = if matches!(backend, Backend::Native(_))
+                && matches!(agent.backend, Backend::ClaudeCode(_))
+                && agent.tool_ctx.sandbox.is_none()
+            {
+                self.sandbox.policy(&agent.tool_ctx, self.network)?
+            } else {
+                agent.tool_ctx.sandbox.clone()
+            };
             agent.switch_model(model.clone(), backend)?;
+            agent.tool_ctx.sandbox = policy;
+            if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
+                agent.max_tokens = n.get();
+            }
         } else if let Some(session) = &self.pending_session
             && session.load()?.2 != model
         {
@@ -209,6 +277,15 @@ impl App {
             );
             self.warned_claude_reasoning = true;
         }
+        if self.model.provider == "claude-code"
+            && self.sandbox != SandboxMode::Off
+            && !self.warned_claude_sandbox
+        {
+            output::status(
+                "[harn] Claude Code manages its own sandbox. harn's sandbox and network flags apply only to native tools.",
+            )?;
+            self.warned_claude_sandbox = true;
+        }
         let json = self.opts.json;
         let quiet = self.opts.quiet;
         let signals = self.signals.clone();
@@ -249,6 +326,9 @@ impl App {
 }
 
 pub fn run() -> Result<ExitCode> {
+    if harn::sandbox::helper()? {
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut opts = Options::parse()?;
     if opts.help || opts.version {
         let text = if opts.help {
@@ -359,6 +439,8 @@ pub fn run() -> Result<ExitCode> {
         tools::select(names)?;
     }
     let reasoning = config.resolve_reasoning(opts.reasoning.as_deref())?;
+    let sandbox = SandboxMode::resolve(&opts, &config)?;
+    let network = !opts.no_network && config.network.unwrap_or(true);
     let signals = Signals::install(repl)?;
     let mut app = App {
         opts,
@@ -366,6 +448,9 @@ pub fn run() -> Result<ExitCode> {
         model,
         reasoning,
         warned_claude_reasoning: false,
+        warned_claude_sandbox: false,
+        sandbox,
+        network,
         pending_session,
         agent: None,
         signals,

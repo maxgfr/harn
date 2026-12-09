@@ -349,3 +349,6 @@ fn plan_namespaced_tool_history() {
 
 #[path = "support/oidc.rs"]
 mod oidc;
+
+#[path = "support/provider_diagnostics.rs"]
+mod provider_diagnostics;

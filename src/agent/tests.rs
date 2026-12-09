@@ -245,27 +245,66 @@ fn cancel_between_tools_preserves_completed_results() {
 }
 
 #[test]
-fn errors_and_truncated_calls_are_answered_without_running_tools() {
-    for stop in [StopReason::Error, StopReason::Length] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut agent = agent(
-            &dir,
-            vec![
-                assistant(stop, write_calls()),
-                assistant(StopReason::Stop, vec![]),
-            ],
+fn errors_are_answered_without_running_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::Error, write_calls()),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    assert!(agent.prompt("test", &mut |_| {}).is_err());
+    assert_eq!(
+        agent.messages.last().unwrap().content,
+        vec![
+            cancelled_tool_result("first".into()),
+            cancelled_tool_result("second".into())
+        ]
+    );
+    assert!(!dir.path().join("first").exists());
+    agent.prompt("resume", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn truncated_calls_get_results_and_only_consecutive_turns_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let truncated = assistant(StopReason::Length, write_calls());
+    let mut agent = agent(
+        &dir,
+        vec![
+            truncated.clone(),
+            truncated.clone(),
+            assistant(
+                StopReason::ToolUse,
+                vec![Block::ToolCall {
+                    id: "read".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"missing"}),
+                }],
+            ),
+            truncated.clone(),
+            truncated.clone(),
+            assistant(StopReason::Stop, vec![]),
+            truncated.clone(),
+            truncated.clone(),
+            truncated,
+        ],
+    );
+    agent.max_tokens = 123;
+    agent.prompt("recover", &mut |_| {}).unwrap();
+    let error = agent.prompt("bounded", &mut |_| {}).unwrap_err();
+    assert_eq!(error.to_string(), "output limit reached during tool calls");
+    let results = agent.messages.last().unwrap();
+    for (block, id) in results.content.iter().zip(["first", "second"]) {
+        assert!(
+            matches!(block, Block::ToolResult { call_id, content, is_error: true }
+            if call_id == id && content.contains("max_tokens=123") && content.contains("retry with smaller pieces"))
         );
-        assert!(agent.prompt("test", &mut |_| {}).is_err());
-        assert_eq!(
-            agent.messages.last().unwrap().content,
-            vec![
-                cancelled_tool_result("first".into()),
-                cancelled_tool_result("second".into()),
-            ]
-        );
-        assert!(!dir.path().join("first").exists());
-        agent.prompt("resume", &mut |_| {}).unwrap();
     }
+    assert_eq!(results.content.len(), 2);
+    assert!(!dir.path().join("first").exists());
+    assert!(!dir.path().join("second").exists());
 }
 
 #[test]

@@ -19,6 +19,10 @@ Options:
   -q, --quiet                 Print final assistant text only
       --tools LIST            Native tools (default: read,write,edit,bash)
       --reasoning LEVEL       none|minimal|low|medium|high|xhigh|max
+      --max-tokens N          Native output-token limit (ChatGPT plan uses its server limit)
+      --sandbox[=best-effort] Limit native tool writes to workspace, temp and spool (default: off)
+                              Best effort runs unconfined if the OS sandbox is unavailable
+      --no-network            Enable the sandbox and disable shell network access
       --max-turns N           Maximum native model turns (default: 100)
       --cwd DIR               Working directory (default: current directory)
       --account EMAIL         Select a saved ChatGPT email or account label
@@ -50,6 +54,7 @@ Environment:
   HARN_HOME                   Config, credentials and sessions (default: ~/.harn)
   HARN_MODEL                  Default model (overrides config default)
   HARN_REASONING              Default reasoning (CLI > env > config)
+  HARN_SANDBOX                off, workspace or best-effort (CLI > env > config)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
 
@@ -64,6 +69,9 @@ pub struct Options {
     pub reasoning: Option<String>,
     pub tools: Option<String>,
     pub max_turns: usize,
+    pub max_tokens: Option<std::num::NonZeroU32>,
+    pub sandbox: Option<String>,
+    pub no_network: bool,
     pub cwd: PathBuf,
     pub quiet: bool,
     pub json: bool,
@@ -88,6 +96,9 @@ impl Options {
             reasoning: None,
             tools: None,
             max_turns: 100,
+            max_tokens: None,
+            sandbox: None,
+            no_network: false,
             cwd: std::env::current_dir()?,
             quiet: false,
             json: false,
@@ -112,6 +123,17 @@ impl Options {
                 Long("model") | Short('m') => opts.model = Some(parser.value()?.string()?),
                 Long("reasoning") => opts.reasoning = Some(parser.value()?.string()?),
                 Long("tools") => opts.tools = Some(parser.value()?.string()?),
+                Long("max-tokens") => opts.max_tokens = Some(parser.value()?.parse()?),
+                Long("no-network") => opts.no_network = true,
+                Long("sandbox") => {
+                    opts.sandbox = Some(
+                        parser
+                            .optional_value()
+                            .map(|v| v.string())
+                            .transpose()?
+                            .unwrap_or_else(|| "workspace".into()),
+                    )
+                }
                 Long("max-turns") => opts.max_turns = parser.value()?.parse()?,
                 Long("cwd") => opts.cwd = PathBuf::from(parser.value()?),
                 Long("quiet") | Short('q') => opts.quiet = true,

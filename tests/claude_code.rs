@@ -276,6 +276,7 @@ fn cli_reasoning_is_ignored_with_one_note_across_turns() {
             "claude-code/sonnet",
             "--repl",
             "--no-session",
+            "--sandbox",
             "--reasoning",
             "high",
         ])
@@ -295,6 +296,12 @@ fn cli_reasoning_is_ignored_with_one_note_across_turns() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "Checking.\nDone.\nChecking.\nDone.\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("Claude Code manages its own sandbox")
+            .count(),
+        1
     );
     assert_eq!(
         String::from_utf8(output.stderr)
