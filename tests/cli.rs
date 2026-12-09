@@ -27,3 +27,60 @@ fn help() {
             .contains("--model")
     );
 }
+
+#[test]
+fn doctor_empty_home_and_missing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .env("HARN_HOME", dir.path())
+        .env("PATH", "")
+        .env_remove("HARN_MODEL")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("HARN_CLAUDE_BIN")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("✓ HARN_HOME writable"));
+    assert!(stdout.contains("ANTHROPIC_API_KEY: not set"));
+    assert!(stdout.contains("OPENAI_API_KEY: not set"));
+    assert!(stdout.contains("OPENROUTER_API_KEY: not set"));
+    assert!(stdout.contains("ChatGPT sign-in: not configured"));
+    assert!(stdout.contains("claude binary not found"));
+    assert!(stdout.contains("Ollama reachable"));
+    assert!(stdout.contains("bash present"));
+    assert_eq!(output.status.success(), stdout.contains("✓ Ollama"));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn json_reports_missing_credentials_without_creating_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .env("HARN_HOME", dir.path())
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("HARN_FORCE_REPL")
+        .stdin(std::process::Stdio::null())
+        .args(["--json", "-m", "anthropic/test", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["data"]["is_error"], true);
+    assert!(lines.last().unwrap()["data"]["session"].is_null());
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        errors.contains("ANTHROPIC_API_KEY")
+            && errors.contains("harn login chatgpt")
+            && errors.contains("-m claude-code/sonnet")
+    );
+    assert!(!dir.path().join("sessions").exists());
+}

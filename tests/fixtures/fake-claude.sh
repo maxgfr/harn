@@ -12,6 +12,12 @@ if [ "$(cat prompt.txt)" = cancel ]; then
   wait
   exit 0
 fi
+if [ "$(cat prompt.txt)" = stderr-error ]; then
+  # More than a pipe buffer, followed by the useful diagnostic.
+  awk 'BEGIN { for (i=0; i<10000; i++) print "padding" }' >&2
+  printf 'fixture not logged in\n' >&2
+  exit 1
+fi
 if [ "$(cat prompt.txt)" = error ]; then
   printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture error"],"session_id":"fixture-session"}'
   exit 1

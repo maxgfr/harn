@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, env, fs, io, path::PathBuf};
 #[serde(default)]
 pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
+    pub aliases: BTreeMap<String, String>,
     pub default_model: Option<String>,
     pub claude_code: ClaudeCodeConfig,
 }
@@ -29,6 +30,25 @@ pub fn harn_home() -> PathBuf {
 }
 
 impl Config {
+    pub fn resolve_model(
+        &self,
+        name: &str,
+    ) -> Result<crate::provider::ModelRef, crate::provider::ProviderError> {
+        self.aliases
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
+            .parse()
+    }
+
+    pub fn default_model_name(&self) -> String {
+        env::var("HARN_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.default_model.clone())
+            .unwrap_or_else(|| crate::DEFAULT_MODEL.into())
+    }
+
     pub fn load() -> io::Result<Self> {
         match fs::read(harn_home().join("config.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),

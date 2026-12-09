@@ -1,0 +1,156 @@
+use harn::{
+    auth::{PLAN_SCOPE, Store},
+    config::{Config, harn_home},
+    session::timestamp,
+};
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, UNIX_EPOCH},
+};
+
+pub const KEYS: [&str; 3] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
+
+fn check(ok: bool, text: &str) {
+    println!("{} {text}", if ok { "✓" } else { "✗" });
+}
+
+pub fn key_present(name: &str) -> bool {
+    env::var(name).is_ok_and(|s| !s.is_empty())
+}
+
+fn writable() -> bool {
+    let root = harn_home();
+    if fs::create_dir_all(&root).is_err() {
+        return false;
+    }
+    let mut bytes = [0; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        return false;
+    }
+    let path = root.join(format!(".doctor-{:016x}", u64::from_ne_bytes(bytes)));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(_) => fs::remove_file(path).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn executable(name: &std::ffi::OsStr) -> bool {
+    let path = Path::new(name);
+    let ok = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if path.components().count() > 1 || path.is_absolute() {
+        ok(path)
+    } else {
+        env::var_os("PATH")
+            .is_some_and(|paths| env::split_paths(&paths).any(|dir| ok(&dir.join(path))))
+    }
+}
+
+pub fn run(config: &Config, account: Option<&str>) -> bool {
+    check(writable(), "HARN_HOME writable");
+    match config.resolve_model(&config.default_model_name()) {
+        Ok(model) => check(true, &format!("Default model: {model}")),
+        Err(_) => check(false, "Default model: invalid"),
+    }
+    let mut usable = false;
+    for key in KEYS {
+        let present = key_present(key);
+        check(
+            present,
+            &format!("{key}: {}", if present { "present" } else { "not set" }),
+        );
+        usable |= present;
+    }
+    match Store::default().sign_in_status(account) {
+        Ok(Some(info)) => {
+            check(info.signed_in, "ChatGPT sign-in");
+            if info.signed_in {
+                let expires = UNIX_EPOCH.checked_add(Duration::from_secs(info.expires_at));
+                println!(
+                    "– ChatGPT token expiry (UTC): {}",
+                    expires.map(timestamp).unwrap_or_else(|| "unknown".into())
+                );
+                check(
+                    info.plan_scope,
+                    &format!("ChatGPT plan scope: {PLAN_SCOPE}"),
+                );
+                usable |= info.plan_scope;
+            }
+        }
+        Ok(None) => println!("– ChatGPT sign-in: not configured"),
+        Err(_) => check(false, "ChatGPT sign-in: could not read selected account"),
+    }
+    let claude = env::var_os("HARN_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
+    if executable(&claude) {
+        check(true, "claude binary found");
+        match Command::new(&claude)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let mut version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                for key in KEYS {
+                    if let Ok(value) = env::var(key)
+                        && !value.is_empty()
+                    {
+                        version = version.replace(&value, "[redacted]");
+                    }
+                }
+                check(true, &format!("claude --version: {version}"));
+                println!("– Claude sign-in is managed by the official CLI (not verified)");
+                usable = true;
+            }
+            _ => check(false, "claude --version failed"),
+        }
+    } else {
+        check(false, "claude binary not found");
+    }
+    if key_present("ANTHROPIC_API_KEY") {
+        println!("– Warning: claude may bill ANTHROPIC_API_KEY instead of your subscription");
+    }
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(300)))
+        .max_redirects(0)
+        .proxy(None)
+        .build()
+        .into();
+    let ollama = client
+        .get("http://localhost:11434/api/version")
+        .call()
+        .is_ok();
+    check(ollama, "Ollama reachable at localhost:11434");
+    usable |= ollama;
+    check(executable("bash".as_ref()), "bash present");
+    for (name, provider) in &config.providers {
+        let available = matches!(
+            provider.api.as_str(),
+            "anthropic" | "openai-chat" | "openai-responses"
+        ) && provider.api_key_env.as_deref().is_none_or(key_present);
+        check(
+            available,
+            &format!(
+                "Configured provider {name}: {}",
+                if available {
+                    "configured"
+                } else {
+                    "unavailable"
+                }
+            ),
+        );
+        usable |= available;
+    }
+    usable
+}

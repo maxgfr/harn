@@ -1,0 +1,140 @@
+use lexopt::prelude::*;
+use std::path::PathBuf;
+
+pub const HELP: &str = "Usage: harn [OPTIONS] [PROMPT...]
+       harn [OPTIONS] COMMAND
+
+Models:
+  anthropic/MODEL, openai/MODEL, openrouter/MODEL
+  chatgpt/MODEL (sign in), claude-code/MODEL (official CLI)
+  ollama/MODEL, lmstudio/MODEL, configured providers and aliases
+
+Options:
+  -m, --model MODEL           Provider/model or configured alias
+  -c, --continue              Continue the latest session in this directory
+  -r, --resume ID             Resume a session by ID prefix or path
+      --no-session            Do not read or save a session
+      --json                  Emit JSONL events and a final result
+  -q, --quiet                 Print final assistant text only
+      --tools LIST            Comma-separated tools (default: read,write,edit,bash)
+      --max-turns N           Maximum model turns (default: 100)
+      --cwd DIR               Working directory (default: current directory)
+      --account EMAIL         Select a saved ChatGPT email or account label
+      --claude-permission-mode MODE  Claude CLI permission mode (default: acceptEdits)
+      --claude-strip-api-key  Remove ANTHROPIC_API_KEY from the Claude child environment
+  -h, --help                  Print help
+  -V, --version               Print version
+
+Commands:
+  sessions                    List sessions for the working directory
+  doctor                      Check local setup without model calls
+  login chatgpt [--account EMAIL] [--new-account] [--no-browser]
+  logout chatgpt [--account EMAIL]
+  models chatgpt [--account EMAIL]
+
+Examples:
+  harn                         Start an interactive session
+  harn -c
+  harn -m claude-code/sonnet 'Explain this project'
+  cat task.txt | harn --json
+
+Environment:
+  HARN_HOME                   Config, credentials and sessions (default: ~/.harn)
+  HARN_MODEL                  Default model (overrides config default)
+  ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
+  ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
+
+With no prompt on a terminal, enter the REPL (/help for commands).
+Piped stdin is combined with prompt arguments. Ctrl-C cancels a turn.";
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub struct Options {
+    pub model: Option<String>,
+    pub tools: Option<String>,
+    pub max_turns: usize,
+    pub cwd: PathBuf,
+    pub quiet: bool,
+    pub json: bool,
+    pub account: Option<String>,
+    pub no_browser: bool,
+    pub new_account: bool,
+    pub permission_mode: Option<String>,
+    pub strip_api_key: bool,
+    pub latest: bool,
+    pub resume: Option<String>,
+    pub no_session: bool,
+    pub repl: bool,
+    pub prompt: Vec<String>,
+    pub help: bool,
+    pub version: bool,
+}
+
+impl Options {
+    pub fn parse() -> Result<Self> {
+        let mut opts = Self {
+            model: None,
+            tools: None,
+            max_turns: 100,
+            cwd: std::env::current_dir()?,
+            quiet: false,
+            json: false,
+            account: None,
+            no_browser: false,
+            new_account: false,
+            permission_mode: None,
+            strip_api_key: false,
+            latest: false,
+            resume: None,
+            no_session: false,
+            repl: std::env::var("HARN_FORCE_REPL").as_deref() == Ok("1"),
+            prompt: vec![],
+            help: false,
+            version: false,
+        };
+        let mut parser = lexopt::Parser::from_env();
+        while let Some(arg) = parser.next()? {
+            match arg {
+                Long("help") | Short('h') => opts.help = true,
+                Long("version") | Short('V') => opts.version = true,
+                Long("model") | Short('m') => opts.model = Some(parser.value()?.string()?),
+                Long("tools") => opts.tools = Some(parser.value()?.string()?),
+                Long("max-turns") => opts.max_turns = parser.value()?.parse()?,
+                Long("cwd") => opts.cwd = PathBuf::from(parser.value()?),
+                Long("quiet") | Short('q') => opts.quiet = true,
+                Long("json") => opts.json = true,
+                Long("account") => opts.account = Some(parser.value()?.string()?),
+                Long("no-browser") => opts.no_browser = true,
+                Long("new-account") => opts.new_account = true,
+                Long("claude-permission-mode") => {
+                    opts.permission_mode = Some(parser.value()?.string()?)
+                }
+                Long("claude-strip-api-key") => opts.strip_api_key = true,
+                Long("continue") | Short('c') => opts.latest = true,
+                Long("resume") | Short('r') => opts.resume = Some(parser.value()?.string()?),
+                Long("no-session") => opts.no_session = true,
+                Long("repl") => opts.repl = true,
+                Value(value) => opts.prompt.push(value.string()?),
+                _ => return Err(arg.unexpected().into()),
+            }
+        }
+        Ok(opts)
+    }
+
+    pub fn validate(&mut self) -> Result<()> {
+        if self.max_turns == 0 {
+            return Err("--max-turns must be positive".into());
+        }
+        if self.latest && self.resume.is_some() {
+            return Err("--continue conflicts with --resume".into());
+        }
+        if self.no_session && (self.latest || self.resume.is_some()) {
+            return Err("--no-session conflicts with --continue and --resume".into());
+        }
+        self.cwd = self.cwd.canonicalize()?;
+        if !self.cwd.is_dir() {
+            return Err("--cwd must be a directory".into());
+        }
+        Ok(())
+    }
+}

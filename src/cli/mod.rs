@@ -1,0 +1,378 @@
+mod args;
+mod doctor;
+mod output;
+mod repl;
+
+use args::{Options, Result};
+use harn::{
+    agent::{Agent, AgentEvent},
+    auth::{self, Store},
+    backend::{Backend, claude_code::ClaudeCode},
+    config::Config,
+    provider::{ModelRef, from_model_ref_with_account},
+    session::Session,
+    tools,
+};
+use std::{
+    io::{self, IsTerminal, Read},
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+fn list_sessions(cwd: &Path, to_stderr: bool) -> Result<()> {
+    for info in Session::list(cwd)? {
+        let h = info.session.header;
+        let line = format!(
+            "{}  {}  {}  {}",
+            h.id, h.created, info.model, info.first_user_line
+        );
+        if to_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn make_backend(model: &ModelRef, config: &Config, opts: &Options) -> Result<Backend> {
+    if model.provider == "claude-code" {
+        let mut claude = config.claude_code.clone();
+        if let Some(mode) = &opts.permission_mode {
+            claude.permission_mode = mode.clone();
+        }
+        Ok(Backend::ClaudeCode(ClaudeCode::new(
+            claude,
+            opts.strip_api_key,
+        )))
+    } else {
+        let setup_error = |message: &str| {
+            format!(
+                "{message}\nGet started with an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY), harn login chatgpt, or -m claude-code/sonnet (signed-in Claude CLI)."
+            )
+        };
+        if model.provider == "chatgpt" {
+            let info = Store::default()
+                .sign_in_status(opts.account.as_deref())
+                .map_err(|e| setup_error(&e.to_string()))?;
+            if !info.as_ref().is_some_and(|s| s.signed_in) {
+                return Err(setup_error("ChatGPT sign-in required").into());
+            }
+            if !info.is_some_and(|s| s.plan_scope) {
+                return Err(setup_error("ChatGPT plan usage is not enabled").into());
+            }
+        }
+        from_model_ref_with_account(model, config, opts.account.as_deref())
+            .map(Backend::Native)
+            .map_err(|e| setup_error(&e.to_string()).into())
+    }
+}
+
+struct Signals {
+    cancel: Arc<AtomicBool>,
+    active: AtomicBool,
+    prompt_interrupts: AtomicUsize,
+    last_idle: Mutex<Option<Instant>>,
+}
+
+impl Signals {
+    fn install(interactive: bool) -> Result<Arc<Self>> {
+        let signals = Arc::new(Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            active: AtomicBool::new(false),
+            prompt_interrupts: AtomicUsize::new(0),
+            last_idle: Mutex::new(None),
+        });
+        let handle = signals.clone();
+        ctrlc::set_handler(move || {
+            if !interactive || handle.active.load(Ordering::SeqCst) {
+                if handle.cancel.swap(true, Ordering::SeqCst) && !interactive {
+                    std::process::exit(130);
+                }
+            } else {
+                let mut last = handle.last_idle.lock().unwrap();
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    std::process::exit(130);
+                }
+                *last = Some(Instant::now());
+                handle.prompt_interrupts.fetch_add(1, Ordering::SeqCst);
+                eprint!("\n› ");
+            }
+        })?;
+        Ok(signals)
+    }
+
+    fn begin(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        *self.last_idle.lock().unwrap() = None;
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    fn end(&self) -> bool {
+        self.active.store(false, Ordering::SeqCst);
+        self.cancel.swap(false, Ordering::SeqCst)
+    }
+}
+
+struct App {
+    opts: Options,
+    config: Config,
+    model: ModelRef,
+    pending_session: Option<Session>,
+    agent: Option<Agent>,
+    signals: Arc<Signals>,
+}
+
+impl App {
+    fn ensure_agent(&mut self) -> Result<&mut Agent> {
+        if self.agent.is_none() {
+            let backend = make_backend(&self.model, &self.config, &self.opts)?;
+            let tools = match &self.opts.tools {
+                Some(s) => tools::select(s)?,
+                None => tools::default_tools(),
+            };
+            let mut agent =
+                Agent::with_backend(backend, self.model.clone(), tools, self.opts.cwd.clone());
+            agent.max_turns = self.opts.max_turns;
+            agent.cancel = self.signals.cancel.clone();
+            if !self.opts.no_session {
+                let session = match &self.pending_session {
+                    Some(session) => session.clone(),
+                    None => Session::create(&self.opts.cwd, &self.model)?,
+                };
+                agent.attach_session(session)?;
+                self.pending_session = None;
+            }
+            self.agent = Some(agent);
+        }
+        Ok(self.agent.as_mut().unwrap())
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .and_then(|a| a.session.as_ref())
+            .or(self.pending_session.as_ref())
+            .map(|s| s.header.id.as_str())
+    }
+
+    fn switch_model(&mut self, name: &str) -> Result<()> {
+        let model = self.config.resolve_model(name)?;
+        if let Some(agent) = &mut self.agent {
+            let backend = make_backend(&model, &self.config, &self.opts)?;
+            agent.switch_model(model.clone(), backend)?;
+        } else if let Some(session) = &self.pending_session
+            && session.load()?.2 != model
+        {
+            session.append_model_change(&model)?;
+        }
+        self.model = model;
+        eprintln!("Model: {}", self.model);
+        Ok(())
+    }
+
+    fn new_session(&mut self) -> Result<()> {
+        let session = if self.opts.no_session {
+            None
+        } else {
+            Some(Session::create(&self.opts.cwd, &self.model)?)
+        };
+        self.agent = None;
+        self.pending_session = session;
+        eprintln!("New conversation");
+        Ok(())
+    }
+
+    fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
+        let json = self.opts.json;
+        let quiet = self.opts.quiet;
+        let signals = self.signals.clone();
+        signals.begin();
+        let agent = match self.ensure_agent() {
+            Ok(agent) => agent,
+            Err(e) => {
+                signals.end();
+                output::failure(&e.to_string(), json, self.session_id())?;
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        let start = agent.messages.len();
+        let mut output = output::TurnOutput::new(json, quiet);
+        let result = if compact {
+            agent.compact(text, &mut |event| output.event(event))
+        } else {
+            agent.prompt(text, &mut |event| output.event(event))
+        };
+        let cancelled = signals.end();
+        if let Err(e) = &result {
+            if !output.error_seen {
+                output.event(AgentEvent::Error(e.to_string()));
+            }
+            eprintln!("harn: {e}");
+        } else if cancelled {
+            output.event(AgentEvent::Error("turn cancelled".into()));
+            eprintln!("harn: turn cancelled");
+        }
+        output.finish(agent, start, result.is_err() || cancelled, compact)?;
+        Ok(if cancelled && !json {
+            ExitCode::from(130)
+        } else if result.is_err() || cancelled {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        })
+    }
+}
+
+pub fn run() -> Result<ExitCode> {
+    let mut opts = Options::parse()?;
+    if opts.help || opts.version {
+        let text = if opts.help {
+            args::HELP.into()
+        } else {
+            format!("harn {}", harn::VERSION)
+        };
+        if opts.json {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    opts.validate()?;
+    let command = opts.prompt.first().map(String::as_str);
+    if matches!(command, Some("login" | "logout" | "models"))
+        && opts.prompt.get(1).is_some_and(|s| s == "chatgpt")
+    {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        if opts.prompt.len() != 2 {
+            return Err("unexpected ChatGPT command arguments".into());
+        }
+        let store = Store::default();
+        match command.unwrap() {
+            "login" => {
+                if opts.new_account && opts.account.is_some() {
+                    return Err("--new-account conflicts with --account".into());
+                }
+                auth::login(
+                    &store,
+                    opts.account.as_deref(),
+                    opts.new_account,
+                    opts.no_browser,
+                )?;
+            }
+            "logout" => store.logout(opts.account.as_deref())?,
+            "models" => {
+                for (slug, name) in store
+                    .session(opts.account.as_deref())?
+                    .models(&auth::api_base())?
+                {
+                    println!("{slug}  {name}");
+                }
+            }
+            _ => unreachable!(),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.no_browser || opts.new_account {
+        return Err("--no-browser and --new-account require harn login chatgpt".into());
+    }
+    let config = Config::load()?;
+    if matches!(command, Some("sessions" | "doctor")) && opts.prompt.len() == 1 {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        if command == Some("sessions") {
+            list_sessions(&opts.cwd, false)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Ok(if doctor::run(&config, opts.account.as_deref()) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    let repl = opts.repl || (opts.prompt.is_empty() && io::stdin().is_terminal());
+    let mut text = opts.prompt.join(" ");
+    if !repl && !io::stdin().is_terminal() {
+        let mut piped = String::new();
+        io::stdin().read_to_string(&mut piped)?;
+        if !piped.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&piped);
+        }
+    }
+    if text.trim().is_empty() && !repl {
+        if opts.json {
+            return Err("no prompt provided".into());
+        }
+        println!("{}", args::HELP);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let pending_session = if let Some(id) = &opts.resume {
+        Some(Session::open(id)?)
+    } else if opts.latest {
+        Some(Session::latest_for(&opts.cwd)?.ok_or("no sessions in this directory")?)
+    } else {
+        None
+    };
+    if let Some(session) = &pending_session {
+        // A resumed conversation continues in its original working directory.
+        opts.cwd = session.header.cwd.canonicalize()?;
+    }
+    let model = if let Some(name) = &opts.model {
+        config.resolve_model(name)?
+    } else if let Some(session) = &pending_session {
+        session.load()?.2
+    } else {
+        config.resolve_model(&config.default_model_name())?
+    };
+    // Validate the tool list before entering interactive mode.
+    if let Some(names) = &opts.tools {
+        tools::select(names)?;
+    }
+    let signals = Signals::install(repl)?;
+    let mut app = App {
+        opts,
+        config,
+        model,
+        pending_session,
+        agent: None,
+        signals,
+    };
+    if repl {
+        let initial_failed =
+            !text.trim().is_empty() && app.turn(&text, false)? != ExitCode::SUCCESS;
+        let code = repl::run(&mut app)?;
+        Ok(if app.opts.json && initial_failed {
+            ExitCode::FAILURE
+        } else {
+            code
+        })
+    } else {
+        app.turn(&text, false)
+    }
+}
+
+pub fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            let json = std::env::args_os()
+                .skip(1)
+                .take_while(|a| a != "--")
+                .any(|a| a == "--json");
+            let _ = output::failure(&err.to_string(), json, None);
+            ExitCode::FAILURE
+        }
+    }
+}

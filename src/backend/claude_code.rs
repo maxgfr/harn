@@ -7,7 +7,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
@@ -35,10 +35,12 @@ pub struct Turn {
 fn error(msg: impl Into<String>) -> ProviderError {
     let mut msg = msg.into();
     // CLI diagnostics can include an API key supplied by the caller. Never echo it.
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.is_empty()
-    {
-        msg = msg.replace(&key, "[redacted]");
+    for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
+        if let Ok(key) = std::env::var(name)
+            && !key.is_empty()
+        {
+            msg = msg.replace(&key, "[redacted]");
+        }
     }
     ProviderError::new(msg)
 }
@@ -66,6 +68,26 @@ impl ClaudeCode {
     pub fn with_bin(mut self, bin: impl Into<std::ffi::OsString>) -> Self {
         self.bin = bin.into();
         self
+    }
+
+    pub fn summarize(
+        &self,
+        model: &ModelRef,
+        cwd: &Path,
+        text: &str,
+        cancel: &AtomicBool,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<Turn, ProviderError> {
+        // Run a fresh CLI conversation, with no configured extra arguments or tools.
+        let mut backend = Self::new(
+            ClaudeCodeConfig {
+                permission_mode: "plan".into(),
+                args: vec!["--tools".into(), "".into(), "--strict-mcp-config".into()],
+            },
+            self.strip_api_key,
+        )
+        .with_bin(self.bin.clone());
+        backend.prompt(model, cwd, text, cancel, on)
     }
 
     pub fn prompt(
@@ -99,7 +121,7 @@ impl ClaudeCode {
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
         if let Some(id) = &self.session_id {
             cmd.args(["--resume", id]);
         }
@@ -112,8 +134,23 @@ impl ClaudeCode {
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
         let mut state = Stream::default();
         let result = thread::scope(|scope| {
+            let diagnostics = scope.spawn(move || {
+                let mut tail = Vec::new();
+                let mut chunk = [0; 4096];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > 4096 {
+                        tail.drain(..tail.len() - 4096);
+                    }
+                }
+                tail
+            });
             let input = scope.spawn(move || stdin.write_all(prompt.as_bytes()));
             let (tx, rx) = mpsc::sync_channel(32);
             let reader = scope.spawn(move || {
@@ -175,13 +212,26 @@ impl ClaudeCode {
             let written = input
                 .join()
                 .map_err(|_| error("could not send prompt to claude"))?;
-            result?;
+            let tail = diagnostics.join().unwrap_or_default();
+            let tail = String::from_utf8_lossy(&tail);
+            let detail = |message: &str| {
+                if tail.trim().is_empty() {
+                    error(message)
+                } else {
+                    error(format!("{message}: {}", tail.trim()))
+                }
+            };
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
             if !status?.success() || !state.completed {
-                return Err(error("claude CLI exited without a successful result"));
+                let reason = result
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "claude CLI exited without a successful result".into());
+                return Err(detail(&reason));
             }
+            result?;
             written.map_err(|_| error("could not send prompt to claude"))?;
             Ok(())
         });

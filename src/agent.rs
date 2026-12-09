@@ -3,6 +3,7 @@ use crate::{
     context,
     message::{Block, Message, Role, StopReason, Usage, for_model},
     provider::{Event, ModelRef, Provider, ProviderError, Request, with_retry},
+    session::{Session, summary_message},
     tools::{Tool, ToolCtx, ToolOutput},
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ pub enum AgentEvent {
 pub struct Agent {
     pub backend: Backend,
     pub session_id: String,
+    pub session: Option<Session>,
     pub model: ModelRef,
     pub tools: Vec<Box<dyn Tool>>,
     pub system: String,
@@ -70,7 +72,162 @@ fn cancelled_tool_result(call_id: String) -> Block {
     }
 }
 
+fn storage_error(e: std::io::Error) -> ProviderError {
+    ProviderError::new(format!("could not persist session: {e}"))
+}
+
+fn push(
+    messages: &mut Vec<Message>,
+    session: &Option<Session>,
+    message: Message,
+) -> Result<(), ProviderError> {
+    if let Some(session) = session {
+        session.append_message(&message).map_err(storage_error)?;
+    }
+    messages.push(message);
+    Ok(())
+}
+
 impl Agent {
+    pub fn attach_session(&mut self, session: Session) -> Result<(), ProviderError> {
+        let (_, messages, model, claude_id) = session.load().map_err(storage_error)?;
+        self.session_id = session.header.id.clone();
+        self.messages = messages;
+        if self.model != model {
+            session
+                .append_model_change(&self.model)
+                .map_err(storage_error)?;
+        } else if let Backend::ClaudeCode(backend) = &mut self.backend {
+            backend.session_id = claude_id;
+        }
+        self.session = Some(session);
+        // A crash between an assistant tool call and its results leaves an incomplete turn.
+        if let Some(last) = self.messages.last() {
+            let pending: Vec<_> = last
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolCall { id, .. } => Some(cancelled_tool_result(id.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !pending.is_empty() {
+                push(
+                    &mut self.messages,
+                    &self.session,
+                    Message::new(Role::User, pending),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn switch_model(
+        &mut self,
+        model: ModelRef,
+        mut backend: Backend,
+    ) -> Result<(), ProviderError> {
+        if self.model != model {
+            if let Some(session) = &self.session {
+                session.append_model_change(&model).map_err(storage_error)?;
+            }
+        } else if let (Backend::ClaudeCode(old), Backend::ClaudeCode(new)) =
+            (&self.backend, &mut backend)
+        {
+            new.session_id = old.session_id.clone();
+        }
+        self.model = model;
+        self.backend = backend;
+        Ok(())
+    }
+
+    /// Summarize the transcript without tools; only replace history after a successful result.
+    pub fn compact(
+        &mut self,
+        focus: &str,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), ProviderError> {
+        if self.messages.is_empty() {
+            return Ok(());
+        }
+        let instruction = format!(
+            "Summarize the earlier conversation into a concise handoff note. Include goals, decisions, progress, files, and remaining work. Do not perform tasks or use tools. Focus: {focus}"
+        );
+        // Render history as data, not protocol tool calls (which some providers
+        // reject when the request intentionally has no tool definitions).
+        let mut history = self.messages.clone();
+        for message in &mut history {
+            message
+                .content
+                .retain(|block| !matches!(block, Block::Thinking { .. }));
+        }
+        let history = serde_json::to_string(&history)
+            .map_err(|_| ProviderError::new("could not encode conversation"))?;
+        let text = format!("{instruction}\n\nConversation:\n{history}");
+        let message = match &self.backend {
+            Backend::Native(provider) => {
+                let request = Request {
+                    system: "You are summarizing a conversation, not executing it.".into(),
+                    session_id: self.session_id.clone(),
+                    messages: vec![Message::text(Role::User, text)],
+                    tools: vec![],
+                    max_tokens: self.max_tokens,
+                    reasoning: self.reasoning.clone(),
+                };
+                with_retry(&self.cancel, || {
+                    provider.stream(
+                        &request,
+                        &mut |event| on(AgentEvent::Provider(event.clone())),
+                        &self.cancel,
+                    )
+                })?
+            }
+            Backend::ClaudeCode(backend) => {
+                backend
+                    .summarize(&self.model, &self.cwd, &text, &self.cancel, on)?
+                    .message
+            }
+        };
+        if self.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if matches!(
+            message.stop_reason,
+            Some(
+                StopReason::Error | StopReason::Aborted | StopReason::Length | StopReason::ToolUse
+            )
+        ) || message
+            .content
+            .iter()
+            .any(|b| matches!(b, Block::ToolCall { .. }))
+        {
+            return Err(ProviderError::new(
+                "compaction did not return a complete summary",
+            ));
+        }
+        let summary: String = message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if summary.trim().is_empty() {
+            return Err(ProviderError::new("empty compaction summary"));
+        }
+        if let Some(session) = &self.session {
+            session
+                .append_compaction(&summary, self.messages.len())
+                .map_err(storage_error)?;
+        }
+        self.messages = vec![summary_message(&summary)];
+        if let Backend::ClaudeCode(backend) = &mut self.backend {
+            backend.session_id = None;
+        }
+        Ok(())
+    }
+
     pub fn new(
         provider: Box<dyn Provider>,
         model: ModelRef,
@@ -97,6 +254,7 @@ impl Agent {
         Self {
             backend,
             session_id,
+            session: None,
             model,
             tools,
             system: context::system_prompt(&cwd),
@@ -116,14 +274,37 @@ impl Agent {
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
         let text = text.into();
-        self.messages.push(Message::text(Role::User, &text));
+        push(
+            &mut self.messages,
+            &self.session,
+            Message::text(Role::User, &text),
+        )?;
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let provider = match &mut self.backend {
             Backend::Native(provider) => provider,
             Backend::ClaudeCode(backend) => {
-                let turn = match backend.prompt(&self.model, &self.cwd, &text, &self.cancel, on) {
+                let previous = backend.session_id.clone();
+                let prompt = if previous.is_none() && self.messages.len() > 1 {
+                    format!(
+                        "Previous conversation (for context):\n{}\n\nCurrent user request:\n{text}",
+                        serde_json::to_string(&for_model(
+                            &self.messages[..self.messages.len() - 1],
+                            &self.model
+                        ))
+                        .map_err(|_| ProviderError::new("could not encode handoff"))?
+                    )
+                } else {
+                    text
+                };
+                let result = backend.prompt(&self.model, &self.cwd, &prompt, &self.cancel, on);
+                if backend.session_id != previous
+                    && let (Some(session), Some(id)) = (&self.session, &backend.session_id)
+                {
+                    session.append_claude_session(id).map_err(storage_error)?;
+                }
+                let turn = match result {
                     Ok(turn) => turn,
                     Err(e) => {
                         on(AgentEvent::Error(e.to_string()));
@@ -131,7 +312,7 @@ impl Agent {
                     }
                 };
                 let usage = turn.message.usage.unwrap_or_default();
-                self.messages.push(turn.message);
+                push(&mut self.messages, &self.session, turn.message)?;
                 let input = usage.input + usage.cache_read + usage.cache_write;
                 let context_tokens = input + usage.output;
                 let mut status = format!(
@@ -212,7 +393,7 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
-            self.messages.push(assistant);
+            push(&mut self.messages, &self.session, assistant)?;
             on(AgentEvent::TurnEnd {
                 turn,
                 usage,
@@ -222,13 +403,17 @@ impl Agent {
             });
             if self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted) {
                 if !calls.is_empty() {
-                    self.messages.push(Message::new(
-                        Role::User,
-                        calls
-                            .into_iter()
-                            .map(|(id, _, _)| cancelled_tool_result(id))
-                            .collect(),
-                    ));
+                    push(
+                        &mut self.messages,
+                        &self.session,
+                        Message::new(
+                            Role::User,
+                            calls
+                                .into_iter()
+                                .map(|(id, _, _)| cancelled_tool_result(id))
+                                .collect(),
+                        ),
+                    )?;
                 }
                 return Ok(());
             }
@@ -240,10 +425,14 @@ impl Agent {
             if calls.is_empty() {
                 if stop == Some(StopReason::Length) && continuations < 2 {
                     continuations += 1;
-                    self.messages.push(Message::text(
-                        Role::User,
-                        "[harn] Your response was cut off by the output limit; continue.",
-                    ));
+                    push(
+                        &mut self.messages,
+                        &self.session,
+                        Message::text(
+                            Role::User,
+                            "[harn] Your response was cut off by the output limit; continue.",
+                        ),
+                    )?;
                     continue;
                 }
                 return Ok(());
@@ -277,7 +466,11 @@ impl Agent {
                     is_error: output.is_error,
                 });
             }
-            self.messages.push(Message::new(Role::User, results));
+            push(
+                &mut self.messages,
+                &self.session,
+                Message::new(Role::User, results),
+            )?;
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }

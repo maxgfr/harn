@@ -222,3 +222,169 @@ fn responses_tool_and_reasoning_roundtrip() {
     assert_eq!(items[3]["type"], "function_call_output");
     assert_eq!(items[3]["call_id"], "call_1");
 }
+
+fn text_response(text: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn cli(dir: &tempfile::TempDir, url: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_harn"));
+    command
+        .env("HARN_HOME", dir.path().join("harn"))
+        .env("ANTHROPIC_BASE_URL", url)
+        .env("ANTHROPIC_API_KEY", "fixture-key")
+        .env("HARN_MODEL", "anthropic/test")
+        .env_remove("HARN_FORCE_REPL")
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+fn json_events(output: std::process::Output) -> Vec<Value> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.get("type").is_some() && line.get("data").is_some())
+    );
+    assert_eq!(lines.last().unwrap()["type"], "result");
+    assert_eq!(lines.last().unwrap()["data"]["is_error"], false);
+    lines
+}
+
+#[test]
+fn json_continue_and_resume_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![
+        text_response("first answer"),
+        text_response("second answer"),
+        text_response("third answer"),
+    ]);
+    let first = json_events(
+        cli(&dir, &url)
+            .args(["--json", "first prompt"])
+            .output()
+            .unwrap(),
+    );
+    let result = &first.last().unwrap()["data"];
+    assert_eq!(result["text"], "first answer");
+    assert_eq!(result["usage"]["input"], 100);
+    assert_eq!(result["usage"]["output"], 2);
+    let id = result["session"].as_str().unwrap();
+    assert_eq!(id.len(), 8);
+    let second = json_events(
+        cli(&dir, &url)
+            .args(["--json", "--continue", "second prompt"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(second.last().unwrap()["data"]["session"], id);
+    let third = json_events(
+        cli(&dir, &url)
+            .args(["--json", "--resume", &id[..5], "third prompt"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(third.last().unwrap()["data"]["session"], id);
+    let requests = handle.join().unwrap();
+    assert_eq!(
+        requests[1]["messages"][0]["content"][0]["text"],
+        "first prompt"
+    );
+    assert_eq!(
+        requests[1]["messages"][1]["content"][0]["text"],
+        "first answer"
+    );
+    assert_eq!(
+        requests[1]["messages"][2]["content"][0]["text"],
+        "second prompt"
+    );
+    assert_eq!(
+        requests[2]["messages"][3]["content"][0]["text"],
+        "second answer"
+    );
+    let output = cli(&dir, &url).arg("sessions").output().unwrap();
+    assert!(output.status.success());
+    let list = String::from_utf8(output.stdout).unwrap();
+    assert!(list.contains(id) && list.contains("anthropic/test") && list.contains("first prompt"));
+}
+
+#[test]
+fn repl_compaction_alias_and_no_session() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![
+        text_response("answer"),
+        text_response("handoff"),
+        text_response("after"),
+    ]);
+    std::fs::create_dir(dir.path().join("harn")).unwrap();
+    std::fs::write(
+        dir.path().join("harn/config.json"),
+        r#"{"aliases":{"other":"anthropic/other"},"default_model":"anthropic/ignored"}"#,
+    )
+    .unwrap();
+    let mut child = cli(&dir, &url)
+        .args(["--repl", "--no-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/help\nfirst \\\nline\n/compact focus\n/model other\nnext\n/quit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "answer\nhandoff\nafter\n"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("/compact")
+    );
+    assert!(!dir.path().join("harn/sessions").exists());
+    let requests = handle.join().unwrap();
+    assert_eq!(requests[0]["model"], "test");
+    assert_eq!(
+        requests[0]["messages"][0]["content"][0]["text"],
+        "first \nline"
+    );
+    assert!(requests[1].get("tools").is_none());
+    assert!(
+        requests[1]["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("focus")
+    );
+    assert_eq!(requests[2]["model"], "other");
+    assert_eq!(
+        requests[2]["messages"][0]["content"][0]["text"],
+        "[harn] Summary of earlier conversation:\nhandoff"
+    );
+}

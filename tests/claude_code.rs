@@ -151,3 +151,110 @@ fn cli_config_permission_override_and_api_key_flag() {
             .contains("--permission-mode\nacceptEdits\n")
     );
 }
+
+#[test]
+fn reports_bounded_stderr_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let error = agent
+        .prompt("stderr-error", &mut |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.ends_with("fixture not logged in"));
+    assert!(error.len() < 4300);
+}
+
+#[test]
+fn cli_resumes_persisted_claude_id() {
+    use std::process::{Command, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let bin =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_harn"))
+            .env("HARN_HOME", dir.path().join("harn"))
+            .env("HARN_CLAUDE_BIN", &bin)
+            .env_remove("HARN_FORCE_REPL")
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let first = run(&["-m", "claude-code/sonnet", "--json", "first"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = run(&["-c", "--json", "follow up"]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        fs::read_to_string(dir.path().join("args.txt"))
+            .unwrap()
+            .contains("--resume\nfixture-session\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("prompt.txt")).unwrap(),
+        "follow up"
+    );
+}
+
+#[test]
+fn repl_interrupt_resets_cancel_flag() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bin =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .env("HARN_HOME", dir.path().join("harn"))
+        .env("HARN_CLAUDE_BIN", &bin)
+        .current_dir(dir.path())
+        .args(["-m", "claude-code/sonnet", "--repl", "--no-session"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"cancel\n").unwrap();
+    let start = Instant::now();
+    while fs::read_to_string(dir.path().join("prompt.txt")).unwrap_or_default() != "cancel" {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Claude fixture did not receive prompt");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    input.write_all(b"second\n/quit\n").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("turn cancelled"));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Checking.Done.\n"
+    );
+    assert!(
+        fs::read_to_string(dir.path().join("prompt.txt"))
+            .unwrap()
+            .ends_with("Current user request:\nsecond")
+    );
+    assert!(!dir.path().join("survived").exists());
+}

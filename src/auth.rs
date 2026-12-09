@@ -180,7 +180,27 @@ impl Default for Store {
     }
 }
 
+/// Local sign-in metadata only; inspecting it does not refresh or expose credentials.
+pub struct SignInStatus {
+    pub signed_in: bool,
+    pub expires_at: u64,
+    pub plan_scope: bool,
+}
+
 impl Store {
+    pub fn sign_in_status(&self, selector: Option<&str>) -> Result<Option<SignInStatus>> {
+        let accounts = self.load()?;
+        if selector.is_none() && accounts.active.is_none() {
+            return Ok(None);
+        }
+        let account = &accounts.accounts[accounts.select(selector)?];
+        Ok(Some(SignInStatus {
+            signed_in: !account.refresh_token.is_empty(),
+            expires_at: account.expires_at,
+            plan_scope: account.check_plan().is_ok(),
+        }))
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
