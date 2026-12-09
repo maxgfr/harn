@@ -33,6 +33,9 @@ pub struct Replay {
     pub phases: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaces: BTreeMap<String, String>,
+    /// Original argument spelling, when parsing would change the bytes in history.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_arguments: BTreeMap<String, String>,
 }
 
 fn deserialize_phases<'de, D: Deserializer<'de>>(
@@ -186,10 +189,34 @@ pub(crate) fn keep_thinking(m: &Message, model: &ModelRef, api: &str) -> bool {
         || (api == "anthropic" && m.model.as_ref().is_some_and(|m| m.provider == "anthropic"))
 }
 
+impl Replay {
+    pub(crate) fn parse_arguments(&mut self, id: &str, raw: String) -> Value {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(args) => {
+                let canonical = args.to_string();
+                if args.is_string() || canonical != raw {
+                    self.raw_arguments.insert(id.into(), raw);
+                }
+                args
+            }
+            Err(_) => Value::String(raw),
+        }
+    }
+}
+
 /// Some chat servers parse historical arguments as JSON on every request.
-pub(crate) fn wire_arguments(message: &Message, args: &Value) -> String {
+pub(crate) fn wire_arguments(message: &Message, id: &str, args: &Value) -> String {
+    if args.is_string() && message.stop_reason == Some(StopReason::Length) {
+        return "{}".into();
+    }
+    if let Some(raw) = message
+        .replay
+        .as_ref()
+        .and_then(|r| r.raw_arguments.get(id))
+    {
+        return raw.clone();
+    }
     match args {
-        Value::String(_) if message.stop_reason == Some(StopReason::Length) => "{}".into(),
         Value::String(raw) => raw.clone(),
         other => other.to_string(),
     }

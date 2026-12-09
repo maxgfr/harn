@@ -1,5 +1,5 @@
 use super::{
-    Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse, with_http,
+    Event, ModelRef, Provider, ProviderError, Request, StreamingClient, finish, http_post, sse::Sse,
 };
 use crate::message::{Block, Message, Role, StopReason, Usage, keep_thinking};
 use serde_json::{Value, json};
@@ -12,6 +12,8 @@ use std::{
 pub struct OpenAiChat {
     model: ModelRef,
     base_url: String,
+    http: StreamingClient,
+    fallback_key: std::sync::OnceLock<String>,
     api_key: Option<String>,
     monitor: std::cell::RefCell<super::ollama::Monitor>,
 }
@@ -21,6 +23,8 @@ impl OpenAiChat {
         Self {
             model,
             base_url: base_url.into(),
+            fallback_key: Default::default(),
+            http: StreamingClient::new(false),
             api_key,
             monitor: Default::default(),
         }
@@ -45,25 +49,29 @@ impl OpenAiChat {
                         if let Some(value) = opaque.as_ref().filter(|v|v.is_array()) {details=Some(value);}
                     }
                     Block::Thinking {..} => {}
-                    Block::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::message::wire_arguments(m,arguments)}})),
+                    Block::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::message::wire_arguments(m,id,arguments)}})),
                     Block::ToolResult { call_id, content, .. } => results.push(json!({"role":"tool","tool_call_id":call_id,"content":content})),
                 }
             }
             if !text.is_empty() || !thinking.is_empty() || details.is_some() || !calls.is_empty() {
                 let mut msg = json!({"role":if m.role == Role::Assistant {"assistant"} else {"user"},"content":text});
                 if !calls.is_empty() {
-                    msg["tool_calls"] = json!(calls);
+                    msg["tool_calls"] = Value::Array(calls);
                 }
                 if let Some(details) = details {
                     msg["reasoning_details"] = details.clone();
                 } else if !thinking.is_empty() {
-                    msg["reasoning_content"] = json!(thinking);
+                    msg["reasoning_content"] = Value::String(thinking);
                 }
                 messages.push(msg);
             }
             messages.extend(results);
         }
-        let mut body = json!({"model":self.model.model,"messages":messages,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}});
+        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}});
+        body["messages"] = Value::Array(messages);
+        if matches!(self.model.provider.as_str(), "openai" | "openrouter") {
+            body["prompt_cache_key"] = json!(req.cache_key(&self.fallback_key));
+        }
         if self.model.provider == "openai" {
             body.as_object_mut()
                 .expect("request is an object")
@@ -71,6 +79,9 @@ impl OpenAiChat {
             body["max_completion_tokens"] = json!(req.max_tokens);
         }
         if !req.tools.is_empty() {
+            if matches!(self.model.provider.as_str(), "openai" | "openrouter") {
+                body["parallel_tool_calls"] = json!(true);
+            }
             body["tools"] = json!(req.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
         }
         if let Some(reasoning) = &req.reasoning {
@@ -133,7 +144,7 @@ impl Provider for OpenAiChat {
         on: &mut dyn FnMut(&Event),
         cancel: &AtomicBool,
     ) -> Result<Message, ProviderError> {
-        with_http(false, cancel, |agent| {
+        self.http.run(cancel, |agent| {
             let mut message = Message::assistant(&self.model);
             if cancel.load(Ordering::Relaxed) {
                 return Ok(finish(message, cancel, on));
@@ -147,17 +158,6 @@ impl Provider for OpenAiChat {
                 .collect();
             let payload = self.payload(req).to_string();
             let body = http_post(agent, &url, &headers, &payload)?;
-            if self.model.provider == "ollama"
-                && let Some(warning) = self.monitor.borrow_mut().check(
-                    &req.session_id,
-                    &self.base_url,
-                    &self.model.model,
-                    self.api_key.as_deref(),
-                    payload.len(),
-                )
-            {
-                eprintln!("{}", crate::terminal::stderr(&warning));
-            }
             let mut sse = Sse::new(BufReader::new(body.into_reader()));
             message.replay = Some(crate::message::Replay {
                 api: "openai-chat".into(),
@@ -282,10 +282,26 @@ impl Provider for OpenAiChat {
             }
             for c in calls.into_values() {
                 message.content.push(Block::ToolCall {
+                    arguments: message
+                        .replay
+                        .as_mut()
+                        .expect("chat replay")
+                        .parse_arguments(&c.id, c.args),
                     id: c.id,
                     name: c.name,
-                    arguments: serde_json::from_str(&c.args).unwrap_or(Value::String(c.args)),
                 });
+            }
+            if self.model.provider == "ollama"
+                && !cancel.load(Ordering::Relaxed)
+                && let Some(warning) = self.monitor.borrow_mut().check(
+                    &req.session_id,
+                    &self.base_url,
+                    &self.model.model,
+                    self.api_key.as_deref(),
+                    payload.len(),
+                )
+            {
+                eprintln!("{}", crate::terminal::stderr(&warning));
             }
             message.stop_reason.get_or_insert(StopReason::Stop);
             Ok(finish(message, cancel, on))
@@ -305,6 +321,33 @@ mod tests {
             tools: vec![],
             max_tokens: 8192,
             reasoning: None,
+        }
+    }
+
+    #[test]
+    fn chat_cache_routing_and_parallel_parameters() {
+        for name in ["openai", "openrouter", "ollama", "custom"] {
+            let provider = OpenAiChat::new(format!("{name}/test").parse().unwrap(), "", None);
+            let mut req = request();
+            req.tools = crate::tools::default_tools()
+                .iter()
+                .map(|t| t.spec())
+                .collect();
+            let first = provider.payload(&req);
+            req.messages.push(Message::text(Role::User, "next"));
+            let second = provider.payload(&req);
+            if matches!(name, "openai" | "openrouter") {
+                assert_eq!(first["parallel_tool_calls"], true);
+                assert!(
+                    first["prompt_cache_key"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                );
+                assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+            } else {
+                assert!(first.get("prompt_cache_key").is_none());
+                assert!(first.get("parallel_tool_calls").is_none());
+            }
         }
     }
 

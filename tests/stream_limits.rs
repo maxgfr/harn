@@ -160,13 +160,33 @@ fn cancel_wakes_silent_headers_and_body() {
         let cancel = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel();
         thread::scope(|scope| {
-            scope.spawn(move||{
-                let (mut stream,_)=listener.accept().unwrap();
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut bytes=[0;4096];let _=stream.read(&mut bytes).unwrap();
-                if body {stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000\r\n\r\ndata: ").unwrap();}
+                let mut bytes = [0; 4096];
+                let _ = stream.read(&mut bytes).unwrap();
+                if body {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000\r\n\r\ndata: ").unwrap();
+                }
                 tx.send(()).unwrap();
-                while matches!(stream.read(&mut bytes),Ok(n) if n>0) {}
+                while matches!(stream.read(&mut bytes), Ok(n) if n > 0) {}
+
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut resumed = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("missing request after cancellation: {err}"),
+                    }
+                };
+                resumed.set_nonblocking(false).unwrap();
+                resumed.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                mock::read_request(&mut resumed);
+                let body = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                write!(resumed, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
             });
             let flag = &cancel;
             scope.spawn(move || {
@@ -178,6 +198,8 @@ fn cancel_wakes_silent_headers_and_body() {
             let start = Instant::now();
             let _ = p.stream(&request(), &mut |_| {}, &cancel);
             assert!(start.elapsed() < Duration::from_secs(2));
+            cancel.store(false, Ordering::Release);
+            p.stream(&request(), &mut |_| {}, &cancel).unwrap();
         });
     }
 }

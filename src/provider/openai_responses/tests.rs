@@ -42,6 +42,7 @@ fn phase_namespace_and_output_survive_model_change_or_become_text_handoff() {
         api: "openai-responses".into(),
         phases: [(0, "commentary".into())].into(),
         namespaces: [("c".into(), "original".into())].into(),
+        ..Default::default()
     });
     let mut req = request();
     req.messages = vec![

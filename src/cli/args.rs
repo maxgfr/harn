@@ -54,6 +54,7 @@ Environment:
   HARN_HOME                   Config, credentials and sessions (default: ~/.harn)
   HARN_MODEL                  Default model (overrides config default)
   HARN_REASONING              Default reasoning (CLI > env > config)
+  HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
   HARN_SANDBOX                off, workspace or best-effort (CLI > env > config)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR

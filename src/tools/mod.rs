@@ -26,6 +26,10 @@ pub(crate) fn kill_group(pid: u32) {
 }
 
 pub trait Tool {
+    /// Opt a thread-safe implementation of the read tool into parallel read batches.
+    fn concurrent_read(&self) -> Option<&(dyn Tool + Sync)> {
+        None
+    }
     fn spec(&self) -> ToolSpec;
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput;
 }
@@ -63,19 +67,7 @@ pub struct ToolCtx {
 
 impl ToolCtx {
     pub fn new(cwd: PathBuf, cancel: Arc<AtomicBool>) -> Self {
-        let mut bytes = [0_u8; 8];
-        let session = if getrandom::fill(&mut bytes).is_ok() {
-            format!("{:016x}", u64::from_ne_bytes(bytes))
-        } else {
-            format!(
-                "{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            )
-        };
+        let session = crate::session::run_id();
         Self {
             cwd,
             cancel,

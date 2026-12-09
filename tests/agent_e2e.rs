@@ -551,3 +551,97 @@ fn unavailable_policy_is_fatal_unless_best_effort_is_explicit() {
             .contains("Shell commands run in a sandbox:")
     );
 }
+
+#[test]
+fn first_delta_reaches_stdout_before_completion_and_next_turn_reuses_socket() {
+    use std::{io::Read, net::TcpListener, process::Stdio, sync::mpsc, thread, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (observed, ack) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        mock::read_request(&mut stream);
+        let early = format!(
+            "data: {}\n\n",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"early"}})
+        );
+        let tail = [
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c","name":"read","input":{"path":"sample"}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ].iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{early}",early.len()+tail.len()).unwrap();
+        stream.flush().unwrap();
+        ack.recv_timeout(Duration::from_secs(5)).unwrap();
+        stream.write_all(tail.as_bytes()).unwrap();
+        let second = mock::read_request(&mut stream);
+        assert_eq!(second["messages"][2]["content"][0]["type"], "tool_result");
+        let body = text_response("done")
+            .iter()
+            .map(|v| format!("data: {v}\n\n"))
+            .collect::<String>();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    });
+    let mut child = cli(&dir, &url)
+        .args(["--no-session", "hello"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut prefix = [0; 5];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    assert_eq!(&prefix, b"early");
+    observed.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    server.join().unwrap();
+}
+
+#[test]
+fn debug_dump_redacts_credentials_and_keeps_model_request_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dumps");
+    let (url, server) = server(vec![text_response("done"), text_response("done")]);
+    let prompt = "Check sk-test-synthetic and fixture-key in the tool results.";
+    for _ in 0..2 {
+        let output = cli(&dir, &url)
+            .env("HARN_DEBUG_REQUESTS", &dest)
+            .args(["--no-session", prompt])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+    for body in server.join().unwrap() {
+        assert_eq!(body["messages"][0]["content"][0]["text"], prompt);
+    }
+    let files: Vec<_> = std::fs::read_dir(dest)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    for f in files {
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let raw = std::fs::read_to_string(f.path()).unwrap();
+        assert!(!raw.contains("sk-test-synthetic") && !raw.contains("fixture-key"));
+        let dump: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            dump["headers"],
+            json!(["accept", "anthropic-version", "content-type", "x-api-key"])
+        );
+        assert_eq!(
+            dump["body"]["messages"][0]["content"][0]["text"],
+            "Check [redacted] and [redacted] in the tool results."
+        );
+    }
+}

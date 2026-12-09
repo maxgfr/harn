@@ -18,6 +18,9 @@ impl Agent {
         // reject when the request intentionally has no tool definitions).
         let mut history = self.messages.clone();
         for message in &mut history {
+            if let Some(replay) = &mut message.replay {
+                replay.raw_arguments.clear();
+            }
             message
                 .content
                 .retain(|block| !matches!(block, Block::Thinking { .. }));

@@ -15,21 +15,7 @@ pub(super) fn server(responses: Vec<Vec<Value>>) -> (String, thread::JoinHandle<
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            requests.push(serde_json::from_slice(&body).unwrap());
+            requests.push(read_request(&mut stream));
             let mut sse = String::new();
             for value in response {
                 if value == "[DONE]" {
@@ -43,4 +29,22 @@ pub(super) fn server(responses: Vec<Vec<Value>>) -> (String, thread::JoinHandle<
         requests
     });
     (base_url, handle)
+}
+
+pub(super) fn read_request(stream: &mut std::net::TcpStream) -> Value {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse::<usize>().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
 }

@@ -1,8 +1,9 @@
+mod debug_requests;
 mod http;
 #[cfg(test)]
 use http::streaming_agent;
 pub(crate) use http::with_cancel;
-use http::{http_post, with_http};
+use http::{StreamingClient, http_post};
 pub mod anthropic;
 pub mod ollama;
 pub mod openai_chat;
@@ -58,6 +59,18 @@ pub struct Request {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub reasoning: Option<String>,
+}
+
+impl Request {
+    // Older serialized library requests can omit session_id. Keep their key
+    // stable for the lifetime of the provider, just like a CLI conversation.
+    fn cache_key<'a>(&'a self, fallback: &'a std::sync::OnceLock<String>) -> &'a str {
+        if self.session_id.is_empty() {
+            fallback.get_or_init(crate::session::run_id)
+        } else {
+            &self.session_id
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

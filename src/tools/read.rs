@@ -11,6 +11,10 @@ use std::{
 pub struct Read;
 
 impl Tool for Read {
+    fn concurrent_read(&self) -> Option<&(dyn Tool + Sync)> {
+        Some(self)
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "read",

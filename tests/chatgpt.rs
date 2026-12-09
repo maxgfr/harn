@@ -245,8 +245,49 @@ fn plan_payload_and_unauthorized_retry() {
     assert_eq!(body["tools"][0]["name"], "harn");
     assert_eq!(body["tools"][0]["tools"].as_array().unwrap().len(), 4);
     assert_eq!(body["tools"][0]["tools"][0]["type"], "function");
-    assert_eq!(body["input"][0]["role"], "user");
-    assert!(body["instructions"].is_string());
+    assert_eq!(body["input"][0]["role"], "developer");
+    assert_eq!(body["input"][1]["role"], "user");
+    assert!(body.get("instructions").is_none());
+    assert_eq!(body["parallel_tool_calls"], true);
+    let id = body["prompt_cache_key"].as_str().unwrap();
+    for req in [&requests[0], &requests[2]] {
+        for name in ["session-id", "thread-id", "x-client-request-id"] {
+            assert!(
+                req.headers
+                    .lines()
+                    .any(|line| line == format!("{name}: {id}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn no_session_allocates_a_new_cache_key_each_run() {
+    let dir = tempfile::tempdir().unwrap();
+    account(&dir, true);
+    let response = (
+        200,
+        "data: {\"type\":\"response.completed\",\"response\":{}}\n\n".to_string(),
+    );
+    let (base, server) = server(vec![response.clone(), response]);
+    for _ in 0..2 {
+        assert!(
+            run(&dir, &base, &["--no-session", "-m", "chatgpt/test", "same"])
+                .status
+                .success()
+        );
+    }
+    let keys: Vec<String> = server
+        .join()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let body: Value = serde_json::from_str(&r.body).unwrap();
+            body["prompt_cache_key"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert!(keys.iter().all(|k| !k.is_empty()));
+    assert_ne!(keys[0], keys[1]);
 }
 
 #[test]
@@ -277,8 +318,11 @@ fn replay_phases_survive_plan_continue() {
 
     let requests = handle.join().unwrap();
     let second: Value = serde_json::from_str(&requests[1].body).unwrap();
+    let first: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+    assert_eq!(first["input"][0], second["input"][0]);
     assert_eq!(
-        second["input"],
+        json!(second["input"].as_array().unwrap()[1..]),
         json!([
             {"type":"message","role":"user","content":"remember this"},
             {"type":"message","role":"assistant","content":"noted.","phase":"final_answer"},
@@ -375,7 +419,13 @@ fn plan_namespaced_tool_history() {
         json!({"effort":"high","summary":"auto"})
     );
     assert_eq!(second["reasoning"], first["reasoning"]);
-    let input = second["input"].as_array().unwrap();
+    let previous = first["input"].as_array().unwrap();
+    assert_eq!(
+        second["input"].as_array().unwrap()[..previous.len()],
+        previous[..]
+    );
+    assert_eq!(first["tools"], second["tools"]);
+    let input = &second["input"].as_array().unwrap()[1..];
     assert_eq!(input[1]["encrypted_content"], "opaque");
     assert_eq!(input[2]["namespace"], "harn");
     assert_eq!(input[2]["call_id"], "call_1");

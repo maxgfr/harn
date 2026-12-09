@@ -103,18 +103,14 @@ impl TurnOutput {
         }
         match &event {
             AgentEvent::Provider(Event::Done(message)) => {
-                let text: String = message
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
                 if !self.continuation {
                     self.done_text.clear();
                 }
-                self.done_text.push_str(&text);
+                for block in &message.content {
+                    if let Block::Text { text } = block {
+                        self.done_text.push_str(text);
+                    }
+                }
                 self.continuation = message.stop_reason == Some(StopReason::Length)
                     && !message
                         .content

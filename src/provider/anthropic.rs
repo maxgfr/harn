@@ -1,5 +1,5 @@
 use super::{
-    Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse, with_http,
+    Event, ModelRef, Provider, ProviderError, Request, StreamingClient, finish, http_post, sse::Sse,
 };
 use crate::message::{Block, Message, Replay, Role, StopReason, Usage, keep_thinking};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use std::{
 pub struct Anthropic {
     model: ModelRef,
     base_url: String,
+    http: StreamingClient,
     api_key: String,
 }
 
@@ -57,6 +58,7 @@ impl Anthropic {
         Self {
             model,
             base_url: base_url.into(),
+            http: StreamingClient::new(false),
             api_key: api_key.into(),
         }
     }
@@ -66,7 +68,13 @@ impl Anthropic {
             let blocks: Vec<Value> = m.content.iter().filter_map(|b| Some(match b {
                 Block::Text { text } => json!({"type":"text","text":text}),
                 Block::Thinking { .. } if !keep_thinking(m,&self.model,"anthropic") => return None,
-                Block::Thinking { opaque: Some(item), .. } => item.clone(),
+                Block::Thinking { opaque: Some(item), .. } => {
+                    let mut item = item.clone();
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.remove("cache_control");
+                    }
+                    item
+                },
                 Block::Thinking { text, signature: Some(sig), .. } => json!({"type":"thinking","thinking":text,"signature":sig}),
                 Block::Thinking { .. } => return None,
                 Block::ToolCall { id, name, arguments } => json!({"type":"tool_use","id":id,"name":name,"input":if arguments.is_object() { arguments.clone() } else { json!({}) }}),
@@ -77,20 +85,27 @@ impl Anthropic {
         if let Some(last) = messages
             .iter_mut()
             .rev()
-            .find(|m| m["role"] == "user")
-            .and_then(|m| m["content"].as_array_mut())
-            .and_then(|a| a.last_mut())
-            .and_then(Value::as_object_mut)
+            .filter_map(|m| m["content"].as_array_mut())
+            .flat_map(|blocks| blocks.iter_mut().rev())
+            .find(|b| {
+                matches!(b["type"].as_str(), Some("tool_use" | "tool_result"))
+                    || (b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.is_empty()))
+            })
         {
-            last.insert("cache_control".into(), json!({"type":"ephemeral"}));
+            last["cache_control"] = json!({"type":"ephemeral"});
         }
-        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"messages":messages});
+        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true});
+        body["messages"] = Value::Array(messages);
         if !req.system.is_empty() {
             body["system"] =
                 json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
         }
         if !req.tools.is_empty() {
-            body["tools"] = json!(req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters,"eager_input_streaming":true})).collect::<Vec<_>>());
+            let mut tools: Vec<_> = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters,"eager_input_streaming":true})).collect();
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = json!({"type":"ephemeral"});
+            }
+            body["tools"] = Value::Array(tools);
         }
         let model = &self.model.model;
         let effort = req.reasoning.as_deref();
@@ -184,7 +199,7 @@ impl Provider for Anthropic {
         on: &mut dyn FnMut(&Event),
         cancel: &AtomicBool,
     ) -> Result<Message, ProviderError> {
-        with_http(false, cancel, |agent| {
+        self.http.run(cancel, |agent| {
             let mut message = Message::assistant(&self.model);
             if cancel.load(Ordering::Relaxed) {
                 return Ok(finish(message, cancel, on));
@@ -485,6 +500,45 @@ mod tests {
         let provider = Anthropic::new("other/new".parse().unwrap(), "", "");
         assert_eq!(provider.payload(&req)["messages"][0]["content"][0], wire);
         assert_eq!(req.messages[0].model.as_ref(), Some(&original));
+    }
+
+    #[test]
+    fn last_eligible_assistant_block_receives_the_moving_breakpoint() {
+        let model: ModelRef = "anthropic/test".parse().unwrap();
+        let mut assistant = Message::assistant(&model);
+        assistant.content = vec![
+            Block::Text {
+                text: "valid".into(),
+            },
+            Block::Text {
+                text: String::new(),
+            },
+            Block::Thinking {
+                text: String::new(),
+                signature: None,
+                opaque: Some(json!({
+                    "type":"redacted_thinking","data":"opaque","cache_control":{"type":"ephemeral"}
+                })),
+            },
+        ];
+        let req = Request {
+            system: String::new(),
+            messages: vec![Message::text(Role::User, "first"), assistant],
+            tools: vec![],
+            session_id: String::new(),
+            max_tokens: 1024,
+            reasoning: None,
+        };
+        let body = Anthropic::new(model, "", "").payload(&req);
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        let blocks = &body["messages"][1]["content"];
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert!(blocks[1].get("cache_control").is_none());
+        assert!(blocks[2].get("cache_control").is_none());
     }
 
     #[test]

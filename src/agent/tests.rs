@@ -479,3 +479,142 @@ fn tool_schema_is_built_once_per_prompt() {
     agent.prompt("go", &mut |_| {}).unwrap();
     assert_eq!(count.get(), 1);
 }
+
+fn reads(n: usize) -> Vec<Block> {
+    (0..n)
+        .map(|i| Block::ToolCall {
+            id: format!("r{i}"),
+            name: "read".into(),
+            arguments: json!({"i":i}),
+        })
+        .collect()
+}
+
+#[test]
+fn eight_reads_overlap_and_results_follow_call_order() {
+    use std::{
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct Probe {
+        // The first worker waits until the other seven have finished.
+        counts: Mutex<(usize, usize, usize)>, // active, peak, finished
+        changed: Condvar,
+    }
+    impl Tool for Probe {
+        fn spec(&self) -> crate::provider::ToolSpec {
+            crate::tools::read::Read.spec()
+        }
+        fn concurrent_read(&self) -> Option<&(dyn Tool + Sync)> {
+            Some(self)
+        }
+        fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
+            let i = args["i"].as_u64().unwrap();
+            let mut counts = self.counts.lock().unwrap();
+            counts.0 += 1;
+            counts.1 = counts.1.max(counts.0);
+            self.changed.notify_all();
+            if i < 8 {
+                let (guard, timed) = self
+                    .changed
+                    .wait_timeout_while(counts, Duration::from_secs(3), |c| {
+                        c.1 < 8 || (i == 0 && c.2 < 7)
+                    })
+                    .unwrap();
+                counts = guard;
+                assert!(!timed.timed_out(), "read workers did not overlap");
+            }
+            counts.0 -= 1;
+            counts.2 += 1;
+            self.changed.notify_all();
+            assert!(counts.1 <= 8);
+            ToolOutput::ok(i.to_string())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, reads(19)),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    agent.tools = vec![Box::<Probe>::default()];
+    let mut ends = Vec::new();
+    agent
+        .prompt("read", &mut |e| {
+            if let AgentEvent::ToolEnd { id, .. } = e {
+                ends.push(id);
+            }
+        })
+        .unwrap();
+    assert_eq!(ends, (0..19).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    assert_eq!(
+        agent.messages[2].content,
+        (0..19)
+            .map(|i| Block::ToolResult {
+                call_id: format!("r{i}"),
+                content: i.to_string(),
+                is_error: false,
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cancel_during_read_batch_closes_all_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir, vec![assistant(StopReason::ToolUse, reads(12))]);
+    let cancel = agent.cancel.clone();
+    let mut starts = 0;
+    agent
+        .prompt("read", &mut |e| {
+            if let AgentEvent::ToolStart { .. } = e {
+                starts += 1;
+                if starts == 2 {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+        })
+        .unwrap();
+    assert_eq!(starts, 2);
+    assert_eq!(agent.messages[2].content.len(), 12);
+    for (i, result) in agent.messages[2].content.iter().enumerate().skip(1) {
+        assert_eq!(result, &cancelled_tool_result(format!("r{i}")));
+    }
+}
+
+#[test]
+fn mixed_read_and_bash_turn_is_entirely_sequential() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut calls = reads(2);
+    calls.push(Block::ToolCall {
+        id: "b".into(),
+        name: "bash".into(),
+        arguments: json!({"command":"true","description":"check"}),
+    });
+    let mut agent = agent(
+        &dir,
+        vec![
+            assistant(StopReason::ToolUse, calls),
+            assistant(StopReason::Stop, vec![]),
+        ],
+    );
+    let mut events = Vec::new();
+    agent
+        .prompt("go", &mut |e| match e {
+            AgentEvent::ToolStart { id, .. } => events.push(format!("start {id}")),
+            AgentEvent::ToolEnd { id, .. } => events.push(format!("end {id}")),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            "start r0", "end r0", "start r1", "end r1", "start b", "end b"
+        ]
+    );
+}

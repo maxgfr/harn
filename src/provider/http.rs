@@ -22,34 +22,73 @@ pub(super) fn streaming_agent(loopback: bool) -> ureq::Agent {
         .into()
 }
 
-pub(super) fn with_http<T>(
+// A cancelled ureq agent permanently closes its pool. Keep healthy pools
+// between model calls and replace only the one the cancellation watcher closed.
+pub(super) struct StreamingClient {
+    agent: std::sync::Mutex<Option<ureq::Agent>>,
     loopback: bool,
-    cancel: &AtomicBool,
-    run: impl FnOnce(&ureq::Agent) -> Result<T, ProviderError>,
-) -> Result<T, ProviderError> {
-    with_cancel(streaming_agent(loopback), cancel, run)
 }
+
+impl StreamingClient {
+    pub(super) fn new(loopback: bool) -> Self {
+        Self {
+            agent: Default::default(),
+            loopback,
+        }
+    }
+
+    pub(super) fn run<T>(
+        &self,
+        cancel: &AtomicBool,
+        run: impl FnOnce(&ureq::Agent) -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let agent = self
+            .agent
+            .lock()
+            .expect("HTTP pool mutex poisoned")
+            .take()
+            .unwrap_or_else(|| streaming_agent(self.loopback));
+        let (result, pool_open) = cancellable(&agent, cancel, run);
+        if pool_open {
+            *self.agent.lock().expect("HTTP pool mutex poisoned") = Some(agent);
+        }
+        result
+    }
+}
+
 pub(crate) fn with_cancel<T>(
     agent: ureq::Agent,
     cancel: &AtomicBool,
     run: impl FnOnce(&ureq::Agent) -> Result<T, ProviderError>,
 ) -> Result<T, ProviderError> {
+    cancellable(&agent, cancel, run).0
+}
+
+fn cancellable<T>(
+    agent: &ureq::Agent,
+    cancel: &AtomicBool,
+    run: impl FnOnce(&ureq::Agent) -> Result<T, ProviderError>,
+) -> (Result<T, ProviderError>, bool) {
     thread::scope(|scope| {
         let (done, rx) = std::sync::mpsc::channel::<()>();
         let transport = agent.clone();
-        scope.spawn(move || {
+        let watcher = scope.spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 rx.recv_timeout(Duration::from_millis(25))
             {
                 if cancel.load(Ordering::Acquire) {
                     transport.shutdown();
-                    break;
+                    return false;
                 }
             }
+            true
         });
-        let result = run(&agent);
+        let result = run(agent);
         drop(done);
-        result
+        (
+            result,
+            watcher.join().expect("HTTP cancellation watcher panicked"),
+        )
     })
 }
 
@@ -65,6 +104,14 @@ pub(crate) fn http_post(
         .header("accept", "text/event-stream");
     for (name, value) in headers {
         request = request.header(*name, *value);
+    }
+    if let Some(dir) = std::env::var_os("HARN_DEBUG_REQUESTS").filter(|p| !p.is_empty()) {
+        let names = request
+            .headers_ref()
+            .into_iter()
+            .flat_map(|h| h.keys().map(|n| n.as_str()));
+        super::debug_requests::write(std::path::Path::new(&dir), body, headers, names)
+            .map_err(|e| ProviderError::new(format!("could not write request dump: {e}")))?;
     }
     let mut response = request.send(body).map_err(|err| match err {
         ureq::Error::Io(e) => ProviderError::io(e),

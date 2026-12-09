@@ -233,6 +233,22 @@ fn replay(entries: &[Entry]) -> io::Result<Loaded> {
     Ok((header, messages, model, claude))
 }
 
+pub(crate) fn run_id() -> String {
+    let mut bytes = [0_u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        format!("{:016x}", u64::from_ne_bytes(bytes))
+    } else {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+}
+
 impl Session {
     pub fn create(cwd: &Path, model: &ModelRef) -> io::Result<Self> {
         Self::create_at(&harn_home()?, cwd, model)

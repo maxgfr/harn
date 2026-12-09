@@ -1,6 +1,7 @@
 mod event;
 pub use event::AgentEvent;
 mod compaction;
+mod tool_batch;
 use crate::{
     backend::Backend,
     context,
@@ -108,13 +109,14 @@ fn store_results(
     results: Vec<Block>,
 ) -> Result<(), ProviderError> {
     let message = Message::new(Role::User, results);
-    crate::session::replay_message(messages, message.clone());
     if let Some(session) = session
         && let Err(e) = session.append_message(&message)
     {
+        crate::session::replay_message(messages, message.clone());
         *pending_results = Some(message);
         return Err(storage_error(e));
     }
+    crate::session::replay_message(messages, message);
     Ok(())
 }
 
@@ -188,7 +190,7 @@ impl Agent {
             .spool_dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .unwrap_or_else(crate::session::run_id);
         Self {
             backend,
             session_id,
@@ -246,13 +248,17 @@ impl Agent {
             Backend::ClaudeCode(backend) => {
                 let previous = backend.session_id.clone();
                 let prompt = if previous.is_none() && self.messages.len() > 1 {
+                    let mut history =
+                        for_model(&self.messages[..self.messages.len() - 1], &self.model);
+                    for message in &mut history {
+                        if let Some(replay) = &mut message.replay {
+                            replay.raw_arguments.clear();
+                        }
+                    }
                     format!(
                         "Previous conversation (for context):\n{}\n\nCurrent user request:\n{text}",
-                        serde_json::to_string(&for_model(
-                            &self.messages[..self.messages.len() - 1],
-                            &self.model
-                        ))
-                        .map_err(|_| ProviderError::new("could not encode handoff"))?
+                        serde_json::to_string(&history)
+                            .map_err(|_| ProviderError::new("could not encode handoff"))?
                     )
                 } else {
                     text
@@ -475,50 +481,43 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
-            for (id, name, args) in calls {
-                if self.cancel.load(Ordering::Relaxed) {
-                    store_results(
+            let read = indices
+                .get("read")
+                .filter(|_| calls.len() > 1 && calls.iter().all(|(_, name, _)| name == "read"))
+                .and_then(|&i| self.tools[i].concurrent_read());
+            let batch_size = if read.is_some() { 8 } else { 1 };
+            for batch in calls.chunks(batch_size) {
+                let outputs = tool_batch::run(
+                    batch,
+                    |name| indices.get(name).map(|&i| self.tools[i].as_ref()),
+                    read,
+                    &self.tool_ctx,
+                    self.session.as_ref(),
+                    on,
+                )?;
+                for ((id, _, _), output) in batch.iter().zip(outputs) {
+                    let started = output.is_some();
+                    let output = output.unwrap_or_else(|| ToolOutput::error("cancelled"));
+                    let end = started.then(|| AgentEvent::ToolEnd {
+                        id: id.clone(),
+                        output: output.content.clone(),
+                        is_error: output.is_error,
+                    });
+                    let saved = store_results(
                         &mut self.messages,
                         &self.session,
                         &mut self.pending_results,
-                        vec![cancelled_tool_result(id)],
-                    )?;
-                    continue;
-                }
-                on(AgentEvent::ToolStart {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
-                });
-                let output = if self.cancel.load(Ordering::Relaxed) {
-                    ToolOutput::error("cancelled")
-                } else if !args.is_object() {
-                    ToolOutput::error("invalid JSON tool arguments (expected an object)")
-                } else if let Some(tool) = indices.get(&name).map(|&i| &self.tools[i]) {
-                    if let Some(session) = &self.session {
-                        session.tool_started(&id).map_err(storage_error)?;
+                        vec![Block::ToolResult {
+                            call_id: id.clone(),
+                            content: output.content,
+                            is_error: output.is_error,
+                        }],
+                    );
+                    if let Some(end) = end {
+                        on(end);
                     }
-                    tool.run(&args, &self.tool_ctx)
-                } else {
-                    ToolOutput::error(format!("unknown tool: {name}"))
-                };
-                let end = AgentEvent::ToolEnd {
-                    id: id.clone(),
-                    output: output.content.clone(),
-                    is_error: output.is_error,
-                };
-                let saved = store_results(
-                    &mut self.messages,
-                    &self.session,
-                    &mut self.pending_results,
-                    vec![Block::ToolResult {
-                        call_id: id,
-                        content: output.content,
-                        is_error: output.is_error,
-                    }],
-                );
-                on(end);
-                saved?;
+                    saved?;
+                }
             }
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());

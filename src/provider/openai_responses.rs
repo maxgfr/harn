@@ -1,5 +1,5 @@
 use super::{
-    Event, ModelRef, Provider, ProviderError, Request, finish, http_post, sse::Sse, with_http,
+    Event, ModelRef, Provider, ProviderError, Request, StreamingClient, finish, http_post, sse::Sse,
 };
 use crate::{
     auth::{ChatGptSession, USAGE_URL},
@@ -22,6 +22,8 @@ enum Auth {
 pub struct OpenAiResponses {
     model: ModelRef,
     base_url: String,
+    http: StreamingClient,
+    fallback_key: std::sync::OnceLock<String>,
     auth: Auth,
 }
 
@@ -30,14 +32,19 @@ impl OpenAiResponses {
         Self {
             model,
             base_url: base_url.into(),
+            fallback_key: Default::default(),
+            http: StreamingClient::new(false),
             auth: Auth::ApiKey(api_key),
         }
     }
 
     pub fn chatgpt(model: ModelRef, session: ChatGptSession) -> Self {
+        let base_url = crate::auth::resource_base();
         Self {
             model,
-            base_url: crate::auth::resource_base(),
+            fallback_key: Default::default(),
+            http: StreamingClient::new(base_url.starts_with("http://127.0.0.1:")),
+            base_url,
             auth: Auth::ChatGpt(session),
         }
     }
@@ -48,6 +55,10 @@ impl OpenAiResponses {
 
     fn payload(&self, req: &Request) -> Value {
         let mut input = Vec::new();
+        // GPT-6.2 renders top-level instructions after input, outside cache breakpoints.
+        if !req.system.is_empty() {
+            input.push(json!({"type":"message","role":"developer","content":req.system}));
+        }
         let mut names = BTreeMap::new();
         let mut foreign = std::collections::HashSet::new();
         for m in &req.messages {
@@ -94,7 +105,9 @@ impl OpenAiResponses {
                             input.push(json!({"role":"assistant","content":format!("Previous tool call {name} ({id}): {arguments}")}));
                             continue;
                         }
-                        let mut item = json!({"type":"function_call","call_id":id,"name":name,"arguments":crate::message::wire_arguments(m,arguments)});
+                        let mut item = json!({"type":"function_call","call_id":id,"name":name});
+                        item["arguments"] =
+                            Value::String(crate::message::wire_arguments(m, id, arguments));
                         if let Some(ns) = m
                             .replay
                             .as_ref()
@@ -124,10 +137,9 @@ impl OpenAiResponses {
                 }
             }
         }
-        let mut body = json!({"model":self.model.model,"instructions":req.system,"input":input,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
-        if !req.session_id.is_empty() {
-            body["prompt_cache_key"] = json!(req.session_id);
-        }
+        let mut body = json!({"model":self.model.model,"store":false,"stream":true,"include":["reasoning.encrypted_content"]});
+        body["input"] = Value::Array(input);
+        body["prompt_cache_key"] = json!(req.cache_key(&self.fallback_key));
         if !self.plan() {
             body["max_output_tokens"] = json!(req.max_tokens);
         }
@@ -135,12 +147,16 @@ impl OpenAiResponses {
             body["reasoning"] = json!({"effort":effort,"summary":"auto"});
         }
         if !req.tools.is_empty() {
+            body["parallel_tool_calls"] = json!(true);
             let functions: Vec<_> = req.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":false})).collect();
-            body["tools"] = if self.plan() {
-                json!([{"type":"namespace","name":NAMESPACE,"description":"Local harn tools","tools":functions}])
-            } else {
-                json!(functions)
-            };
+            let mut tools = Value::Array(functions);
+            if self.plan() {
+                let mut namespace =
+                    json!({"type":"namespace","name":NAMESPACE,"description":"Local harn tools"});
+                namespace["tools"] = tools;
+                tools = Value::Array(vec![namespace]);
+            }
+            body["tools"] = tools;
         }
         body
     }
@@ -155,11 +171,17 @@ impl OpenAiResponses {
         let payload = self.payload(req).to_string();
         let send = |token: Option<&str>| {
             let auth = token.map(|t| format!("Bearer {t}"));
-            let headers: Vec<_> = auth
+            let mut headers: Vec<_> = auth
                 .as_deref()
                 .map(|s| ("authorization", s))
                 .into_iter()
                 .collect();
+            if self.plan() {
+                let id = req.cache_key(&self.fallback_key);
+                headers.push(("session-id", id));
+                headers.push(("thread-id", id));
+                headers.push(("x-client-request-id", id));
+            }
             http_post(agent, &url, &headers, &payload)
         };
         let body = match &self.auth {
@@ -298,7 +320,7 @@ impl Item {
         }
     }
 
-    fn blocks(self) -> Vec<Block> {
+    fn blocks(self, replay: &mut Replay) -> Vec<Block> {
         let mut blocks = Vec::new();
         if !self.thinking.is_empty() || self.opaque.is_some() {
             blocks.push(Block::Thinking {
@@ -312,9 +334,9 @@ impl Item {
         }
         if !self.id.is_empty() {
             blocks.push(Block::ToolCall {
+                arguments: replay.parse_arguments(&self.id, self.args),
                 id: self.id,
                 name: self.name,
-                arguments: serde_json::from_str(&self.args).unwrap_or(Value::String(self.args)),
             });
         }
         blocks
@@ -334,159 +356,155 @@ impl Provider for OpenAiResponses {
         on: &mut dyn FnMut(&Event),
         cancel: &AtomicBool,
     ) -> Result<Message, ProviderError> {
-        with_http(
-            self.plan() && self.base_url.starts_with("http://127.0.0.1:"),
-            cancel,
-            |agent| {
-                let mut message = Message::assistant(&self.model);
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(finish(message, cancel, on));
+        self.http.run(cancel, |agent| {
+            let mut message = Message::assistant(&self.model);
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(finish(message, cancel, on));
+            }
+            let body = self.open(agent, cancel, req)?;
+            let mut sse = Sse::new(BufReader::new(body.into_reader()));
+            let mut items = BTreeMap::<u64, Item>::new();
+            while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
+                if frame.data == "[DONE]" {
+                    break;
                 }
-                let body = self.open(agent, cancel, req)?;
-                let mut sse = Sse::new(BufReader::new(body.into_reader()));
-                let mut items = BTreeMap::<u64, Item>::new();
-                while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
-                    if frame.data == "[DONE]" {
+                let v: Value = serde_json::from_str(&frame.data)
+                    .map_err(|_| ProviderError::new("invalid Responses stream JSON"))?;
+                let kind = v["type"].as_str().or(frame.event.as_deref()).unwrap_or("");
+                let index = super::item_index(v["output_index"].as_u64().unwrap_or(0))?;
+                match kind {
+                    "response.output_item.added" | "response.output_item.done" => {
+                        let item = items.entry(index).or_default();
+                        item.update(&v["item"], on);
+                        if kind == "response.output_item.done"
+                            && v["item"].get("status").is_none()
+                            && item.status.as_deref() == Some("in_progress")
+                        {
+                            item.status = Some("completed".into());
+                        }
+                    }
+                    "response.output_text.delta"
+                    | "response.refusal.delta"
+                    | "response.reasoning_summary_text.delta"
+                    | "response.function_call_arguments.delta" => {
+                        if let Some(delta) = v["delta"].as_str() {
+                            let item = items.entry(index).or_default();
+                            match kind {
+                                "response.output_text.delta" | "response.refusal.delta" => {
+                                    item.text.push_str(delta);
+                                    on(&Event::TextDelta(delta.into()));
+                                }
+                                "response.reasoning_summary_text.delta" => {
+                                    item.thinking.push_str(delta);
+                                    on(&Event::ThinkingDelta(delta.into()));
+                                }
+                                _ => {
+                                    item.args.push_str(delta);
+                                    on(&Event::ToolCallDelta {
+                                        id: item.id.clone(),
+                                        partial_json: delta.into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    "response.completed" | "response.incomplete" => {
+                        let response = &v["response"];
+                        if let Some(output) = response["output"].as_array() {
+                            for (i, item) in output.iter().enumerate() {
+                                items
+                                    .entry(super::item_index(i as u64)?)
+                                    .or_default()
+                                    .update(item, on);
+                            }
+                        }
+                        if kind == "response.completed"
+                            && items.values().any(|i| {
+                                !i.id.is_empty()
+                                    && i.status.as_deref().is_some_and(|s| s != "completed")
+                            })
+                        {
+                            return Err(ProviderError::new("incomplete Responses tool call"));
+                        }
+                        let u = &response["usage"];
+                        if u.is_object() {
+                            let cache = u["input_tokens_details"]["cached_tokens"]
+                                .as_u64()
+                                .unwrap_or(0);
+                            let write = u["input_tokens_details"]["cache_write_tokens"]
+                                .as_u64()
+                                .unwrap_or(0);
+                            message.usage = Some(Usage {
+                                input: u["input_tokens"]
+                                    .as_u64()
+                                    .unwrap_or(0)
+                                    .saturating_sub(cache)
+                                    .saturating_sub(write),
+                                output: u["output_tokens"].as_u64().unwrap_or(0),
+                                cache_read: cache,
+                                cache_write: write,
+                            });
+                        }
+                        message.stop_reason = Some(if kind == "response.incomplete" {
+                            match response["incomplete_details"]["reason"].as_str() {
+                                Some("max_output_tokens") => StopReason::Length,
+                                other => {
+                                    return Err(ProviderError::new(format!(
+                                        "Responses incomplete: {}",
+                                        other.unwrap_or("unspecified reason")
+                                    )));
+                                }
+                            }
+                        } else if items.values().any(|i| !i.id.is_empty()) {
+                            StopReason::ToolUse
+                        } else {
+                            StopReason::Stop
+                        });
                         break;
                     }
-                    let v: Value = serde_json::from_str(&frame.data)
-                        .map_err(|_| ProviderError::new("invalid Responses stream JSON"))?;
-                    let kind = v["type"].as_str().or(frame.event.as_deref()).unwrap_or("");
-                    let index = super::item_index(v["output_index"].as_u64().unwrap_or(0))?;
-                    match kind {
-                        "response.output_item.added" | "response.output_item.done" => {
-                            let item = items.entry(index).or_default();
-                            item.update(&v["item"], on);
-                            if kind == "response.output_item.done"
-                                && v["item"].get("status").is_none()
-                                && item.status.as_deref() == Some("in_progress")
-                            {
-                                item.status = Some("completed".into());
-                            }
+                    "response.failed" | "error" => {
+                        let err = if kind == "response.failed" {
+                            &v["response"]["error"]
+                        } else if v["error"].is_object() {
+                            &v["error"]
+                        } else {
+                            &v
+                        };
+                        let mut error = ProviderError::stream_error(err);
+                        if self.plan() {
+                            apply_plan_error(&mut error, err);
                         }
-                        "response.output_text.delta"
-                        | "response.refusal.delta"
-                        | "response.reasoning_summary_text.delta"
-                        | "response.function_call_arguments.delta" => {
-                            if let Some(delta) = v["delta"].as_str() {
-                                let item = items.entry(index).or_default();
-                                match kind {
-                                    "response.output_text.delta" | "response.refusal.delta" => {
-                                        item.text.push_str(delta);
-                                        on(&Event::TextDelta(delta.into()));
-                                    }
-                                    "response.reasoning_summary_text.delta" => {
-                                        item.thinking.push_str(delta);
-                                        on(&Event::ThinkingDelta(delta.into()));
-                                    }
-                                    _ => {
-                                        item.args.push_str(delta);
-                                        on(&Event::ToolCallDelta {
-                                            id: item.id.clone(),
-                                            partial_json: delta.into(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        "response.completed" | "response.incomplete" => {
-                            let response = &v["response"];
-                            if let Some(output) = response["output"].as_array() {
-                                for (i, item) in output.iter().enumerate() {
-                                    items
-                                        .entry(super::item_index(i as u64)?)
-                                        .or_default()
-                                        .update(item, on);
-                                }
-                            }
-                            if kind == "response.completed"
-                                && items.values().any(|i| {
-                                    !i.id.is_empty()
-                                        && i.status.as_deref().is_some_and(|s| s != "completed")
-                                })
-                            {
-                                return Err(ProviderError::new("incomplete Responses tool call"));
-                            }
-                            let u = &response["usage"];
-                            if u.is_object() {
-                                let cache = u["input_tokens_details"]["cached_tokens"]
-                                    .as_u64()
-                                    .unwrap_or(0);
-                                let write = u["input_tokens_details"]["cache_write_tokens"]
-                                    .as_u64()
-                                    .unwrap_or(0);
-                                message.usage = Some(Usage {
-                                    input: u["input_tokens"]
-                                        .as_u64()
-                                        .unwrap_or(0)
-                                        .saturating_sub(cache)
-                                        .saturating_sub(write),
-                                    output: u["output_tokens"].as_u64().unwrap_or(0),
-                                    cache_read: cache,
-                                    cache_write: write,
-                                });
-                            }
-                            message.stop_reason = Some(if kind == "response.incomplete" {
-                                match response["incomplete_details"]["reason"].as_str() {
-                                    Some("max_output_tokens") => StopReason::Length,
-                                    other => {
-                                        return Err(ProviderError::new(format!(
-                                            "Responses incomplete: {}",
-                                            other.unwrap_or("unspecified reason")
-                                        )));
-                                    }
-                                }
-                            } else if items.values().any(|i| !i.id.is_empty()) {
-                                StopReason::ToolUse
-                            } else {
-                                StopReason::Stop
-                            });
-                            break;
-                        }
-                        "response.failed" | "error" => {
-                            let err = if kind == "response.failed" {
-                                &v["response"]["error"]
-                            } else if v["error"].is_object() {
-                                &v["error"]
-                            } else {
-                                &v
-                            };
-                            let mut error = ProviderError::stream_error(err);
-                            if self.plan() {
-                                apply_plan_error(&mut error, err);
-                            }
-                            return Err(error);
-                        }
-                        _ => {}
+                        return Err(error);
                     }
+                    _ => {}
                 }
-                if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
-                    return Err(ProviderError::io(std::io::Error::from(
-                        std::io::ErrorKind::UnexpectedEof,
-                    )));
+            }
+            if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
+                return Err(ProviderError::io(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let mut replay = Replay {
+                api: "openai-responses".into(),
+                ..Default::default()
+            };
+            for mut item in items.into_values() {
+                if let Some(ns) = item.namespace.take() {
+                    replay.namespaces.insert(item.id.clone(), ns);
                 }
-                let mut replay = Replay {
-                    api: "openai-responses".into(),
-                    ..Default::default()
-                };
-                for mut item in items.into_values() {
-                    if let Some(ns) = item.namespace.take() {
-                        replay.namespaces.insert(item.id.clone(), ns);
+                let phase = item.phase.take();
+                for block in item.blocks(&mut replay) {
+                    if matches!(block, Block::Text { .. })
+                        && let Some(phase) = &phase
+                    {
+                        replay.phases.insert(message.content.len(), phase.clone());
                     }
-                    let phase = item.phase.take();
-                    for block in item.blocks() {
-                        if matches!(block, Block::Text { .. })
-                            && let Some(phase) = &phase
-                        {
-                            replay.phases.insert(message.content.len(), phase.clone());
-                        }
-                        message.content.push(block);
-                    }
+                    message.content.push(block);
                 }
-                message.replay = Some(replay);
-                Ok(finish(message, cancel, on))
-            },
-        )
+            }
+            message.replay = Some(replay);
+            Ok(finish(message, cancel, on))
+        })
     }
 }
 
