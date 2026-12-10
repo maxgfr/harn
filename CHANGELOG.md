@@ -1,0 +1,25 @@
+# 1.0.0 (2026-12-10)
+
+
+### Bug Fixes
+
+* address the independent security and correctness audit ([4a2ac6f](https://github.com/maxgfr/harn/commit/4a2ac6f37de59d660f4fa8d8c478132bc26da3bd))
+* harden cancellation, timeouts, permissions and session recovery ([5d03c61](https://github.com/maxgfr/harn/commit/5d03c61efc6d935f8c4ecb9c01e0b87a98885c62))
+* reload ChatGPT replay phases from saved sessions ([7ace6b1](https://github.com/maxgfr/harn/commit/7ace6b1edfc5f0d04d84cbccb6d93ee822e1b552))
+
+
+### Features
+
+* add --reasoning effort control across providers ([58e6696](https://github.com/maxgfr/harn/commit/58e66960381a550f4229cb73a5056c020d817e30))
+* add agent loop, API-key providers and the four core tools ([e082fe7](https://github.com/maxgfr/harn/commit/e082fe7f5198c77510e13ec72bce829aaf8bb0fa))
+* add an optional workspace sandbox and harden local-model and truncation handling ([ecd3614](https://github.com/maxgfr/harn/commit/ecd36143f8b71c1c5d07737da3ce0c521592e733))
+* add ChatGPT sign-in, Responses API and Claude Code delegation ([b6d56ee](https://github.com/maxgfr/harn/commit/b6d56ee6ab19bf7f3a9820d624fd03c30dc5990f))
+* add Claude Code and Codex compatible hooks with project trust ([6a6b189](https://github.com/maxgfr/harn/commit/6a6b18914b52fc24912b94096679c873dffd65e2))
+* add permission rules, approvals, custom prompts and slash commands ([ac365ea](https://github.com/maxgfr/harn/commit/ac365eaf94edead9860cbf01307ccc4d1431b905))
+* add prompt history and a line editor to the REPL ([b36bc7d](https://github.com/maxgfr/harn/commit/b36bc7dba27ca96bca14e984d627b35f7bde9dec))
+* add sessions, REPL, JSON output and doctor ([20739bf](https://github.com/maxgfr/harn/commit/20739bf71d0c937c7a1791748ac06e9be5050847))
+
+
+### Performance Improvements
+
+* reuse the prompt cache across turns and run read batches in parallel ([c571c2c](https://github.com/maxgfr/harn/commit/c571c2cff7fd3b38c318e1e723607f6baf8836b6))
