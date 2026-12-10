@@ -172,10 +172,11 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
                 eprintln!("removed {}", harn::terminal::stderr(&path));
             }
             eprintln!("Restored files from before the last turn");
-            app.note = Some(
-                "[harn] The user ran /undo: harn restored the files changed in the previous turn."
-                    .into(),
-            );
+            if let Some(agent) = &mut app.agent {
+                agent.note(
+                    "The user ran /undo: harn restored the files changed in the previous turn.",
+                )?;
+            }
         }
         "/compact" => {
             *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;

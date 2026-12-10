@@ -196,7 +196,6 @@ struct App {
     user_hooks_only: bool,
     interactive: bool,
     undo: Option<undo::Snapshot>,
-    note: Option<String>,
 }
 
 /// A transcript's runtime mode. Conversations from before mode records used tools.
@@ -438,14 +437,6 @@ impl App {
                 self.warned_claude_freehand = true;
             }
         }
-        let noted;
-        let text = match self.note.take().filter(|_| !compact) {
-            Some(note) => {
-                noted = format!("{note}\n\n{text}");
-                &noted
-            }
-            None => text,
-        };
         if self.interactive && !compact {
             self.undo = undo::snapshot(&self.opts.cwd);
         }
@@ -723,7 +714,6 @@ pub fn run() -> Result<ExitCode> {
         agent: None,
         signals,
         undo: None,
-        note: None,
     };
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;

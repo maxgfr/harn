@@ -385,6 +385,11 @@ impl Agent {
         append_user(&mut self.messages, &self.session, text).map_err(storage_error)
     }
 
+    /// Add a harn note for the model to read with the next prompt.
+    pub fn note(&mut self, text: &str) -> Result<(), ProviderError> {
+        self.append_user(format!("[harn] {text}"))
+    }
+
     pub fn prompt(
         &mut self,
         text: impl Into<String>,
