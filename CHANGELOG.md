@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/maxgfr/harn/compare/v1.0.0...v1.0.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* build Linux release binaries against glibc 2.35 ([97dcf0d](https://github.com/maxgfr/harn/commit/97dcf0d0fe8e7ec96b2e1681f313e85eb8217570))
+
 # 1.0.0 (2026-12-10)
 
 
