@@ -44,7 +44,7 @@ jobs:
             echo "Expected a v<major>.<minor>.<patch> tag" >&2
             exit 1
           fi
-          [[ $PREPARED_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $PREPARED_SHA =~ ^[0-9a-f]{40}$ ]] || exit 1
           test "$(git rev-parse HEAD)" = "$PREPARED_SHA"
           git merge-base --is-ancestor HEAD origin/main
           test "$(git log -1 --format=%s)" = "chore(release): ${RELEASE_TAG#v} [skip ci]"
