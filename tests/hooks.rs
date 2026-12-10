@@ -40,8 +40,12 @@ impl Project {
             .ok()
             .map(|b| serde_json::from_slice(&b).unwrap())
             .unwrap_or_else(|| json!({}));
+        let before = config.clone();
         config["providers"]["fixture"] = json!({"api":"openai-chat","base_url":url});
-        self.file(&file, &config);
+        // Rewriting an unchanged config would race with already spawned processes reading it.
+        if config != before || !file.exists() {
+            self.file(&file, &config);
+        }
         let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
         c.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
