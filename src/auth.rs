@@ -378,10 +378,13 @@ impl ChatGptSession {
                         Ok(())
                     });
                     if let Err(e) = verified {
-                        // The server already spent the old refresh token. Keep its
-                        // replacement, but not the unverified access token.
-                        if let Some(refresh) =
-                            token["refresh_token"].as_str().filter(|s| !s.is_empty())
+                        // The server already spent the old refresh token. When only the
+                        // signing keys were unreachable, keep its replacement but not the
+                        // unverified access token. A token that fails verification changes nothing.
+                        let unreachable = e.to_string().contains(oidc::KEYS_UNAVAILABLE);
+                        if let Some(refresh) = token["refresh_token"]
+                            .as_str()
+                            .filter(|s| unreachable && !s.is_empty())
                         {
                             account.refresh_token = refresh.into();
                             account.access_token.clear();

@@ -59,7 +59,12 @@ impl Options {
         json: bool,
         mut out: impl Write + AsFd,
     ) -> Result<()> {
-        let width = terminal_width(&out);
+        // Fit rows to a terminal; keep full rows for pipes such as grep.
+        let width = if std::io::IsTerminal::is_terminal(&out.as_fd()) {
+            terminal_width(&out)
+        } else {
+            usize::MAX
+        };
         let entries = history.entries()?;
         let recent: Vec<_> = entries
             .iter()

@@ -48,15 +48,18 @@ fn controlling_terminal() -> Result<std::fs::File> {
     Ok(tty)
 }
 fn confirm(tty: std::fs::File, question: &str) -> Result<bool> {
-    let mut tty = BufReader::new(tty);
-    write!(tty.get_mut(), "{question} [y/N] ")?;
-    tty.get_mut().flush()?;
-    let mut answer = String::new();
-    tty.read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    // A trust review can start inside a turn, while Esc is being watched.
+    super::editor::line_mode(|| {
+        let mut tty = BufReader::new(tty);
+        write!(tty.get_mut(), "{question} [y/N] ")?;
+        tty.get_mut().flush()?;
+        let mut answer = String::new();
+        tty.read_line(&mut answer)?;
+        Ok(matches!(
+            answer.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
+    })
 }
 
 fn review(config: &Config, root: &Path, yes: bool) -> Result<bool> {

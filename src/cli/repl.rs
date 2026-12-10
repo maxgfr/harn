@@ -164,17 +164,21 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             io::stderr().lock(),
         )?,
         "/undo" => {
-            let snap = app
+            let undo = app
                 .undo
-                .take()
+                .as_ref()
                 .ok_or("nothing to undo (needs a git repository)")?;
-            for path in super::undo::restore(&snap)? {
+            if undo.is_empty() {
+                return Err("the last turn changed no files".into());
+            }
+            for path in undo.apply()? {
                 eprintln!("removed {}", harn::terminal::stderr(&path));
             }
-            eprintln!("Restored files from before the last turn");
+            app.undo = None;
+            eprintln!("Restored files changed by the last turn");
             if let Some(agent) = &mut app.agent {
                 agent.note(
-                    "The user ran /undo: harn restored the files changed in the previous turn.",
+                    "The user ran /undo: harn reverted the file changes of the previous turn.",
                 )?;
             }
         }

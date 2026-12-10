@@ -131,7 +131,7 @@ A resumed session uses its original working directory, model and mode unless you
 | `/export [PATH]` | Write the active conversation as Markdown, without reasoning. The default `harn-ID.md` is never overwritten; an explicit PATH is replaced. After compaction or a context edit the export shows the active history; the JSONL transcript keeps the original record. |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
-| `/undo` | In a Git repository, restore the files the last turn changed and remove the files it created, then tell the model on the next prompt. |
+| `/undo` | In a Git repository, revert the files the last turn changed or created, then tell the model on the next prompt. Other files, including your own later changes, stay as they are. |
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
@@ -542,7 +542,7 @@ Weighting each cache read at one tenth of an uncached token, freehand used 27% l
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - No native MCP support.
 - Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
-- `/undo` needs a Git repository and reverts only the last turn. It restores files (ignored files excepted) and removes files the turn created, but it does not revert commits, the index or effects outside the repository.
+- `/undo` needs a Git repository and reverts only the last turn. It compares snapshots taken before and after the turn, restores the files the turn changed and removes the files it created. Ignored files, commits, the index and effects outside the repository are not reverted. A file you also edited after the turn returns to its state before the turn.
 - Images attach from `@path` in a prompt (png, jpeg, gif or webp, up to 3.75 MiB) on native routes. With `claude-code/...`, Claude Code reads the path itself.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.
 - Windows is not supported. macOS and Linux only.

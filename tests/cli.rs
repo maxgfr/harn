@@ -211,12 +211,14 @@ fn history_lists_filters_limits_and_clears_across_directories() {
     let other = cwd.join("other");
     fs::create_dir(&other).unwrap();
     let path = cwd.join("history.jsonl");
+    // Piped rows keep their full text instead of a terminal width.
+    let long = &format!(" {}", "x".repeat(100));
     let entries: Vec<_> = (0..26)
         .map(|i| {
             json!({
                 "ts": 3600+i, "cwd": if i==24 { &other } else { &cwd },
                 "session": if i==25 { None } else { Some("abc12345") },
-                "model":"fixture/test", "text":format!("prompt {i}\nsearch {}",i%2)
+                "model":"fixture/test", "text":format!("prompt {i}{}\nsearch {}",if i==25 { long } else { "" },i%2)
             })
         })
         .collect();
@@ -269,7 +271,7 @@ fn history_lists_filters_limits_and_clears_across_directories() {
         view.lines().collect::<Vec<_>>(),
         [
             "01:00  abc12345  prompt 23",
-            "01:00  -  prompt 25",
+            format!("01:00  -  prompt 25{long}").as_str(),
             "resume with: harn -r <session>"
         ]
     );

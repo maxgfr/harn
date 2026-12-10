@@ -195,7 +195,7 @@ struct App {
     hook_notes: Vec<String>,
     user_hooks_only: bool,
     interactive: bool,
-    undo: Option<undo::Snapshot>,
+    undo: Option<undo::Undo>,
 }
 
 /// A transcript's runtime mode. Conversations from before mode records used tools.
@@ -437,9 +437,9 @@ impl App {
                 self.warned_claude_freehand = true;
             }
         }
-        if self.interactive && !compact {
-            self.undo = undo::snapshot(&self.opts.cwd);
-        }
+        let before = (self.interactive && !compact)
+            .then(|| undo::snapshot(&self.opts.cwd))
+            .flatten();
         let json = self.opts.json;
         let quiet = self.opts.quiet;
         let signals = self.signals.clone();
@@ -472,6 +472,9 @@ impl App {
         output.finish(agent, result.is_err() || cancelled)?;
         if agent.meter.prices.take_failure() {
             output::status(output::PRICE_NOTE)?;
+        }
+        if let Some(before) = before {
+            self.undo = undo::finish(before);
         }
         Ok(if cancelled && !json {
             ExitCode::from(130)

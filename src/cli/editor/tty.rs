@@ -20,6 +20,8 @@ use std::{
 
 /// Line settings to restore while a running turn watches the keyboard.
 static WATCHING: Mutex<Option<Termios>> = Mutex::new(None);
+/// Set while a prompt waits for the keyboard; the watcher yields instead of relocking.
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 fn ready(fd: &impl AsFd, millis: u16) -> bool {
     let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
@@ -28,17 +30,22 @@ fn ready(fd: &impl AsFd, millis: u16) -> bool {
 
 /// Give the terminal back to line input, for an approval prompt during a turn.
 pub(in crate::cli) fn line_mode<T>(f: impl FnOnce() -> T) -> T {
+    PAUSED.store(true, Ordering::SeqCst);
     let watching = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(saved) = watching.as_ref() else {
-        drop(watching);
-        return f();
+    let result = match watching.as_ref() {
+        None => f(),
+        Some(saved) => {
+            let keys = tcgetattr(io::stdin());
+            let _ = tcsetattr(io::stdin(), TCSANOW, saved);
+            let result = f();
+            if let Ok(keys) = keys {
+                let _ = tcsetattr(io::stdin(), TCSANOW, &keys);
+            }
+            result
+        }
     };
-    let keys = tcgetattr(io::stdin());
-    let _ = tcsetattr(io::stdin(), TCSANOW, saved);
-    let result = f();
-    if let Ok(keys) = keys {
-        let _ = tcsetattr(io::stdin(), TCSANOW, &keys);
-    }
+    drop(watching);
+    PAUSED.store(false, Ordering::SeqCst);
     result
 }
 
@@ -103,6 +110,10 @@ impl Tty {
                 let mut typed = Vec::new();
                 let mut buf = [0; 1024];
                 while !stop.load(Ordering::Acquire) {
+                    if PAUSED.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        continue;
+                    }
                     let _held = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
                     if !ready(&stdin, 50) {
                         continue;

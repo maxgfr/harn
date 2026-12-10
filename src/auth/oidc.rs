@@ -50,16 +50,17 @@ fn cached_key(path: &Path, issuer: &str, kid: &str, timestamp: u64) -> Option<Va
     select(&cache["jwks"], kid)
 }
 
+/// A transport failure, as opposed to a token that failed verification.
+pub(super) const KEYS_UNAVAILABLE: &str = "could not retrieve OpenID signing keys";
+
 fn key(agent: &ureq::Agent, store: &Store, kid: &str) -> Result<Value> {
     let path = store.root.join("oidc-keys.json");
     let base = transport::auth_base();
     if let Some(key) = cached_key(&path, &base, kid, now()) {
         return Ok(key);
     }
-    let get = |url: &str| {
-        transport::get_with(agent, url, None)
-            .map_err(|_| error("could not retrieve OpenID signing keys"))
-    };
+    let get =
+        |url: &str| transport::get_with(agent, url, None).map_err(|_| error(KEYS_UNAVAILABLE));
     let discovery = get(&format!("{base}/.well-known/openid-configuration"))?;
     let uri = discovery["jwks_uri"]
         .as_str()
