@@ -1,0 +1,10 @@
+__pycache__/
+*.lock
+.selftest.*/
+runs*/
+overhead-runs/
+pi/
+results.jsonl
+overhead-fresh.jsonl
+REPORT.md
+footprint.md

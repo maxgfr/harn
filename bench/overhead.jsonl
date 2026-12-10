@@ -1,0 +1,5 @@
+{"config": "harn-sol", "first_turn_input_tokens": 1600, "wall_s": 4.11, "exit_code": 0, "timed_out": false}
+{"config": "harn-claude", "first_turn_input_tokens": 17589, "wall_s": 1.461, "exit_code": 0, "timed_out": false}
+{"config": "harn-local", "first_turn_input_tokens": 1867, "wall_s": 1.124, "exit_code": 0, "timed_out": false}
+{"config": "codex-sol", "first_turn_input_tokens": 16164, "wall_s": 4.19, "exit_code": 0, "timed_out": false}
+{"config": "claude-sonnet", "first_turn_input_tokens": 17593, "wall_s": 1.175, "exit_code": 0, "timed_out": false}

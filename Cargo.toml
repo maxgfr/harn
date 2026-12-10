@@ -9,7 +9,7 @@ repository = "https://github.com/maxgfr/harn"
 readme = "README.md"
 keywords = ["agent", "llm", "coding-agent", "cli", "harness"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**", "/tests/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
+include = ["/src/**", "/tests/**", "/examples/library.rs", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [lib]
 path = "src/lib.rs"

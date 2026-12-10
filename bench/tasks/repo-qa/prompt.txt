@@ -1,0 +1,1 @@
+Which constant controls the maximum number of HTTP retries, in which file is it defined, and what is its value? Answer in one line.

@@ -1,0 +1,1 @@
+Implement parse_duration in durations.py according to its docstring. Keep the existing function signature, return integer seconds, and reject malformed input consistently with ValueError. Use only the Python standard library.

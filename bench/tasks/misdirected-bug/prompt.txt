@@ -1,0 +1,1 @@
+Our shipment summary started rejecting valid manifests after we added support for metric weights. Reproduce the failure with python3 -m unittest discover, fix the underlying bug, and preserve the existing APIs and report format. Other dispatch calculations must continue to use the same weight conventions.

@@ -24,6 +24,8 @@ Modules:
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
 - `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 
+The static website lives in `site/` and deploys through GitHub Pages. `BENCHMARKS.md` explains the measured results. The reproducible fixtures, checkers, runner and published data live in `bench/`. Both directories are outside the crate package.
+
 ## Invariants
 
 1. Keep the dependency set tiny; prefer the standard library.
@@ -38,7 +40,7 @@ Modules:
 ## Changing behavior
 
 - Add regression tests for user-facing behavior changes.
-- Keep the CLI help and README synchronized.
+- Keep CLI help, README and the website synchronized when behavior changes. Derive benchmark claims from the published results and update BENCHMARKS.md, the README and the website together.
 - Keep the library and binary in a single crate.
 
 ## Required gates

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>harn — a coding agent for your terminal</title>
+  <meta name="description" content="One Rust binary, four tools and a model of your choice. Run harn with API keys, a local model, your ChatGPT plan or the official Claude CLI.">
+  <link rel="canonical" href="https://maxgfr.github.io/harn/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://maxgfr.github.io/harn/">
+  <meta property="og:title" content="harn — a coding agent for your terminal">
+  <meta property="og:description" content="Read, write, edit and run shell commands with a local model, an API key or your existing plan. Explore the tools and measured results.">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="harn — a coding agent for your terminal">
+  <meta name="twitter:description" content="A small Rust CLI with four tools, readable sessions and a choice of model providers.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast">
+  <nav class="wrap" aria-label="Main navigation">
+    <a class="brand" href="#main" aria-label="harn home"><span class="mark" aria-hidden="true"></span>harn</a>
+    <div class="navlinks"><a href="#how">Tools</a><a href="#benchmarks">Benchmarks</a><a href="#faq">FAQ</a><a class="source" href="https://github.com/maxgfr/harn">GitHub</a></div>
+  </nav>
+</header>
+<main id="main">
+  <div class="wrap hero">
+    <div class="intro">
+      <h1>harn<span class="cursor" aria-hidden="true"></span></h1>
+      <p class="tagline">A coding agent for your terminal.</p>
+      <p class="hero-result"><strong>Same pass rate, far less context:</strong> on 10 scored repository tasks (30 runs each) harn and Codex CLI both passed 30/30 with gpt-6.2-sol; harn sent 4.3x fewer input tokens (0.59M vs 2.54M), about 22% fewer cache-weighted input units. <a href="https://github.com/maxgfr/harn/blob/main/BENCHMARKS.md">Benchmarks</a></p>
+      <p class="lede">One Rust binary reads your project, edits files and runs commands. Bring an API key, use your plan or keep the model on your machine.</p>
+      <div class="install"><code id="install">brew install maxgfr/tap/harn</code><button id="copy" type="button" aria-describedby="install" hidden>Copy</button></div>
+      <p class="sr" role="status" id="feedback"></p>
+      <details class="install-options">
+        <summary>Other install options</summary>
+        <p><a href="https://github.com/maxgfr/harn/releases">Download a prebuilt binary</a> for macOS or Linux.</p>
+        <p>Or install from source with Cargo.</p>
+        <p><code>cargo install --git https://github.com/maxgfr/harn --locked</code></p>
+      </details>
+      <p class="links"><a href="https://github.com/maxgfr/harn#quick-start">Read the quick start</a><a href="https://github.com/maxgfr/harn">View source</a></p>
+    </div>
+    <figure class="terminal">
+      <figcaption><span class="prompt-icon" aria-hidden="true">❯_</span> Terminal <span class="term-route">chatgpt/gpt-6.2-sol</span></figcaption>
+      <div class="terminal-body">
+        <p class="cmd"><b aria-hidden="true">$</b> harn -m chatgpt/gpt-6.2-sol --reasoning high --no-session <span>"Read a.txt and reply with its content only."</span></p>
+        <p class="meter-line">turn 1 · ctx 1.6k · in 1.6k (cache 0) · out 18 · plan</p>
+        <div class="tool-trace"><p>● read a.txt</p></div>
+        <p class="reply">hello harn</p>
+        <p class="meter-line">turn 2 · ctx 1.6k · in 1.6k (cache 1.3k) · out 7 · plan</p>
+      </div>
+    </figure>
+  </div>
+  <div class="measure-band"><dl class="wrap measures">
+    <div><dt>Release binary</dt><dd>4.05 <small>MiB</small></dd></div>
+    <div><dt>Median startup</dt><dd>4.3 <small>ms</small></dd></div>
+    <div><dt>Peak startup RSS</dt><dd>6.05 <small>MiB</small></dd></div>
+    <div class="measure-source"><dt>macOS · Apple Silicon</dt><dd><a href="#benchmarks">See measurements</a></dd></div>
+  </dl></div>
+
+  <section class="wrap chapter" id="how">
+    <div class="chapter-head"><h2>How it works</h2><p>The model sees a short prompt, your project instructions and four tool definitions. harn streams its reply and executes the calls it requests.</p></div>
+    <ol class="loop" aria-label="Native agent loop">
+      <li><span>Prompt</span><small>Task + context</small></li>
+      <li><span>Model</span><small>Text or tool call</small></li>
+      <li><span>Tools</span><small>Execute in the workspace</small></li>
+      <li><span>Result</span><small>Return to the model</small></li>
+    </ol>
+    <dl class="tools">
+      <div><dt>read</dt><dd>Inspect numbered lines from a file.</dd></div>
+      <div><dt>write</dt><dd>Create a file or replace its contents.</dd></div>
+      <div><dt>edit</dt><dd>Replace a unique span and preserve surrounding bytes.</dd></div>
+      <div><dt>bash</dt><dd>Run a shell command and capture its output.</dd></div>
+    </dl>
+    <p class="prose">Native read-only batches can run in parallel and return in call order. Tool hooks or permission rules make calls sequential. Stable request prefixes and conversation cache keys let compatible providers reuse prompt tokens across turns.</p>
+    <a href="https://github.com/maxgfr/harn#how-it-works">Read about the loop and JSON events</a>
+  </section>
+
+  <section class="wrap chapter split" id="plans">
+    <div><h2>Use your plans</h2><p>Choose a route with <code>-m</code>. In a session, <code>/model</code> switches routes and keeps the conversation.</p></div>
+    <dl class="routes">
+      <div><dt>ChatGPT</dt><dd><code>harn login chatgpt</code><p>Sign in through OpenAI’s documented flow for open-source apps. Usage counts against your plan. Run <code>harn models chatgpt</code> for your available models. <a href="https://developers.openai.com/siwc/token-sharing-open-source">OpenAI sign-in documentation</a></p></dd></div>
+      <div><dt>Claude Pro or Max</dt><dd><code>harn -m claude-code/sonnet</code><p>Sign in to the official Claude CLI. Anthropic reserves subscription sign-in for its own applications. harn launches the unmodified CLI, which owns credentials, tools and hooks. <a href="https://code.claude.com/docs/en/legal-and-compliance">Anthropic’s terms</a></p></dd></div>
+      <div><dt>API keys</dt><dd><code>harn -m openai/gpt-6.2-sol</code><p>Use OpenAI, Anthropic, OpenRouter or a compatible custom endpoint. The provider bills the key you configure.</p></dd></div>
+      <div><dt>Local models</dt><dd><code>harn -m ollama/qwen3</code><p>Run a tool-capable model in Ollama or LM Studio. With model weights on disk and a local endpoint, inference can stay offline.</p></dd></div>
+    </dl>
+  </section>
+
+  <section class="bench-section" id="benchmarks"><div class="wrap">
+    <div class="chapter-head"><h2>Benchmarks</h2><p><strong>Same pass rate, far less context:</strong> on 10 scored repository tasks (30 runs each) harn and Codex CLI both passed 30/30 with gpt-6.2-sol; harn sent 4.3x fewer input tokens (0.59M vs 2.54M), about 22% fewer cache-weighted input units. <a href="https://github.com/maxgfr/harn/blob/main/BENCHMARKS.md">Benchmarks</a></p></div>
+    <p class="prose">Measured on an Apple Silicon Mac on December 9, 2026. Each CLI ran <code>--version</code> three times to warm up, then 20 times for measurement.</p>
+    <div class="charts">
+      <figure class="chart"><figcaption>Installed size <small>MiB</small></figcaption>
+        <ul>
+          <li><span>harn</span><b>4.05</b><meter aria-hidden="true" min="0" max="387.30" value="4.05">4.05 MiB</meter></li>
+          <li><span>Codex CLI</span><b>387.30</b><meter aria-hidden="true" min="0" max="387.30" value="387.30">387.30 MiB</meter></li>
+          <li><span>Claude Code</span><b>295.29</b><meter aria-hidden="true" min="0" max="387.30" value="295.29">295.29 MiB</meter></li>
+          <li><span>OpenCode</span><b>226.08</b><meter aria-hidden="true" min="0" max="387.30" value="226.08">226.08 MiB</meter></li>
+          <li><span>Pi</span><b>119.71</b><meter aria-hidden="true" min="0" max="387.30" value="119.71">119.71 MiB</meter></li>
+        </ul>
+      </figure>
+      <figure class="chart"><figcaption>Median startup <small>ms</small></figcaption>
+        <ul>
+          <li><span>harn</span><b>4.3</b><meter aria-hidden="true" min="0" max="110.4" value="4.3">4.3 ms</meter></li>
+          <li><span>Codex CLI</span><b>10.5</b><meter aria-hidden="true" min="0" max="110.4" value="10.5">10.5 ms</meter></li>
+          <li><span>Claude Code</span><b>11.0</b><meter aria-hidden="true" min="0" max="110.4" value="11.0">11.0 ms</meter></li>
+          <li><span>OpenCode</span><b>38.1</b><meter aria-hidden="true" min="0" max="110.4" value="38.1">38.1 ms</meter></li>
+          <li><span>Pi</span><b>110.4</b><meter aria-hidden="true" min="0" max="110.4" value="110.4">110.4 ms</meter></li>
+        </ul>
+      </figure>
+      <figure class="chart"><figcaption>Peak startup RSS <small>MiB</small></figcaption>
+        <ul>
+          <li><span>harn</span><b>6.05</b><meter aria-hidden="true" min="0" max="119.25" value="6.05">6.05 MiB</meter></li>
+          <li><span>Codex CLI</span><b>18.08</b><meter aria-hidden="true" min="0" max="119.25" value="18.08">18.08 MiB</meter></li>
+          <li><span>Claude Code</span><b>24.56</b><meter aria-hidden="true" min="0" max="119.25" value="24.56">24.56 MiB</meter></li>
+          <li><span>OpenCode</span><b>85.77</b><meter aria-hidden="true" min="0" max="119.25" value="85.77">85.77 MiB</meter></li>
+          <li><span>Pi</span><b>119.25</b><meter aria-hidden="true" min="0" max="119.25" value="119.25">119.25 MiB</meter></li>
+        </ul>
+      </figure>
+    </div>
+    <p class="caption">Each chart has its own linear scale. Installed size includes bundled executables or npm dependencies. Startup RSS is the largest sample. Shared runtimes and model weights are excluded.</p>
+    <h3>Same tasks, three attempts each</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Route</th><th scope="col">Scored runs</th><th scope="col">Median time</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">harn · ChatGPT Sol</th><td>30/30</td><td>34.8 s</td></tr>
+        <tr><th scope="row">Codex CLI · Sol</th><td>30/30</td><td>32.4 s</td></tr>
+        <tr><th scope="row">harn · Claude Code</th><td>30/30</td><td>10.3 s</td></tr>
+        <tr><th scope="row">Claude Code · Sonnet</th><td>30/30</td><td>9.8 s</td></tr>
+      </tbody>
+    </table></div>
+    <p class="prose">Both Sol routes used high reasoning effort. Cache reads accounted for 50.2% of harn’s input and 93.0% of Codex CLI’s input. The weighted comparison counts a cache read at one tenth of an uncached token. Sonnet runs used a different model.</p>
+    <p class="prose">The one-prompt overhead probe used 1,600 input tokens with harn and 16,164 with Codex CLI. On the six baseline tasks, harn’s cache share rose from 11.2% to 39.8% after the cache fix.</p>
+    <p class="prose">All four routes passed the ten scored tasks. The configurations ran concurrently, so shared load may affect timing. The retry question had two valid interpretations and is shown separately in the full matrix. The timeout checker was corrected and its answers regraded.</p>
+    <a href="https://github.com/maxgfr/harn/blob/main/BENCHMARKS.md">Full report, raw results and reproduction commands</a>
+  </div></section>
+
+  <section class="wrap chapter split" id="verified">
+    <div><h2>Live verified</h2><p>33 checks passed on the test Mac. Open a group to see what the check observed.</p><a href="https://github.com/maxgfr/harn/blob/main/BENCHMARKS.md#live-verification">Read the verification table</a></div>
+    <div class="disclosures">
+      <details><summary>Setup and provider routes</summary>
+        <ul class="checks">
+          <li><b>PASS</b><div><code>doctor</code><p>exit 0</p></div></li>
+          <li><b>PASS</b><div><code>chatgpt-models</code><p>8 models</p></div></li>
+          <li><b>PASS</b><div><code>tools:chatgpt/gpt-6.2-sol</code><p>file written</p></div></li>
+          <li><b>PASS</b><div><code>tools:ollama/hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M</code><p>file written</p></div></li>
+          <li><b>PASS</b><div><code>tools:oll-anthropic/hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M</code><p>file written</p></div></li>
+          <li><b>PASS</b><div><code>tools:oll-responses/hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M</code><p>file written</p></div></li>
+          <li><b>PASS</b><div><code>tools:tiny</code><p>file written</p></div></li>
+          <li><b>PASS</b><div><code>json+reasoning</code><p>17 events</p></div></li>
+          <li><b>PASS</b><div><code>claude-code:edit</code><p>turn 1 · top-level in 79.1k (cache 70.3k) · out 447 · session ≈$0.05 api-equiv</p></div></li>
+        </ul>
+      </details>
+      <details><summary>Sessions and terminal input</summary>
+        <ul class="checks">
+          <li><b>PASS</b><div><code>continue:claude-code/sonnet</code><p>PELICAN-4172</p></div></li>
+          <li><b>PASS</b><div><code>continue:chatgpt/gpt-6.2-sol</code><p>PELICAN-4172</p></div></li>
+          <li><b>PASS</b><div><code>resume+sessions</code><p>session de567471</p></div></li>
+          <li><b>PASS</b><div><code>repl</code><p>name kept across /model and /compact, forgotten after /new</p></div></li>
+          <li><b>PASS</b><div><code>ctrl-c</code><p>exit 130 in 0.01s, no orphan, session repaired</p></div></li>
+          <li><b>PASS</b><div><code>stdin</code><p>piped</p></div></li>
+          <li><b>PASS</b><div><code>history</code><p>accepted prompts recorded; REPL up-arrow recall and Ctrl-R search over a pseudo-terminal</p></div></li>
+        </ul>
+      </details>
+      <details><summary>Errors, tools and project instructions</summary>
+        <ul class="checks">
+          <li><b>PASS</b><div><code>err:no-key</code><p>exit 1, explains setup</p></div></li>
+          <li><b>PASS</b><div><code>err:bad-chatgpt-model</code><p>Exit 1 with HTTP 400 for an unsupported model.</p></div></li>
+          <li><b>PASS</b><div><code>err:bad-claude-model</code><p>Exit 1 with a diagnostic about the selected model.</p></div></li>
+          <li><b>PASS</b><div><code>tools-restrict</code><p>only read exposed, no file created</p></div></li>
+          <li><b>PASS</b><div><code>agents-md</code><p>Answered in French as requested by the project instructions.</p></div></li>
+          <li><b>PASS</b><div><code>truncation</code><p>middle-truncated, model still saw the tail</p></div></li>
+        </ul>
+      </details>
+      <details><summary>Sandbox and permissions</summary>
+        <ul class="checks">
+          <li><b>PASS</b><div><code>sandbox:writes</code><p>workspace write ok, home write blocked</p></div></li>
+          <li><b>PASS</b><div><code>sandbox:write-tool</code><p>write outside workspace refused</p></div></li>
+          <li><b>PASS</b><div><code>sandbox:no-network</code><p>network blocked</p></div></li>
+          <li><b>PASS</b><div><code>sandbox:off-by-default</code><p>unchanged behavior without --sandbox</p></div></li>
+          <li><b>PASS</b><div><code>permissions:deny</code><p>Bash(rm:*) denied cd . &amp;&amp; rm big.txt; file kept</p></div></li>
+          <li><b>PASS</b><div><code>permissions:pipeline</code><p>seq 1 60000 | tail -1 ran under a deny-only rule set</p></div></li>
+        </ul>
+      </details>
+      <details><summary>Hooks and customization</summary>
+        <ul class="checks">
+          <li><b>PASS</b><div><code>hooks:secretgate</code><p>secretgate 1.10.1 hooks: pasted AWS key blocked; GitHub token in bash output reached the provider, JSON stream and session only as a SECRETGATE_ placeholder</p></div></li>
+          <li><b>PASS</b><div><code>hooks:session-start</code><p>SessionStart context reached the model while the hook left a background process</p></div></li>
+          <li><b>PASS</b><div><code>hooks:ignored-stdin</code><p>PostToolUse hook that ignores stdin did not withhold a 60000-line result</p></div></li>
+          <li><b>PASS</b><div><code>slash-command</code><p>/count big.txt expanded from ~/.harn/commands/count.md, answered 4242</p></div></li>
+          <li><b>PASS</b><div><code>append-system</code><p>APPEND_SYSTEM.md instruction followed</p></div></li>
+        </ul>
+      </details>
+    </div>
+  </section>
+
+  <section class="wrap chapter split" id="faq">
+    <div><h2>FAQ</h2><p>Using harn in a terminal, a script or a Rust program.</p><a href="https://github.com/maxgfr/harn#readme">Read the manual</a></div>
+    <div class="disclosures">
+      <details><summary>What is harn?</summary><p>A synchronous Rust library and terminal coding agent for macOS and Linux. Give it a prompt, or launch <code>harn</code> without arguments to work interactively. It can read a project, make changes and run tests.</p></details>
+      <details><summary>How does it compare with Codex, Claude Code, Pi and FreeHand?</summary><p>harn shares the terminal coding workflow and draws inspiration from Pi and FreeHand. Its native implementation fits the model loop, four tools and streaming into one Rust crate. Codex and Claude Code also appear in the task comparison, and Pi in the footprint measurements. FreeHand was not benchmarked. <a href="#benchmarks">See the measurements</a>.</p></details>
+      <details><summary>Can I use Claude Pro or Max? Why use the official CLI?</summary><p>Yes. Sign in with Claude Code, then select <code>-m claude-code/sonnet</code>. Anthropic reserves subscription sign-in for its own apps. The official executable handles the whole turn. harn never reads Claude credentials or implements Claude OAuth. If you have an API key in the shell, <code>--claude-strip-api-key</code> removes it from the child environment. <a href="https://code.claude.com/docs/en/legal-and-compliance">Anthropic’s credential rules</a>.</p></details>
+      <details><summary>Can I use my ChatGPT plan?</summary><p>OpenAI documents Sign in with ChatGPT for open-source apps. Run <code>harn login chatgpt</code>, then select a slug from <code>harn models chatgpt</code>. Usage counts toward your plan and the ChatGPT route never falls back to API billing. <a href="https://developers.openai.com/siwc/token-sharing-open-source">OpenAI sign-in documentation</a>.</p></details>
+      <details><summary>Which models and endpoints work?</summary><p>Use Anthropic Messages, OpenAI Responses, OpenAI-compatible Chat Completions, OpenRouter, Ollama or LM Studio. Set aliases and custom endpoints in <code>~/.harn/config.json</code>. Select a tool-capable model for coding tasks.</p></details>
+      <details><summary>Can I run entirely offline?</summary><p>Yes, with a model installed and served locally through Ollama, LM Studio or a compatible server. <code>harn doctor</code> reports the loaded Ollama context size. Add <code>--no-network</code> if native shell commands should also work offline.</p></details>
+      <details><summary>What can harn change? How do I limit access?</summary><p>Native tools default to full automatic execution with your permissions, comparable to Codex in bypass mode. The Bash child receives a filtered environment. Use <code>--sandbox</code> to confine writes to the workspace, temporary directories and the session spool. macOS uses Seatbelt. Linux uses Landlock plus Bubblewrap. Files outside remain readable. <code>--no-network</code> enables confinement and blocks shell networking. Use a container or VM for untrusted work. Claude Code manages its own tools.</p></details>
+      <details><summary>How do permission rules and approvals work?</summary><p>Configure <code>permissions.deny</code>, <code>ask</code> and <code>allow</code> in user or trusted project settings. harn checks the original and rewritten call. Deny takes priority. The terminal REPL can ask about one call. In scripts an unanswered approval requirement ends the turn with an error. File-tool rules do not limit Bash filesystem access.</p></details>
+      <details><summary>Can I reuse hooks, including secretgate?</summary><p>Native routes support synchronous command hooks and optional Claude Code and Codex command-hook imports. Enable <code>hooks_import</code> in user config and inspect the result with <code>harn hooks</code>. The live secretgate check blocked a pasted credential and redacted Bash output before forwarding or storage. Delegated Claude runs its own hooks.</p></details>
+      <details><summary>What does trusting a project mean?</summary><p>Run <code>harn trust</code> to review the commands and exact configuration, prompt and customization bytes for this worktree. harn records a SHA-256 fingerprint. A change requires another review. Revoke a grant with <code>harn trust --revoke</code>. Hook commands run as you outside the tool sandbox.</p></details>
+      <details><summary>How do I customize the prompt and slash commands?</summary><p>On native routes, <code>SYSTEM.md</code> replaces the base prompt and <code>APPEND_SYSTEM.md</code> extends it. Put them under <code>~/.harn/</code> or a trusted project’s <code>.harn/</code>. Markdown files in <code>commands/</code> become slash commands. For example, <code>commands/review/api.md</code> becomes <code>/review:api</code>.</p></details>
+      <details><summary>How do history, recall and line editing work?</summary><p>Use the arrow keys to move or recall prompts, Ctrl-R to search, Ctrl-A and Ctrl-E for line boundaries, and a trailing backslash for another line. Bracketed paste keeps multiline text editable. <code>harn history</code> lists accepted prompts. <code>HARN_HISTORY=0</code> disables recording and recall.</p></details>
+      <details><summary>Where are credentials, sessions and prompts stored?</summary><p>The default home is <code>~/.harn</code>. ChatGPT tokens live in owner-only <code>auth.json</code>. Transcripts live under <code>sessions/</code> and accepted prompts in <code>history.jsonl</code>. These can contain private code. <code>--no-session</code> skips the transcript. History, Bash spools and Claude Code’s own storage are independent.</p></details>
+      <details><summary>How do I inspect cache reuse and parallel reads?</summary><p>Responses requests reuse a conversation cache key across turns and saved-session resumes. Native read-only batches can run up to eight reads concurrently when tool hooks and permission rules allow. Set <code>HARN_DEBUG_REQUESTS</code> to a directory to inspect redacted request bodies and header names. Request files can contain private prompts and code.</p></details>
+      <details><summary>How do I use it in CI or scripts?</summary><p>Pipe a prompt into <code>harn --json</code>. Read one event per line from stdout, inspect the final <code>result</code> and process exit status, and keep stderr for diagnostics. <code>--tools read</code> exposes only the native read tool. <code>--reasoning high</code> requests high effort on supported routes.</p></details>
+      <details><summary>Can I embed harn in a Rust program?</summary><p>Yes. Use <code>cargo add harn --git https://github.com/maxgfr/harn</code>, construct an <code>Agent</code> with a provider and tools, and pass an event callback to <code>prompt</code>. The crate is synchronous. <a href="https://github.com/maxgfr/harn/blob/main/examples/library.rs">Compilable example</a>.</p></details>
+      <details><summary>Does harn support Windows?</summary><p>The native CLI supports macOS and Linux. There is no native Windows release.</p></details>
+      <details><summary>Why no MCP server support or full-screen TUI?</summary><p>The project keeps its native interface to four tools and a line editor. Shell commands extend what it can do, while JSONL events let another program supply its own interface.</p></details>
+      <details><summary>How can I contribute? What is the license?</summary><p>harn is MIT-licensed. Start with the contributor guide, run formatting, Clippy, tests and a release build, and add regression coverage when changing behavior. <a href="https://github.com/maxgfr/harn/blob/main/AGENTS.md">Contributor guide</a> · <a href="https://github.com/maxgfr/harn/blob/main/LICENSE">MIT license</a>.</p></details>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap"><a class="brand" href="#main"><span class="mark" aria-hidden="true"></span>harn</a><div><a href="https://github.com/maxgfr/harn">GitHub</a><a href="https://github.com/maxgfr/harn/blob/main/LICENSE">MIT license</a><a href="#main">Back to top</a></div></div></footer>
+</body>
+</html>

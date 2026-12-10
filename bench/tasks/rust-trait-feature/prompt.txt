@@ -1,0 +1,8 @@
+The geometry crate needs a public total_area helper to sum the areas of a mixed collection of shapes. Make it generic over iterables, not specific to a Vec: it should accept a Vec<Box<dyn Shape>> by value or borrow, a slice of &dyn Shape, and an iterator yielding &dyn Shape, without callers having to allocate or clone shapes. Empty input returns 0.0. Keep the existing Shape API and structs usable as before.
+
+Implement std::fmt::Display for Circle, Rectangle and Triangle using these exact formats (dimensions use the standard f64 Display formatting):
+  Circle(radius=2.5)
+  Rectangle(width=3, height=4)
+  Triangle(base=6, height=2.5)
+
+Add tests for the new helper and formatting, and run cargo test --offline. Do not add dependencies.

@@ -1,0 +1,1 @@
+With the files in this repo and the environment described in ENV.txt, what timeout (in seconds) does `python app.py sync` use, and which source wins? Answer in one line.

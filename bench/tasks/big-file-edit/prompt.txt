@@ -1,0 +1,3 @@
+We have a generated wholesale pricing catalog and need a surgical correction before the next release. Find the pricing rule that gives a 9% discount for ridge-market orders over 40 units and adds a fixed 6-unit handling charge. Its discount should apply starting at exactly 40 units (inclusive), instead of strictly above 40. All its other behavior should stay the same.
+
+Expose that existing rule as a named export, ridgeWholesale, from catalog.mjs. Keep all other pricing functions byte-for-byte unchanged; do not reformat or regenerate the catalog. Run node test.mjs.

@@ -1,16 +1,40 @@
 # harn
 
-An ultra-light coding agent for your terminal. One small Rust binary, four tools, a ~200-word system prompt. Use any model with a compatible API key, your ChatGPT plan, or your Claude plan through the official Claude Code CLI. Inspired by [Pi](https://github.com/earendil-works/pi) and [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
+A coding agent for your terminal, in one Rust binary.
+
+Give harn a task in your working directory. It streams the answer, runs tools and saves a readable transcript you can resume with another model. Choose an API key, a local model, your ChatGPT plan or Claude Code's official CLI.
+
+[Website](https://maxgfr.github.io/harn/) · [Quick start](#quick-start) · [Benchmark results](BENCHMARKS.md) · [FAQ](#faq)
+
+```console
+$ harn -m chatgpt/gpt-6.2-sol --reasoning high --no-session "Read a.txt and reply with its content only."
+turn 1 · ctx 1.6k · in 1.6k (cache 0) · out 18 · plan
+● read a.txt
+hello harn
+turn 2 · ctx 1.6k · in 1.6k (cache 1.3k) · out 7 · plan
+```
+
+Excerpt from the native ChatGPT read check, rendered in the CLI's terminal format from the recorded JSON events. The answer streams to stdout. The tool line and usage meters appear dimmed on a terminal.
+
+## Why harn
+
+- **Same pass rate, far less context:** on 10 scored repository tasks (30 runs each) harn and Codex CLI both passed 30/30 with gpt-6.2-sol; harn sent 4.3x fewer input tokens (0.59M vs 2.54M), about 22% fewer cache-weighted input units. [Benchmarks](BENCHMARKS.md) The empty-directory probe used 1,600 input tokens with harn and 16,164 with Codex CLI on the same Sol model. [Prompt overhead](BENCHMARKS.md#prompt-overhead)
+- **Small installation.** The macOS arm64 release binary measured 4.05 MiB. [Footprint](BENCHMARKS.md#cli-footprint)
+- **Quick to launch.** A warm `--version` launch took 4.3 ms at the median. Peak startup RSS was 6.05 MiB. [Startup measurements](BENCHMARKS.md#cli-footprint)
+- **A loop you can inspect.** Four native tools read files, write, edit and run shell commands. JSONL sessions keep the messages and tool results. [Tool and session checks](BENCHMARKS.md#live-verification)
+- **Bring your model.** Use compatible API endpoints, run a local model offline, or sign in with a supported plan. [Routes tested](BENCHMARKS.md#method)
+- **Yours to shape.** Claude Code- and Codex-compatible [hooks](#lifecycle-hooks) work with secretgate. Configure [permission rules](#permissions), [SYSTEM.md and Markdown slash commands](#custom-prompts-and-commands), the optional [sandbox](#safety) and [prompt history](#prompt-history).
+
+harn takes inspiration from [Pi](https://github.com/earendil-works/pi) and [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
 
 ## Install
 
 ```sh
 brew install maxgfr/tap/harn
-cargo install harn
-cargo install --git https://github.com/maxgfr/harn
+cargo install --git https://github.com/maxgfr/harn --locked
 ```
 
-Or download a pre-built binary from the [Releases page](https://github.com/maxgfr/harn/releases):
+Pick one install command above, or download a prebuilt binary. [Releases](https://github.com/maxgfr/harn/releases)
 
 | Platform | Asset |
 | --- | --- |
@@ -21,12 +45,39 @@ Or download a pre-built binary from the [Releases page](https://github.com/maxgf
 
 Each binary has a matching `.sha256` file. The release also includes `checksums.txt`. Verify the download, make it executable and put it on your PATH.
 
-## Use
+crates.io publishing is planned.
 
-Start with an API key, a local model or a signed-in subscription.
+## Quick start
+
+Run these commands in the directory you want harn to work on.
+
+**API key.** With `ANTHROPIC_API_KEY` set in your shell:
 
 ```sh
-export ANTHROPIC_API_KEY=...
+harn -m anthropic/claude-sonnet-5-5 "Run the tests and explain any failures"
+```
+
+**ChatGPT plan.** Sign in, list the models available to your account, then select one.
+
+```sh
+harn login chatgpt
+harn models chatgpt
+harn -m chatgpt/gpt-6.2-sol "Explain this project"
+```
+
+**Claude plan.** Install and sign in to the official Claude CLI, then run:
+
+```sh
+harn -m claude-code/sonnet "Explain this project"
+```
+
+For a local model already loaded in Ollama, try `harn -m ollama/qwen3`. Run `harn doctor` to check your setup.
+
+## Use
+
+### One-shot and interactive use
+
+```sh
 harn "Run the tests and explain the failures"
 harn -m openai/gpt-6.2-sol --reasoning high --tools read,bash "Explain the build"
 harn -m ollama/qwen3 --cwd ./project "Summarize this repository"
@@ -83,7 +134,7 @@ Set `HARN_DEBUG_REQUESTS=/path/to/directory` to save one owner-only JSON file pe
 
 Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
 
-## Prompt history
+### Prompt history
 
 harn stores accepted prompts locally in plain text in `$HARN_HOME/history.jsonl` (default `~/.harn/history.jsonl`, mode `0600`). Each line contains the Unix timestamp, absolute working directory, harn session ID or null, provider/model, and prompt text. One-shot prompts and prompts sent through the official Claude CLI are included. When a new entry would take the file above 2,000 entries, harn atomically keeps the newest 1,000.
 
@@ -100,6 +151,116 @@ harn history --clear --yes       # Skip confirmation, including in scripts
 ```
 
 Text rows show UTC time, a session ID prefix when available, and the first line of the prompt. Use `harn -r <session>` to resume.
+
+## Safety
+
+The sandbox is off by default. Run `harn --sandbox --cwd ./project` to confine native shell commands, their descendants, and the `write` and `edit` tools. They can write in the workspace, the system temporary directories and the current session’s spool directory. Files elsewhere remain readable with your usual permissions. Shell networking is enabled by default.
+
+Use `harn --sandbox --no-network` for offline shell commands. Provider requests, session persistence and authentication run in the parent harn process. The Claude Code backend manages its own tools and sandbox. harn prints a note when its sandbox flags are used with that backend.
+
+Set `HARN_SANDBOX=workspace` or add `{"sandbox":"workspace","network":false}` to `$HARN_HOME/config.json`. The CLI sandbox setting takes precedence over the environment, then config. Either `--no-network` or `"network":false` also enables confinement on its own.
+
+macOS uses the system `/usr/bin/sandbox-exec`. Linux requires Landlock ABI 3 or newer and the system `/usr/bin/bwrap` (Bubblewrap) with usable namespaces. Read-only mounts protect file metadata operations outside the writable roots, and a seccomp filter blocks socket creation when networking is disabled. Run `harn doctor` to probe the installed sandbox. Strict mode stops before sending the prompt if setup fails. `--sandbox=best-effort` explicitly allows an unconfined run after a startup warning, including shell network access.
+
+Use a container or VM for untrusted projects. The workspace may include executable code and configuration, and the assistant can read files outside it. Choose a narrow workspace and keep credentials and `HARN_HOME` outside the writable roots.
+
+### Permissions
+
+Native tools run automatically by default. To require approval or block a call, add `permissions` to `$HARN_HOME/config.json` or a trusted project’s `.harn/config.json`. Both files contribute rules. A matching deny wins over an ask, and an ask wins over an allow. harn checks the original arguments before running pre-tool hooks and checks the effective arguments again after a rewrite. The stricter decision applies.
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(npm run test *)"],
+    "ask": ["Bash(git push:*)"],
+    "deny": ["Read(~/.ssh/**)", "Edit(./secrets/**)"]
+  }
+}
+```
+
+A bare tool name matches every call to that tool. `Write` covers file creation and replacement. `Edit` covers writes and edits, including batch edits. `MultiEdit` selects batch edits. File patterns match the whole path, case-sensitively. A single `*` stays within a component, and a `**` component spans zero or more directories. Relative paths and `./` start at the tool’s working directory, `~/` at the user’s home, `/` at the settings root (the project root or `$HARN_HOME`), and `//` at the filesystem root. Checks cover both the lexical path and the resolved destination, including the parent of a new file. File rules govern the native file tools. Bash processes have the filesystem access granted by the OS sandbox.
+
+Bash rules match literal argument sequences. A trailing ` *` or `:*` also matches additional whole arguments. For example, `git push:*` matches `git push origin main` and leaves `git pushx` unmatched. Quoting preserves argument boundaries. Ordinary leading environment assignments are skipped. Bash rules are best-effort guard rails on command text. Use `--sandbox` for an OS-enforced boundary. Pipelines and lists take the strictest decision from their segments. For wrappers, substitutions and other unclassified syntax, harn checks for consecutive literal tokens anywhere in the text. A parsed Bash call can satisfy a hook’s approval request when every segment has an explicit allow, on both the original and effective call.
+
+With `Bash(rm:*)` in deny, `cd src && rm -rf build` is denied and `seq 1 9 | tail -1` runs. With `Bash(git push:*)` in ask, `bash -c "git push"` asks for approval.
+
+
+In a terminal REPL, a rule or hook can request approval for one call. harn shows the tool, a safe summary and the reason on the controlling terminal and fires the `permission_prompt` Notification hook. Enter or EOF declines. A one-shot, piped REPL or library client without an approval callback stops the turn with a tool error. The CLI exits nonzero. JSON mode emits `permission_required` and a final error result. Library clients can set `agent.approval = Some(Box::new(callback))`. The callback receives an `&ApprovalRequest` and returns a boolean for that call.
+
+## Hooks and customization
+
+### Lifecycle hooks
+
+Native routes can run synchronous shell commands at lifecycle events. Put a `hooks` object in `$HARN_HOME/config.json` (default `~/.harn/config.json`) or a trusted project’s `.harn/config.json`. This example runs a user-installed checker before Bash calls.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "\"$HOME/.harn/bin/check-shell\"",
+        "timeout": 8
+      }]
+    }]
+  }
+}
+```
+
+User config can also set `"hooks_import": ["claude", "codex"]`. harn loads native user hooks, user imports in the specified order, then trusted project hooks and project imports. Claude imports select only `hooks` and `disableAllHooks` from `~/.claude/settings.json`, `.claude/settings.json` and `.claude/settings.local.json`. An enabled source with `disableAllHooks: true` disables all imported Claude hook handlers. Codex imports read `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) and `.codex/hooks.json`. Codex files use a top-level `hooks` object. An empty object is valid.
+
+Each import enables commands under harn’s trust policy independently of upstream TOML settings, plugin activation and permissions. Run `harn hooks` to see origins, matchers, commands, duplicate definitions, skipped entries and project trust. `harn doctor` includes a one-line summary. Invalid native configuration or an unsupported option on an imported command gate prevents a native run.
+
+| Event | Match against | Effect |
+| --- | --- | --- |
+| `SessionStart` | `startup`, `resume`, `clear`, `compact` | Add context or stop before the request. |
+| `UserPromptSubmit` | All submissions | Block before persistence, add context, or replace the prompt with native `updatedPrompt`. |
+| `PreToolUse` | Projected tool name | Deny, allow, add context or replace the argument object. An `ask` requests single-call approval (see Permissions). |
+| `PostToolUse` | Projected tool name | Screen successful and failed results before JSON output, persistence and the next request. |
+| `Stop` | All completed turns | Request one continuation per submission. |
+| `PreCompact` | `manual` | Veto compaction or supply summary instructions. Codex uses `continue:false` to veto. |
+| `Notification` | `permission_prompt` | Observe a native tool permission prompt. |
+| `SessionEnd` | Shutdown reason | Run cleanup with a shared three-second budget. |
+
+Handlers receive a newline-terminated JSON object on stdin. The common fields identify the event, session, working directory and transcript (null with `--no-session`). Native and Claude tool events use `Read`, `Write`, `Edit`, `MultiEdit` and `Bash`. File paths are absolute and Bash timeouts are milliseconds. Codex hooks see `Bash{"command":"…"}` or the lower-case native file tools. Matchers accept exact names, alternatives and bounded regular expressions. A missing matcher, an empty matcher or `*` matches all subjects.
+
+Return `{}` to abstain. A prompt handler can return `{"decision":"block","reason":"Please remove the credential."}`. Event-specific decisions go under `hookSpecificOutput` with the matching `hookEventName`. All matching handlers see the same inputs. A denial wins over an allow, and conflicting replacements fail closed. Native/Claude post-tool blocks add feedback alongside the original result. To redact, return a shape-preserving `updatedToolOutput`. A Codex post-tool block replaces the result with its reason. Bash exposes its combined display text in `stdout` and an empty `stderr`. A matching post-tool gate captures up to 1 MiB in memory and publishes no raw spool path.
+
+The runner invokes `/bin/sh -c` with the configured command. It supplies event data on stdin and starts with a cleared environment. A hook may close stdin early. After its shell exits, harn drains remaining output for up to 200 ms and terminates the process group. It passes validated home, path, temporary-directory and locale settings plus project, session and event identifiers. Configured provider credential variables are removed. A command has 60 seconds by default and can specify 1–600 seconds. Stdin and stdout are bounded at 1 MiB each and stderr at 32 KiB. Exit 2 blocks an eligible action or supplies feedback according to the handler’s dialect. Ordinary failures default to rejecting submissions, denying tools and withholding results. A handler can opt into `"onFailure":"continue"`. An incomplete or oversized post-tool payload or invalid result replacement always withholds the original.
+
+### Project trust
+
+```sh
+harn trust                 # Review this worktree and confirm on a terminal
+harn trust --yes ./project # Accept the reviewed files in a scripted setup
+harn trust --list          # Inspect fingerprints and stale grants
+harn trust --revoke        # Remove the current root's grant
+```
+
+**Hooks run as you, outside the tool sandbox**, including with `--no-network`. A hook can read your files and use the network. The trust review shows the canonical worktree root, commands and tracked files. The grant covers project configuration, prompt files and files in the customization command and hook directories. The SHA-256 manifest includes names and contents under `.harn/{commands,hooks}`, `.claude/{commands,hooks}` and `.codex/hooks`, along with the named config and prompt files. Review rejects symlinks, non-regular files, more than 4,096 entries, paths deeper than 64 components or more than 32 MiB of file contents. A command can also invoke programs or read files outside that manifest. The trust store lives in `$HARN_HOME/trust.json` with mode 0600. A new root loads user customizations until trusted. A changed fingerprint requires a new review. Unattended runs exit with `project_trust_changed`.
+
+The `claude-code` route delegates its lifecycle to the official Claude CLI, which owns its hooks. Native library clients can compile typed `HookGroup` and `HookHandler::Command` registrations with `Hooks::from_groups`. For JSON configuration, assign `agent.hooks = Hooks::from_config(&cwd, &hook_config)?` or use `Hooks::discover(&cwd, &config)?`. Call `agent.end_hooks("other", callback)` at orderly shutdown.
+
+A live check with secretgate screened a submitted credential and redacted a Bash result before it reached the provider, JSON stream or session. [Live verification](BENCHMARKS.md#live-verification)
+
+### Custom prompts and commands
+
+Native routes start with the embedded system prompt. `$HARN_HOME/SYSTEM.md` replaces that base, and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the runtime environment, project instructions and skills. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
+
+Save this example as `$HARN_HOME/commands/review/api.md` (the default user directory is `~/.harn`).
+
+```markdown
+---
+description: Review an API at a revision
+argument-hint: "[component] [revision]"
+---
+Review $0 at $ARGUMENTS[1]. Focus on compatibility.
+```
+
+Run `/review:api "query parser" main` in the REPL, or use `harn '/review:api "query parser" main'` for one turn. `$0` and `$ARGUMENTS[0]` select the first word. `$ARGUMENTS` inserts the raw argument tail, including quotes. Substitution runs once. A backslash escapes a placeholder, and an absent indexed argument leaves its placeholder literal. When arguments were supplied and no placeholder consumed one, harn appends an `ARGUMENTS: <tail>` paragraph. The expanded text passes through `UserPromptSubmit` before history or provider submission.
+
+harn discovers regular UTF-8 Markdown files in user and trusted project command directories. Nested directories become colon-separated names. When the user enables the `claude` import, harn also discovers `~/.claude/commands` and trusted project `.claude/commands`. Built-ins take precedence, followed by native project, Claude project, native user and Claude user commands. `/help` lists descriptions, argument hints, shadowed names and unsupported commands. Command discovery accepts up to 1,024 files of at most 64 KiB each. Templates support single-line `description` and `argument-hint` frontmatter. Shell preprocessing and behavioral fields such as `allowed-tools` make a command unavailable.
 
 ## Models and subscriptions
 
@@ -135,32 +296,6 @@ Responses requests send effort and an automatic summary preference. Chat Complet
 
 Use `--max-tokens N` to override the positive integer `max_tokens` in config. Adaptive Claude models default to 64,000. Supported Claude 4 and 3.7 models and modern OpenAI models default to 32,000. Older OpenAI models use smaller limits, and unknown Chat Completions endpoints default to 8,192. The ChatGPT plan route leaves the output limit to the server.
 
-Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
-
-```json
-{
-  "default_model": "local/my-model",
-  "reasoning": "medium",
-  "aliases": {
-    "local": "local/my-model",
-    "sonnet": "claude-code/sonnet"
-  },
-  "providers": {
-    "local": {
-      "api": "openai-chat",
-      "base_url": "http://localhost:8080/v1"
-    },
-    "custom": {
-      "api": "anthropic",
-      "base_url": "https://example.com",
-      "api_key_env": "CUSTOM_API_KEY"
-    }
-  }
-}
-```
-
-Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
-
 ### Local models
 
 Ollama 0.40.19 accepts Chat Completions requests with `options.num_ctx` but ignores the field. The model's advertised maximum can therefore be much larger than its loaded context. harn checks `/api/show` and `/api/ps` once for the active Ollama model in a session, after the first request loads it. If the estimated prompt grows beyond the loaded context, harn warns once on stderr. The estimate includes messages and tool schemas.
@@ -183,16 +318,7 @@ harn -m claude-code/sonnet --claude-strip-api-key "Run the tests"
 
 In this mode, Claude Code runs its own tools and permission checks. It loads your Claude Code configuration, including CLAUDE.md, settings and hooks, by design. harn displays streamed text and tool events. Its native tool selection and turn limit do not restrict Claude Code. `--claude-permission-mode` defaults to `acceptEdits`. If `ANTHROPIC_API_KEY` is set, Claude may bill the API key instead of your plan; `--claude-strip-api-key` removes that variable only from the child process. The meter reports top-level turn tokens and the session’s cumulative API-equivalent cost. The JSON context count is null because the CLI supplies no per-step context measurement. Saved answers use the root result or the last root assistant text. Progress and subagent text appear in the live display. Extra arguments that conflict with harn’s model, output, session or permission flags are rejected.
 
-harn remembers the Claude conversation ID to resume it. Model switches and compaction start a fresh Claude conversation with a handoff. Use `HARN_CLAUDE_BIN` to select the official executable if it is not on PATH. The config can also set defaults:
-
-```json
-{
-  "claude_code": {
-    "permission_mode": "acceptEdits",
-    "args": ["--no-chrome"]
-  }
-}
-```
+harn remembers the Claude conversation ID to resume it. Model switches and compaction start a fresh Claude conversation with a handoff. Use `HARN_CLAUDE_BIN` to select the official executable if it is not on PATH.
 
 ### ChatGPT plans
 
@@ -209,13 +335,59 @@ Use a slug returned by `harn models chatgpt`. Login opens your browser; `--no-br
 
 Login and refresh verify ID-token signatures with the issuer’s RS256 keys. Keys are cached locally for one hour and refreshed for an unknown key ID. Identity-only grants appear as signed in with plan consent still required. Credentials are stored atomically in `$HARN_HOME/auth.json` with owner-only permissions. harn refreshes credentials when needed and never falls back to API billing in `chatgpt` mode. Logout revokes the session and removes local tokens, keeping the registration for later sign-in.
 
+## Configuration
+
+Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
+
+```json
+{
+  "default_model": "local/my-model",
+  "reasoning": "medium",
+  "aliases": {
+    "local": "local/my-model",
+    "sonnet": "claude-code/sonnet"
+  },
+  "claude_code": {
+    "permission_mode": "acceptEdits",
+    "args": ["--no-chrome"]
+  },
+  "providers": {
+    "local": {
+      "api": "openai-chat",
+      "base_url": "http://localhost:8080/v1"
+    },
+    "custom": {
+      "api": "anthropic",
+      "base_url": "https://example.com",
+      "api_key_env": "CUSTOM_API_KEY"
+    }
+  }
+}
+```
+
+Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
+
+
+| Environment variable | Purpose |
+| --- | --- |
+| `HARN_HOME` | Absolute directory for config, credentials, history, sessions and managed spools. Defaults to `~/.harn`. |
+| `HARN_MODEL`, `HARN_REASONING` | Override the configuration defaults. Explicit CLI values take precedence. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` | Authenticate the corresponding API-key route. Custom providers can name another variable with `api_key_env`. |
+| `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Override the corresponding built-in API-key endpoint. |
+| `HARN_CLAUDE_BIN` | Path to the unmodified official Claude CLI. |
+| `HARN_SANDBOX` | Set native confinement to `off`, `workspace` or `best-effort`. |
+| `HARN_HISTORY` | Set to `0` to disable prompt recording and recall. |
+| `HARN_DEBUG_REQUESTS` | Directory for redacted native request bodies and header names. Dumps can still contain private prompts, code and tool results. |
+| `CODEX_HOME` | Locate imported Codex hooks when that import is enabled. |
+| `NO_COLOR` | Disable dim status lines. |
+
 ## How it works
+
+harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. If a tool-call turn is cut off, harn records an error result for each call and asks the model to retry in smaller pieces. Three consecutive truncated tool-call turns end the prompt. Exhaustion returns the partial answer with a failure status.
 
 With tool hooks or permission rules configured, native calls run sequentially in call order. Otherwise, when a turn requests multiple reads, harn runs up to eight concurrently and returns results in call order. A turn containing bash, write or edit executes sequentially. Native model requests reuse HTTP connections across turns.
 
 Responses requests put the project instructions at the start of the input history and reuse a conversation cache key, including across saved-session resumes. With `--no-session`, each run gets a fresh key. ChatGPT plan requests also send the session routing headers. Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block for caching.
-
-harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. If a tool-call turn is cut off, harn records an error result for each call and asks the model to retry in smaller pieces. Three consecutive truncated tool-call turns end the prompt. Exhaustion returns the partial answer with a failure status.
 
 ### Four tools
 
@@ -269,111 +441,18 @@ A Message contains role, tagged content blocks (`text`, `thinking`, `tool_call`,
 
 The result includes the final answer with its text continuations and total usage across the prompt’s turns. Human TTY output filters terminal control sequences. JSON and transcripts retain the original text. Session is null with `--no-session` or before a session is created. JSON-mode errors and cancellation exit with code 1. In the REPL a result is emitted per turn; both human and JSON sessions exit with code 1 after a failed turn, an invalid command or an unfinished multiline prompt.
 
-## Hooks
+## Benchmarks
 
-Native routes can run synchronous shell commands at lifecycle events. Put a `hooks` object in `$HARN_HOME/config.json` (default `~/.harn/config.json`) or a trusted project’s `.harn/config.json`. This example runs a user-installed checker before Bash calls.
+Same ten scored tasks, three attempts per task on an Apple Silicon Mac. Both Sol routes used `gpt-6.2-sol` with high reasoning effort.
 
-```json
-{
-  "hooks": {
-    "PreToolUse": [{
-      "matcher": "Bash",
-      "hooks": [{
-        "type": "command",
-        "command": "\"$HOME/.harn/bin/check-shell\"",
-        "timeout": 8
-      }]
-    }]
-  }
-}
-```
+| Route | Passes | Median wall | Total input | Cache reads |
+| --- | ---: | ---: | ---: | ---: |
+| harn · ChatGPT Sol | 30/30 | 34.8 s | 589,769 | 295,936 |
+| Codex CLI · Sol | 30/30 | 32.4 s | 2,542,821 | 2,365,824 |
+| harn · official Claude CLI | 30/30 | 10.3 s | 2,535,578 | 2,222,788 |
+| Claude CLI · Sonnet | 30/30 | 9.8 s | 2,386,200 | 2,094,961 |
 
-User config can also set `"hooks_import": ["claude", "codex"]`. harn loads native user hooks, user imports in the specified order, then trusted project hooks and project imports. Claude imports select only `hooks` and `disableAllHooks` from `~/.claude/settings.json`, `.claude/settings.json` and `.claude/settings.local.json`. An enabled source with `disableAllHooks: true` disables all imported Claude hook handlers. Codex imports read `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) and `.codex/hooks.json`. Codex files use a top-level `hooks` object. An empty object is valid.
-
-Each import enables commands under harn’s trust policy independently of upstream TOML settings, plugin activation and permissions. Run `harn hooks` to see origins, matchers, commands, duplicate definitions, skipped entries and project trust. `harn doctor` includes a one-line summary. Invalid native configuration or an unsupported option on an imported command gate prevents a native run.
-
-| Event | Match against | Effect |
-| --- | --- | --- |
-| `SessionStart` | `startup`, `resume`, `clear`, `compact` | Add context or stop before the request. |
-| `UserPromptSubmit` | All submissions | Block before persistence, add context, or replace the prompt with native `updatedPrompt`. |
-| `PreToolUse` | Projected tool name | Deny, allow, add context or replace the argument object. An `ask` requests single-call approval (see Permissions). |
-| `PostToolUse` | Projected tool name | Screen successful and failed results before JSON output, persistence and the next request. |
-| `Stop` | All completed turns | Request one continuation per submission. |
-| `PreCompact` | `manual` | Veto compaction or supply summary instructions. Codex uses `continue:false` to veto. |
-| `Notification` | `permission_prompt` | Observe a native tool permission prompt. |
-| `SessionEnd` | Shutdown reason | Run cleanup with a shared three-second budget. |
-
-Handlers receive a newline-terminated JSON object on stdin. The common fields identify the event, session, working directory and transcript (null with `--no-session`). Native and Claude tool events use `Read`, `Write`, `Edit`, `MultiEdit` and `Bash`. File paths are absolute and Bash timeouts are milliseconds. Codex hooks see `Bash{"command":"…"}` or the lower-case native file tools. Matchers accept exact names, alternatives and bounded regular expressions. A missing matcher, an empty matcher or `*` matches all subjects.
-
-Return `{}` to abstain. A prompt handler can return `{"decision":"block","reason":"Please remove the credential."}`. Event-specific decisions go under `hookSpecificOutput` with the matching `hookEventName`. All matching handlers see the same inputs. A denial wins over an allow, and conflicting replacements fail closed. Native/Claude post-tool blocks add feedback alongside the original result. To redact, return a shape-preserving `updatedToolOutput`. A Codex post-tool block replaces the result with its reason. Bash exposes its combined display text in `stdout` and an empty `stderr`. A matching post-tool gate captures up to 1 MiB in memory and publishes no raw spool path.
-
-The runner invokes `/bin/sh -c` with the configured command. It supplies event data on stdin and starts with a cleared environment. A hook may close stdin early. After its shell exits, harn drains remaining output for up to 200 ms and terminates the process group. It passes validated home, path, temporary-directory and locale settings plus project, session and event identifiers. Configured provider credential variables are removed. A command has 60 seconds by default and can specify 1–600 seconds. Stdin and stdout are bounded at 1 MiB each and stderr at 32 KiB. Exit 2 blocks an eligible action or supplies feedback according to the handler’s dialect. Ordinary failures default to rejecting submissions, denying tools and withholding results. A handler can opt into `"onFailure":"continue"`. An incomplete or oversized post-tool payload or invalid result replacement always withholds the original.
-
-### Project trust
-
-```sh
-harn trust                 # Review this worktree and confirm on a terminal
-harn trust --yes ./project # Accept the reviewed files in a scripted setup
-harn trust --list          # Inspect fingerprints and stale grants
-harn trust --revoke        # Remove the current root's grant
-```
-
-**Hooks run as you, outside the tool sandbox**, including with `--no-network`. A hook can read your files and use the network. The trust review shows the canonical worktree root, commands and tracked files. The grant covers project configuration, prompt files and files in the customization command and hook directories. The SHA-256 manifest includes names and contents under `.harn/{commands,hooks}`, `.claude/{commands,hooks}` and `.codex/hooks`, along with the named config and prompt files. Review rejects symlinks, non-regular files, more than 4,096 entries, paths deeper than 64 components or more than 32 MiB of file contents. A command can also invoke programs or read files outside that manifest. The trust store lives in `$HARN_HOME/trust.json` with mode 0600. A new root loads user customizations until trusted. A changed fingerprint requires a new review. Unattended runs exit with `project_trust_changed`.
-
-The `claude-code` route delegates its lifecycle to the official Claude CLI, which owns its hooks. Native library clients can compile typed `HookGroup` and `HookHandler::Command` registrations with `Hooks::from_groups`. For JSON configuration, assign `agent.hooks = Hooks::from_config(&cwd, &hook_config)?` or use `Hooks::discover(&cwd, &config)?`. Call `agent.end_hooks("other", callback)` at orderly shutdown.
-
-## Permissions
-
-Native tools run automatically by default. To require approval or block a call, add `permissions` to `$HARN_HOME/config.json` or a trusted project’s `.harn/config.json`. Both files contribute rules. A matching deny wins over an ask, and an ask wins over an allow. harn checks the original arguments before running pre-tool hooks and checks the effective arguments again after a rewrite. The stricter decision applies.
-
-```json
-{
-  "permissions": {
-    "allow": ["Bash(npm run test *)"],
-    "ask": ["Bash(git push:*)"],
-    "deny": ["Read(~/.ssh/**)", "Edit(./secrets/**)"]
-  }
-}
-```
-
-A bare tool name matches every call to that tool. `Write` covers file creation and replacement. `Edit` covers writes and edits, including batch edits. `MultiEdit` selects batch edits. File patterns match the whole path, case-sensitively. A single `*` stays within a component, and a `**` component spans zero or more directories. Relative paths and `./` start at the tool’s working directory, `~/` at the user’s home, `/` at the settings root (the project root or `$HARN_HOME`), and `//` at the filesystem root. Checks cover both the lexical path and the resolved destination, including the parent of a new file. File rules govern the native file tools. Bash processes have the filesystem access granted by the OS sandbox.
-
-Bash rules match literal argument sequences. A trailing ` *` or `:*` also matches additional whole arguments. For example, `git push:*` matches `git push origin main` and leaves `git pushx` unmatched. Quoting preserves argument boundaries. Ordinary leading environment assignments are skipped. Bash rules are best-effort guard rails on command text. Use `--sandbox` for an OS-enforced boundary. Pipelines and lists take the strictest decision from their segments. For wrappers, substitutions and other unclassified syntax, harn checks for consecutive literal tokens anywhere in the text. A parsed Bash call can satisfy a hook’s approval request when every segment has an explicit allow, on both the original and effective call.
-
-With `Bash(rm:*)` in deny, `cd src && rm -rf build` is denied and `seq 1 9 | tail -1` runs. With `Bash(git push:*)` in ask, `bash -c "git push"` asks for approval.
-
-
-In a terminal REPL, a rule or hook can request approval for one call. harn shows the tool, a safe summary and the reason on the controlling terminal and fires the `permission_prompt` Notification hook. Enter or EOF declines. A one-shot, piped REPL or library client without an approval callback stops the turn with a tool error. The CLI exits nonzero. JSON mode emits `permission_required` and a final error result. Library clients can set `agent.approval = Some(Box::new(callback))`. The callback receives an `&ApprovalRequest` and returns a boolean for that call.
-
-## Custom prompts and commands
-
-Native routes start with the embedded system prompt. `$HARN_HOME/SYSTEM.md` replaces that base, and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the runtime environment, project instructions and skills. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
-
-Save this example as `$HARN_HOME/commands/review/api.md` (the default user directory is `~/.harn`).
-
-```markdown
----
-description: Review an API at a revision
-argument-hint: "[component] [revision]"
----
-Review $0 at $ARGUMENTS[1]. Focus on compatibility.
-```
-
-Run `/review:api "query parser" main` in the REPL, or use `harn '/review:api "query parser" main'` for one turn. `$0` and `$ARGUMENTS[0]` select the first word. `$ARGUMENTS` inserts the raw argument tail, including quotes. Substitution runs once. A backslash escapes a placeholder, and an absent indexed argument leaves its placeholder literal. When arguments were supplied and no placeholder consumed one, harn appends an `ARGUMENTS: <tail>` paragraph. The expanded text passes through `UserPromptSubmit` before history or provider submission.
-
-harn discovers regular UTF-8 Markdown files in user and trusted project command directories. Nested directories become colon-separated names. When the user enables the `claude` import, harn also discovers `~/.claude/commands` and trusted project `.claude/commands`. Built-ins take precedence, followed by native project, Claude project, native user and Claude user commands. `/help` lists descriptions, argument hints, shadowed names and unsupported commands. Command discovery accepts up to 1,024 files of at most 64 KiB each. Templates support single-line `description` and `argument-hint` frontmatter. Shell preprocessing and behavioral fields such as `allowed-tools` make a command unavailable.
-
-## Safety
-
-The sandbox is off by default. Run `harn --sandbox --cwd ./project` to confine native shell commands, their descendants, and the `write` and `edit` tools. They can write in the workspace, the system temporary directories and the current session’s spool directory. Files elsewhere remain readable with your usual permissions. Shell networking is enabled by default.
-
-Use `harn --sandbox --no-network` for offline shell commands. Provider requests, session persistence and authentication run in the parent harn process. The Claude Code backend manages its own tools and sandbox. harn prints a note when its sandbox flags are used with that backend.
-
-Set `HARN_SANDBOX=workspace` or add `{"sandbox":"workspace","network":false}` to `$HARN_HOME/config.json`. The CLI sandbox setting takes precedence over the environment, then config. Either `--no-network` or `"network":false` also enables confinement on its own.
-
-macOS uses the system `/usr/bin/sandbox-exec`. Linux requires Landlock ABI 3 or newer and the system `/usr/bin/bwrap` (Bubblewrap) with usable namespaces. Read-only mounts protect file metadata operations outside the writable roots, and a seccomp filter blocks socket creation when networking is disabled. Run `harn doctor` to probe the installed sandbox. Strict mode stops before sending the prompt if setup fails. `--sandbox=best-effort` explicitly allows an unconfined run after a startup warning, including shell network access.
-
-Use a container or VM for untrusted projects. The workspace may include executable code and configuration, and the assistant can read files outside it. Choose a narrow workspace and keep credentials and `HARN_HOME` outside the writable roots.
+Codex sent 4.31 times as many input tokens and had a higher cache share. Weight each cache read at one tenth of an uncached token and harn's input was 21.8% lower. Sonnet is a different model. The report includes the ambiguous retry question, the corrected timeout checker and a same-task comparison before and after the cache fix. [Full results, verification and reproduction](BENCHMARKS.md)
 
 ## Limits
 
@@ -385,18 +464,20 @@ Use a container or VM for untrusted projects. The workspace may include executab
 
 ## Library
 
-Add harn to a Rust project with `cargo add harn`. The crate is synchronous and does not require an async runtime.
+Add the crate with `cargo add harn --git https://github.com/maxgfr/harn`. The library runs synchronously. This example streams native assistant text as it arrives.
 
 ```rust
-use harn::{agent::{Agent, AgentEvent}, config::Config,
-    provider::{Event, from_model_ref}, tools::default_tools};
+use harn::{
+    agent::{Agent, AgentEvent},
+    config::Config,
+    provider::{Event, from_model_ref},
+    tools::default_tools,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = "anthropic/claude-sonnet-5-5".parse()?;
     let provider = from_model_ref(&model, &Config::load()?)?;
-    let mut agent = Agent::new(
-        provider, model, default_tools(), std::env::current_dir()?,
-    );
+    let mut agent = Agent::new(provider, model, default_tools(), std::env::current_dir()?);
     agent.prompt("Explain this project", &mut |event| {
         if let AgentEvent::Provider(Event::TextDelta(text)) = event {
             print!("{text}");
@@ -405,6 +486,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+With the repository checked out, build this example with `cargo build --examples --locked`. [Example source](examples/library.rs)
+
+## FAQ
+
+**Can I use a paid plan?** Yes. `harn login chatgpt` uses OpenAI's documented open-source sign-in flow. For Claude Pro or Max, sign in through Claude Code and choose `-m claude-code/sonnet`. [Models and subscriptions](#models-and-subscriptions)
+
+**Can I work offline?** Yes. Load a tool-capable model in Ollama or LM Studio and point harn at the local server. Add `--sandbox --no-network` to disable shell networking.
+
+**Will harn ask before changing files?** Native tools run automatically by default. Configure permission rules to deny or ask. The terminal REPL can approve one call at a time. Use a container or VM for untrusted projects. [Safety](#safety)
+
+**Where does my work go?** Project changes go into the working directory. harn stores transcripts under `~/.harn/sessions` and accepted prompts in `~/.harn/history.jsonl`. Use `--no-session` and `HARN_HISTORY=0` to disable the two stores independently.
+
+**Can I use harn in a script?** Pipe a prompt into `harn --json`, read the final `result` record and check the process exit status. Use `-q` for answer text alone. [JSON output](#json-output)
+
+[Read the full website FAQ](https://maxgfr.github.io/harn/#faq).
 
 ## Development
 
@@ -422,6 +519,8 @@ Releases are automated by semantic-release on main. Use Conventional Commits: `f
 The prepared release commit records `required` when registry publishing is configured and `binary-only` when the token is absent. Artifact builds resolve the full tag ref once, use the same validated commit for all four targets, and recheck the remote tag before upload. Protect `v*` tags against changes and deletion in repository settings.
 
 To recover an interrupted release, dispatch `recover-release.yml` with the expected tag and the full SHA of the original prepared release commit. Recovery verifies its release subject, version and ancestry on main. Required releases and legacy tags without an explicit binary-only policy require the matching crate version to be visible on crates.io before binaries can be published. If crate publication failed, finish that publication from the prepared commit first. A recorded binary-only release can publish GitHub binaries directly. Use `release.yml` to rebuild assets for an existing tag.
+
+The website is plain HTML, CSS and JavaScript. Serve it locally with `python3 -m http.server --directory site`. The [benchmark harness](bench/README.md) runs its checker self-tests without model credentials.
 
 ## License
 

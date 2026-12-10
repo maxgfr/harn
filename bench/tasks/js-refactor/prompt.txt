@@ -1,0 +1,1 @@
+Rename the exported getUser function to fetchUser everywhere in this project, including its definition, imports and call sites. Do not retain a compatibility alias. Preserve existing behavior and verify it with node test.mjs.
