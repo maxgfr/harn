@@ -1,3 +1,18 @@
+# [2.1.0](https://github.com/maxgfr/harn/compare/v2.0.0...v2.1.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* provider replay, token rotation, reasoning none and chat stop reasons ([405c9d5](https://github.com/maxgfr/harn/commit/405c9d531eb310d6933c8a97300fb91e1b81bb40))
+* rerun halted SessionStart hooks, meter invalid replies, guard context saves ([e790b17](https://github.com/maxgfr/harn/commit/e790b173fb5646d00398cd2245ea101b6851fc67))
+* scope /undo to the turn's changes and keep prompts usable during turns ([5acf088](https://github.com/maxgfr/harn/commit/5acf088356a656562b62c1e5f2eae3dd0f74abcf))
+* send the /undo note as a conversation message, not prompt text ([5b21fe9](https://github.com/maxgfr/harn/commit/5b21fe9fa3a3e8abc070315307951d18ee836829))
+
+
+### Features
+
+* Esc cancels turns, Tab completes commands, [@image](https://github.com/image) prompts and /undo ([7b39b4b](https://github.com/maxgfr/harn/commit/7b39b4b3b765d8b6ae4b7811629e6763d39baafa))
+
 # [2.0.0](https://github.com/maxgfr/harn/compare/v1.2.0...v2.0.0) (2026-12-10)
 
 
