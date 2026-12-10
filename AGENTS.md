@@ -14,11 +14,13 @@ Modules:
 - `src/tools/{bash,read,write,edit}.rs` implement the four tools.
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
-- `src/agent.rs` owns the agent loop. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
+- `src/agent.rs` owns the agent loop. `src/agent/meter.rs` tracks turn and session costs and closes pending calls on budget stops. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
 - `src/hooks/` owns command discovery, dialect projections, decisions, subprocess supervision and the project trust manifest. `src/cli/hooks.rs` handles trust review and hook listings.
 - `src/permissions.rs` evaluates native permission rules on original and effective calls. Bind file operations to the checked target in the tool process, including sandbox helpers.
 - `src/customization.rs` loads prompt files and slash templates from user sources and verified project bytes. Expand templates once before submission hooks.
-- `src/context.rs` and `src/prompt.md` assemble the base prompt, project instructions and skills.
+- `src/context.rs` and `src/prompt.md` assemble the stable prompt prefix, compact skill index and session environment. Skill discovery and explicit invocation live in `context.rs`.
+- `src/pricing.rs` resolves rates and context tiers. `src/pricing/catalog.rs` refreshes the private daily price cache from models.dev and OpenRouter or the llm-models CLI.
+- `src/session/accounting.rs` recovers per-turn usage, reported costs and the saved prompt. `src/cli/usage.rs` groups session usage by UTC day, month, model or session.
 - `src/session.rs` owns conversation transcripts. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
 - `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard and terminal I/O.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.

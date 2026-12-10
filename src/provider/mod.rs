@@ -91,6 +91,9 @@ pub enum Event {
 }
 
 pub trait Provider {
+    fn long_cache_write(&self) -> bool {
+        false
+    }
     fn credential_vars(&self) -> &[String] {
         &[]
     }
@@ -367,6 +370,9 @@ struct Configured {
     vars: Vec<String>,
 }
 impl Provider for Configured {
+    fn long_cache_write(&self) -> bool {
+        self.inner.long_cache_write()
+    }
     fn credential_vars(&self) -> &[String] {
         &self.vars
     }
@@ -437,11 +443,12 @@ fn build(
         })
         .transpose()?;
     match api {
-        "anthropic" => Ok(Box::new(anthropic::Anthropic::new(
-            model.clone(),
-            base,
-            key.unwrap_or_default(),
-        ))),
+        "anthropic" => {
+            let mut provider =
+                anthropic::Anthropic::new(model.clone(), base, key.unwrap_or_default());
+            provider.cache_ttl = config.anthropic.cache_ttl;
+            Ok(Box::new(provider))
+        }
         "openai-responses" => Ok(Box::new(openai_responses::OpenAiResponses::new(
             model.clone(),
             base,

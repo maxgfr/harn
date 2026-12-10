@@ -51,6 +51,8 @@ pub(crate) fn locked(path: &Path, write: bool) -> io::Result<LockedFile> {
 #[serde(default)]
 pub struct Config {
     pub history: Option<bool>,
+    pub pricing: crate::pricing::PricingConfig,
+    pub max_cost_usd: Option<f64>,
     pub permissions: crate::permissions::Permissions,
     pub hooks: crate::hooks::HookConfig,
     pub hooks_import: Vec<crate::hooks::Import>,
@@ -62,6 +64,7 @@ pub struct Config {
     pub sandbox: Option<String>,
     pub network: Option<bool>,
     pub claude_code: ClaudeCodeConfig,
+    pub anthropic: AnthropicConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +129,19 @@ impl Config {
 
     pub fn load() -> io::Result<Self> {
         match crate::hooks::read_config(&harn_home()?.join("config.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Ok(bytes) => {
+                let config: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if config
+                    .max_cost_usd
+                    .is_some_and(|n| !n.is_finite() || n < 0.0)
+                    || config.pricing.models.values().any(|r| !r.valid())
+                {
+                    return Err(io::Error::other(
+                        "prices and max_cost_usd must be finite and nonnegative",
+                    ));
+                }
+                Ok(config)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -156,4 +171,19 @@ impl Default for ClaudeCodeConfig {
             args: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnthropicConfig {
+    pub cache_ttl: CacheTtl,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheTtl {
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
 }

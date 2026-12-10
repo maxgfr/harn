@@ -6,6 +6,7 @@ pub mod context;
 pub mod history;
 pub mod hooks;
 pub mod message;
+pub mod pricing;
 pub mod provider;
 pub mod sandbox;
 pub mod session;

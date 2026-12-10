@@ -23,6 +23,7 @@ const BUILTINS: &[&str] = &[
     "/login",
     "/new",
     "/sessions",
+    "/skills",
     "/history",
     "/compact",
     "/tools",

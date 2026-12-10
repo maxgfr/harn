@@ -58,6 +58,46 @@ impl Session {
         })
     }
 
+    pub fn for_usage(cwd: Option<&Path>) -> io::Result<Vec<Self>> {
+        let root = harn_home()?;
+        Self::protect_dirs(&root)?;
+        let project = cwd.map(crate::hooks::trust::project_root).transpose()?;
+        let mut sessions = Vec::new();
+        for dir in paths(&root.join("sessions"))?
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        {
+            for path in paths(&dir)?.into_iter().filter(|p| is_session(p)) {
+                let session = match Self::from_path(path.clone(), true) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "{}",
+                            crate::terminal::stderr(&format!(
+                                "harn: skipped session {}: {e}",
+                                path.display()
+                            ))
+                        );
+                        continue;
+                    }
+                };
+                if project.as_ref().is_none_or(|root| {
+                    session.header.cwd == *root
+                        || (session.header.cwd.starts_with(root)
+                            && session
+                                .header
+                                .cwd
+                                .ancestors()
+                                .find(|dir| dir.join(".git").exists())
+                                == Some(root.as_path()))
+                }) {
+                    sessions.push(session);
+                }
+            }
+        }
+        Ok(sessions)
+    }
+
     pub fn list(cwd: &Path) -> io::Result<Vec<SessionInfo>> {
         Self::list_at(&harn_home()?, cwd)
     }

@@ -645,3 +645,170 @@ fn debug_dump_redacts_credentials_and_keeps_model_request_intact() {
         );
     }
 }
+
+#[test]
+fn frozen_prefix_survives_compaction_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = server(
+        (0..5)
+            .map(|i| text_response(&format!("answer{i}")))
+            .collect(),
+    );
+    let instructions = dir.path().join("AGENTS.md");
+    std::fs::write(&instructions, "original project instructions").unwrap();
+    let first = json_events(cli(&dir, &url).args(["--json", "hi"]).output().unwrap());
+    let id = first.last().unwrap()["data"]["session"].as_str().unwrap();
+    std::fs::write(instructions, "modified instructions").unwrap();
+    let mut child = cli(&dir, &url)
+        .args(["--resume", id, "--repl"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"second\n/compact\nthird\nfourth\n/quit\n")
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let bodies = server.join().unwrap();
+    let sys = bodies[0]["system"][0]["text"].as_str().unwrap();
+    assert!(sys.find("<skills>").unwrap() < sys.find("original project instructions").unwrap());
+    assert!(
+        sys.find("original project instructions").unwrap() < sys.find("<environment>").unwrap()
+    );
+    for i in [1, 3, 4] {
+        assert_eq!(bodies[0]["system"], bodies[i]["system"]);
+        assert_eq!(bodies[0]["tools"], bodies[i]["tools"]);
+    }
+    assert_eq!(bodies[3]["messages"][0], bodies[4]["messages"][0]);
+    assert!(
+        bodies[3]["messages"][0]
+            .to_string()
+            .contains("Summary of earlier conversation")
+    );
+    assert!(!bodies[3]["messages"].to_string().contains("answer0"));
+    let report = cli(&dir, &url)
+        .env("HARN_OFFLINE", "1")
+        .args(["usage", "session", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&report.stdout).unwrap()[0]["turns"],
+        5
+    );
+}
+
+#[test]
+fn hourly_cache_control_and_estimated_turn_session_and_result_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    let config = json!({"anthropic":{"cache_ttl":"1h"}, "pricing":{"fetch":false,"models":{"anthropic/test":{"input":2,"output":10,"cache_read":0.1,"cache_write":2.5}}}});
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    let (url, server) = server(vec![text_response("ok"), text_response("again")]);
+    for (i, args) in [vec!["--json", "hi"], vec!["--json", "-c", "again"]]
+        .iter()
+        .enumerate()
+    {
+        let events = json_events(cli(&dir, &url).args(args).output().unwrap());
+        for event in events
+            .iter()
+            .filter(|e| e["type"] == "turn_end" || e["type"] == "result")
+        {
+            assert_eq!(event["data"]["cost_usd"], 0.00022);
+            assert_eq!(event["data"]["cost_source"], "override");
+            assert_eq!(event["data"]["session_cost_usd"], 0.00022 * (i + 1) as f64);
+        }
+    }
+    for body in server.join().unwrap() {
+        for part in [
+            &body["system"][0],
+            body["tools"].as_array().unwrap().last().unwrap(),
+            &body["messages"].as_array().unwrap().last().unwrap()["content"][0],
+        ] {
+            assert_eq!(
+                part["cache_control"],
+                json!({"type":"ephemeral","ttl":"1h"})
+            );
+        }
+    }
+    assert!(!home.join("prices.lock").exists());
+}
+
+#[test]
+fn budget_answers_whole_tool_batch_and_blocks_resume_before_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("config.json"),json!({"max_cost_usd":1.0,"pricing":{"models":{"anthropic/test":{"input":10000,"output":0}}}}).to_string()).unwrap();
+    let (url, server) = server(vec![vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":100}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write","input":{"path":"skip","content":"skip"}}}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"read","input":{"path":"skip"}}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ]]);
+    for args in [
+        vec!["--max-cost", "0.5", "--json", "hello"],
+        vec!["--continue", "again"],
+    ] {
+        let out = cli(&dir, &url).args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("reached --max-cost"));
+    }
+    assert_eq!(server.join().unwrap().len(), 1);
+    assert!(!dir.path().join("skip").exists());
+    let folder = std::fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = std::fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = std::fs::read_to_string(path).unwrap();
+    let last: Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    assert_eq!(last["message"]["content"].as_array().unwrap().len(), 2);
+    for b in last["message"]["content"].as_array().unwrap() {
+        assert_eq!(b["type"], "tool_result");
+        assert_eq!(b["is_error"], true);
+    }
+}
+
+#[test]
+fn one_shot_cache_share_and_cost_cover_each_model_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("harn");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({"pricing":{"models":{"anthropic/test":{"input":2,"output":10,"cache_read":0.1}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut first = text_response("one");
+    first[0]["message"]["usage"] = json!({"input_tokens":10,"cache_read_input_tokens":90});
+    first[4]["delta"]["stop_reason"] = json!("max_tokens");
+    let (url, server) = server(vec![first, text_response("two")]);
+    let events = json_events(cli(&dir, &url).args(["--json", "hi"]).output().unwrap());
+    let last = events.iter().rfind(|e| e["type"] == "turn_end").unwrap();
+    assert!(
+        last["data"]["status"]
+            .as_str()
+            .unwrap()
+            .contains("cache 45.0%")
+    );
+    assert_eq!(last["data"]["cost_usd"], 0.00022);
+    let result = &events.last().unwrap()["data"];
+    assert_eq!(result["cost_source"], "override");
+    assert!((result["cost_usd"].as_f64().unwrap() - 0.000269).abs() < 1e-12);
+    assert_eq!(result["session_cost_usd"], result["cost_usd"]);
+    assert_eq!(server.join().unwrap().len(), 2);
+}

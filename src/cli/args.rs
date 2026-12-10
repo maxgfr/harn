@@ -23,6 +23,7 @@ Options:
       --sandbox[=best-effort] Limit native tool writes to workspace, temp and spool (default: off)
                               Best effort runs unconfined if the OS sandbox is unavailable
       --no-network            Enable the sandbox and disable shell network access
+      --max-cost USD          Stop at the session cost limit (config: max_cost_usd)
       --max-turns N           Maximum native model turns (default: 100)
       --cwd DIR               Working directory (default: current directory)
       --account EMAIL         Select a saved ChatGPT email or account label
@@ -39,6 +40,10 @@ Commands:
   history [--all] [-n N] [--json] [QUERY]
                               List recent prompts (default: current directory, last 20)
   history --clear [--yes]     Delete prompt history across directories
+  skills                      List discovered skills, scopes and paths
+  usage [daily|monthly|session|model] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
+                              Report tokens, cache hit %, estimated USD, sessions and turns
+                              --project (default), --all, --json. Dates are inclusive UTC.
   sessions                    List sessions for the working directory
   doctor                      Check local setup without model calls
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
@@ -46,6 +51,11 @@ Commands:
   models chatgpt [--account EMAIL]
 
 Native customization:
+  /SKILL [args]               Invoke a discovered skill in the REPL or as a quoted prompt.
+                              harn skills lists SKILL.md paths. /help explains name collisions.
+  anthropic.cache_ttl         Cache breakpoint lifetime: 5m (default) or 1h
+  pricing.models              Override input, output and cache rates in USD per million tokens
+  pricing.source              catalogs (default) or llm-models. pricing.fetch=false uses disk only.
   permissions.allow/ask/deny  Combine user and trusted project rules (deny > ask > allow)
                               By default tools run automatically. Only a terminal REPL can ask.
                               --json emits permission_required and exits nonzero on an ask.
@@ -67,6 +77,7 @@ Examples:
 
 Environment:
   HARN_HOME                   Config, credentials, sessions and history (default: ~/.harn)
+  HARN_OFFLINE                Set to 1 to disable catalog fetching
   HARN_HISTORY                Set to 0 to disable prompt recording and recall
   HARN_MODEL                  Default model (overrides config default)
   HARN_REASONING              Default reasoning (CLI > env > config)
@@ -84,6 +95,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Options {
     pub history: super::history::Options,
+    pub usage: super::usage::Options,
+    pub max_cost: Option<f64>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub tools: Option<String>,
@@ -112,6 +125,8 @@ impl Options {
     pub fn parse() -> Result<Self> {
         let mut opts = Self {
             history: Default::default(),
+            usage: Default::default(),
+            max_cost: None,
             model: None,
             reasoning: None,
             tools: None,
@@ -154,6 +169,7 @@ impl Options {
                             .unwrap_or_else(|| "workspace".into()),
                     )
                 }
+                Long("max-cost") => opts.max_cost = Some(parser.value()?.parse()?),
                 Long("max-turns") => opts.max_turns = parser.value()?.parse()?,
                 Long("cwd") => opts.cwd = PathBuf::from(parser.value()?),
                 Long("quiet") | Short('q') => opts.quiet = true,
@@ -169,6 +185,16 @@ impl Options {
                 Long("resume") | Short('r') => opts.resume = Some(parser.value()?.string()?),
                 Long("no-session") => opts.no_session = true,
                 Long("repl") => opts.repl = true,
+                Long(flag @ ("since" | "until" | "all" | "project"))
+                    if opts.prompt.first().is_some_and(|s| s == "usage") =>
+                {
+                    match flag {
+                        "since" => opts.usage.since = Some(parser.value()?.string()?),
+                        "until" => opts.usage.until = Some(parser.value()?.string()?),
+                        "all" => opts.usage.all = true,
+                        _ => opts.usage.project = true,
+                    }
+                }
                 Long("all") if opts.prompt.first().is_some_and(|s| s == "history") => {
                     opts.history.all = true
                 }
@@ -196,6 +222,9 @@ impl Options {
     pub fn validate(&mut self) -> Result<()> {
         if let Some(level) = &self.reasoning {
             harn::config::validate_reasoning(level)?;
+        }
+        if self.max_cost.is_some_and(|n| !n.is_finite() || n < 0.0) {
+            return Err("--max-cost must be finite and nonnegative".into());
         }
         if self.max_turns == 0 {
             return Err("--max-turns must be positive".into());

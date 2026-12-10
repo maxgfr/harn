@@ -119,11 +119,12 @@ A resumed session uses its original working directory and model unless you expli
 | `/models` | List provider routes and aliases. |
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
+| `/skills`, `/<skill-name> [args]` | List skills or ask the model to read and apply one. |
 | `/sessions` | List sessions in this directory. |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
 | `/tools` | Show selected native tools. |
-| `/help` | Show commands. |
+| `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
 
 Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
@@ -132,7 +133,7 @@ Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`
 
 Set `HARN_DEBUG_REQUESTS=/path/to/directory` to save one owner-only JSON file per native model request attempt. Each file contains the request body and the names of the headers harn set. Credential fields, encrypted reasoning and recognized token-like strings are redacted. Dumps can contain source code, prompts and tool results.
 
-Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
+Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-cost`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
 
 ### Prompt history
 
@@ -246,7 +247,7 @@ A live check with secretgate screened a submitted credential and redacted a Bash
 
 ### Custom prompts and commands
 
-Native routes start with the embedded system prompt. `$HARN_HOME/SYSTEM.md` replaces that base, and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the runtime environment, project instructions and skills. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
+Native routes start with the embedded system prompt. `$HARN_HOME/SYSTEM.md` replaces that base, and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the skill index, project instructions and session environment. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
 
 Save this example as `$HARN_HOME/commands/review/api.md` (the default user directory is `~/.harn`).
 
@@ -376,6 +377,7 @@ Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Override the corresponding built-in API-key endpoint. |
 | `HARN_CLAUDE_BIN` | Path to the unmodified official Claude CLI. |
 | `HARN_SANDBOX` | Set native confinement to `off`, `workspace` or `best-effort`. |
+| `HARN_OFFLINE` | Set to `1` to disable pricing fetches. Model and tool networking have separate controls. |
 | `HARN_HISTORY` | Set to `0` to disable prompt recording and recall. |
 | `HARN_DEBUG_REQUESTS` | Directory for redacted native request bodies and header names. Dumps can still contain private prompts, code and tool results. |
 | `CODEX_HOME` | Locate imported Codex hooks when that import is enabled. |
@@ -386,8 +388,6 @@ Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
 harn sends the prompt, conversation and tool schemas to the selected model. It streams the reply, runs requested tools, appends their results and repeats until the model stops, the turn limit is reached or the user cancels. Transient HTTP and stream errors are retried up to four times. A retry after partial output is marked on stderr; only the successful attempt is saved. Native connections bound DNS resolution and connection setup to three seconds each and allow 300 seconds between reads. Cancellation shuts down active sockets. Automated retry waits are capped at 60 seconds. Streams allow up to 32 MiB per response, 8 MiB per frame and 100,000 frames. A provider output limit can trigger two text continuations. If a tool-call turn is cut off, harn records an error result for each call and asks the model to retry in smaller pieces. Three consecutive truncated tool-call turns end the prompt. Exhaustion returns the partial answer with a failure status.
 
 With tool hooks or permission rules configured, native calls run sequentially in call order. Otherwise, when a turn requests multiple reads, harn runs up to eight concurrently and returns results in call order. A turn containing bash, write or edit executes sequentially. Native model requests reuse HTTP connections across turns.
-
-Responses requests put the project instructions at the start of the input history and reuse a conversation cache key, including across saved-session resumes. With `--no-session`, each run gets a fresh key. ChatGPT plan requests also send the session routing headers. Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block for caching.
 
 ### Four tools
 
@@ -408,15 +408,72 @@ The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
 
 The [base prompt](src/prompt.md) is about 200 words. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
 
-Automatic discovery accepts regular files through symlink-free paths beneath each scan root. Instruction files and skill frontmatter are limited to 64 KiB each. Skills are discovered in `~/.claude/skills`, `~/.agents/skills` and project `.agents/skills` directories. Only their names, descriptions and paths are added to the prompt. The model reads relevant instructions on demand.
+Automatic discovery accepts regular files through symlink-free paths beneath each scan root. Instruction files and skill frontmatter are limited to 64 KiB each.
 
-### Sessions
+## Skills
+
+Run `harn skills` or `/skills` in the REPL to see each skill’s name, description, scope and source path. To write a project skill, save the following as `.agents/skills/review/SKILL.md`.
+
+```markdown
+---
+name: review
+description: Review a change for regressions and missing tests.
+---
+Read the diff, inspect the affected callers, and report findings with file and line references.
+```
+
+Invoke it with `harn "/review the parser change"` or type `/review the parser change` in the REPL. The model receives the skill name, path, a request to read the file first, and your arguments. Native submission hooks see the expanded instruction. An ordinary prompt carries only a 2 KiB index of names and one-line descriptions. Skills omitted from the index remain available by name.
+
+harn discovers `~/.claude/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md` and project `.agents/skills/*/SKILL.md` from the Git root down to the working directory. Later locations take precedence. Built-in slash commands take priority over native custom commands, followed by skills. `/help` identifies shadowed names.
+
+## Prompt caching
+
+Native requests start with the base prompt and its customizations, the compact skill index, and project instructions. The working directory, OS, date and Git status come last. harn saves this system prompt once and reuses its exact bytes after midnight, model switches, compaction and resume. Older sessions acquire a snapshot on their first new native prompt. Start a new session to pick up changed instructions.
+
+OpenAI Responses sends the system prompt as the first developer message. Responses and OpenRouter reuse a conversation cache key across turns and saved-session resumes. ChatGPT also receives session routing headers. Compaction makes a separate tool-free summary request, then replaces the active history once. Later turns append to the same summary prefix.
+
+Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block. The default cache lifetime is five minutes. Set `"anthropic": {"cache_ttl": "1h"}` in `config.json` for longer pauses between turns. Hourly writes cost twice the base input rate, compared with 1.25 times for five-minute writes. OpenRouter requests to `anthropic/*` mark the system and final message content parts. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+
+## Costs and usage
+
+```sh
+harn usage                                  # daily, current project
+harn usage monthly --all --since 2026-01-01 --until 2026-06-30
+harn usage model --project --json
+harn usage session
+harn --max-cost 0.50 "Review the failing tests"
+```
+
+The meter shows estimated turn and cumulative session USD. ChatGPT plan amounts are API equivalents. Claude Code supplies its own cumulative cost, tagged `reported`. harn counts each increase once. The cache percentage on the final meter line covers all model turns for that prompt.
+
+`harn usage` reads harn’s saved sessions, including compacted history. The report shows uncached input, cache reads and writes, output, cache hit percentage, session and turn counts, and USD at current prices. Cache hit percentage divides cache reads by all input tokens, including writes. A turn is one model response, including a compaction request. The default project scope includes the current Git worktree, or the current directory outside Git. Dates are inclusive and UTC. Older records without turn timestamps use the session’s creation date. A question mark flags an incomplete subtotal. JSON rows carry `unknown_turns`, `known_cost_usd` and a nullable `cost_usd`.
+
+harn fetches keyless pricing from models.dev with OpenRouter as fallback. It applies context tiers to each request’s total input, before aggregation. Ollama, LM Studio and custom providers on loopback addresses default to zero. Set per-model overrides in USD per million tokens. Overrides use the supplied cache rates for either lifetime. A missing cache rate uses the input rate. [models.dev catalog](https://models.dev/api.json) · [OpenRouter catalog](https://openrouter.ai/api/v1/models)
+
+```json
+{
+  "pricing": {
+    "models": {
+      "anthropic/claude-sonnet-5-5": {
+        "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5
+      }
+    }
+  },
+  "max_cost_usd": 1.00
+}
+```
+
+Pricing refreshes run in the background during conversations. A turn can finish before the first catalog arrives. Run `harn usage` to price the saved usage afterward. The merged table and fetch timestamp live in `$HARN_HOME/prices.json` with mode `0600`. Refreshes are limited to once per 24 hours. `HARN_OFFLINE=1` or `"pricing": {"fetch": false}` uses overrides and saved prices only. Set `"pricing": {"source": "llm-models"}` to read the installed CLI’s two JSON catalog commands. [llm-models CLI](https://github.com/maxgfr/llm-models/tree/main/packages/llm-models)
+
+`--max-cost USD` overrides `max_cost_usd`. The guard checks the session total on resume and after each model response. At the limit it records cancelled results for outstanding native tool calls and exits nonzero. A request already in progress can cross the limit before the provider reports usage. An unknown session total also stops a guarded run.
+
+## Sessions
 
 Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
 
-The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records are `message`, `tool_started`, `model_change`, `compaction` and `claude_session`. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
+The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `usage` (compaction requests) and `claude_session`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
 
-### JSON output
+## JSON output
 
 `harn --json` writes JSONL to stdout; diagnostics go to stderr. Events use the envelope `{"type":"...","data":...}`.
 
@@ -427,16 +484,16 @@ The first JSONL record is a `session` header with version, ID, working directory
 | `compacted` | Counts of messages summarized and output tokens. The summary is stored in the transcript. |
 | `tool_start` | {id, name, args} |
 | `tool_end` | {id, output, is_error} |
-| `turn_end` | {turn, usage, cumulative, context_tokens, status} |
+| `turn_end` | {turn, usage, cumulative, context_tokens, cost_usd, cost_source, session_cost_usd, status} |
 | `hook_message` | Hook status, user message or diagnostic. |
 | `permission_required` | Call ID, tool name, safe summary and reason when a rule or hook requires approval. |
 | `error` | Diagnostic string. |
-| `result` | {text, usage, session, is_error}; final record of the prompt. |
+| `result` | {text, usage, cost_usd, cost_source, session_cost_usd, session, is_error}. Cost and usage cover the prompt. |
 
 A Message contains role, tagged content blocks (`text`, `thinking`, `tool_call`, `tool_result`), model, usage and stop reason. Usage contains integer token counts.
 
 ```json
-{"type":"result","data":{"text":"Done.","usage":{"input":100,"output":2,"cache_read":0,"cache_write":0},"session":"a1b2c3d4","is_error":false}}
+{"type":"result","data":{"text":"Done.","usage":{"input":100,"output":2,"cache_read":0,"cache_write":0},"cost_usd":0.00022,"cost_source":"override","session_cost_usd":0.00022,"session":"a1b2c3d4","is_error":false}}
 ```
 
 The result includes the final answer with its text continuations and total usage across the prompt’s turns. Human TTY output filters terminal control sequences. JSON and transcripts retain the original text. Session is null with `--no-session` or before a session is created. JSON-mode errors and cancellation exit with code 1. In the REPL a result is emitted per turn; both human and JSON sessions exit with code 1 after a failed turn, an invalid command or an unfinished multiline prompt.

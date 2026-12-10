@@ -133,6 +133,17 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+impl Usage {
+    pub fn total_input(self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+    pub fn cache_percent(self) -> f64 {
+        100.0 * self.cache_read as f64 / self.total_input().max(1) as f64
+    }
+}
+
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
         self.input = self.input.saturating_add(other.input);

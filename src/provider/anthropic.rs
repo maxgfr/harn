@@ -14,6 +14,7 @@ pub struct Anthropic {
     base_url: String,
     http: StreamingClient,
     api_key: String,
+    pub cache_ttl: crate::config::CacheTtl,
 }
 
 fn adaptive(model: &str) -> bool {
@@ -60,10 +61,15 @@ impl Anthropic {
             base_url: base_url.into(),
             http: StreamingClient::new(false),
             api_key: api_key.into(),
+            cache_ttl: Default::default(),
         }
     }
 
     fn payload(&self, req: &Request) -> Value {
+        let cache = match self.cache_ttl {
+            crate::config::CacheTtl::FiveMinutes => json!({"type":"ephemeral"}),
+            crate::config::CacheTtl::OneHour => json!({"type":"ephemeral","ttl":"1h"}),
+        };
         let mut messages: Vec<Value> = req.messages.iter().map(|m| {
             let blocks: Vec<Value> = m.content.iter().filter_map(|b| Some(match b {
                 Block::Text { text } => json!({"type":"text","text":text}),
@@ -92,18 +98,17 @@ impl Anthropic {
                     || (b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.is_empty()))
             })
         {
-            last["cache_control"] = json!({"type":"ephemeral"});
+            last["cache_control"] = cache.clone();
         }
         let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true});
         body["messages"] = Value::Array(messages);
         if !req.system.is_empty() {
-            body["system"] =
-                json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
+            body["system"] = json!([{"type":"text","text":req.system,"cache_control":cache}]);
         }
         if !req.tools.is_empty() {
             let mut tools: Vec<_> = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters,"eager_input_streaming":true})).collect();
             if let Some(last) = tools.last_mut() {
-                last["cache_control"] = json!({"type":"ephemeral"});
+                last["cache_control"] = cache.clone();
             }
             body["tools"] = Value::Array(tools);
         }
@@ -173,6 +178,9 @@ fn update_usage(usage: &mut Usage, value: &Value) {
 }
 
 impl Provider for Anthropic {
+    fn long_cache_write(&self) -> bool {
+        self.cache_ttl == crate::config::CacheTtl::OneHour
+    }
     fn default_max_tokens(&self) -> u32 {
         if adaptive(&self.model.model) {
             64000

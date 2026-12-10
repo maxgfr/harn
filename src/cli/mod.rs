@@ -5,6 +5,7 @@ mod history;
 mod hooks;
 mod output;
 mod repl;
+mod usage;
 
 use args::{Options, Result};
 use harn::{
@@ -39,6 +40,24 @@ fn list_sessions(cwd: &Path, to_stderr: bool) -> Result<()> {
         } else {
             println!("{}", harn::terminal::stdout(&line));
         }
+    }
+    Ok(())
+}
+
+fn list_skills(cwd: &Path, mut out: impl io::Write) -> Result<()> {
+    for s in harn::context::skills(cwd) {
+        let line = format!(
+            "/{}  {}  [{}] {}",
+            s.name,
+            s.description,
+            s.scope,
+            s.path.display()
+        );
+        let line = match s.shadowed_by {
+            Some(path) => format!("{line} (shadowed by {})", path.display()),
+            None => line,
+        };
+        writeln!(out, "{}", harn::terminal::Filter::default().push(&line))?;
     }
     Ok(())
 }
@@ -245,10 +264,20 @@ impl App {
                 Some(s) => tools::select(s)?,
                 None => tools::default_tools(),
             };
-            let mut agent =
-                Agent::with_backend(backend, self.model.clone(), tools, self.opts.cwd.clone());
+            let cwd = self.opts.cwd.clone();
+            let mut agent = if self.pending_session.is_some() {
+                Agent::with_system(backend, self.model.clone(), tools, cwd, String::new())
+            } else {
+                Agent::with_backend(backend, self.model.clone(), tools, cwd)
+            };
             if matches!(agent.backend, Backend::Native(_)) {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
+            }
+            agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
+            if self.opts.json || !self.opts.quiet || agent.meter.max_cost_usd.is_some() {
+                agent.meter.prices =
+                    harn::pricing::Prices::new(&self.config, harn::config::harn_home()?);
+                agent.meter.prices.prepare(&self.model);
             }
             agent.history = self.history.clone();
             agent.max_turns = self.opts.max_turns;
@@ -262,13 +291,10 @@ impl App {
             agent.hook_source = self.hook_source.clone();
             agent.reasoning = self.reasoning.clone();
             agent.cancel = self.signals.cancel.clone();
-            if !self.opts.no_session {
-                let session = match self.pending_session.take() {
-                    Some(session) => session,
-                    None => Session::create(&self.opts.cwd, &self.model)?,
-                };
-                agent.attach_session(session)?;
-                self.pending_session = None;
+            if let Some(session) = self.pending_session.take() {
+                agent.resume(session)?;
+            } else if !self.opts.no_session {
+                agent.attach_session(Session::create(&self.opts.cwd, &self.model)?)?;
             }
             self.agent = Some(agent);
         }
@@ -390,7 +416,11 @@ impl App {
             output.event(AgentEvent::Error("turn cancelled".into()));
             eprintln!("harn: turn cancelled");
         }
+        agent.meter.prices.poll(false);
         output.finish(agent, result.is_err() || cancelled)?;
+        if agent.meter.prices.take_failure() {
+            output::status(output::PRICE_NOTE)?;
+        }
         Ok(if cancelled && !json {
             ExitCode::from(130)
         } else if result.is_err() || cancelled {
@@ -467,7 +497,16 @@ pub fn run() -> Result<ExitCode> {
         opts.history.run(&opts.cwd, &opts.prompt[1..], opts.json)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if command == Some("skills") && opts.prompt.len() == 1 {
+        list_skills(&opts.cwd, io::stdout().lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = Config::load()?;
+    if command == Some("usage") {
+        opts.usage
+            .run(&config, &opts.cwd, &opts.prompt[1..], opts.json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if matches!(command, Some("hooks" | "trust")) {
         if opts.json {
             return Err("--json is for conversation output".into());
@@ -585,7 +624,7 @@ pub fn run() -> Result<ExitCode> {
     } else if !text.trim().is_empty() {
         code = app.turn(&text, false)?;
     }
-    if repl && keep_reading {
+    if repl && keep_reading && !app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
         let repl_code = repl::run(&mut app)?;
         if code == ExitCode::SUCCESS {
             code = repl_code;

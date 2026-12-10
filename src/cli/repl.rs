@@ -19,6 +19,7 @@ const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /models                List available provider routes
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
+/skills                List skills, scopes and paths (invoke with /name [args])
 /sessions              List sessions for this directory
 /history [QUERY]       List recent prompts in this directory
 /compact [focus]       Summarize earlier context without tools
@@ -40,8 +41,31 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         "/quit" => return Ok(false),
         "/help" => {
             eprintln!("{HELP}");
-            if app.model.provider != "claude-code" {
-                for line in app.native_hooks()?.customization.help() {
+            let skills = harn::context::skills(&app.opts.cwd);
+            let custom = if app.model.provider == "claude-code" {
+                None
+            } else {
+                Some(&app.native_hooks()?.customization)
+            };
+            for s in skills {
+                let name = format!("/{}", s.name);
+                let shadow = if harn::customization::is_builtin(&name) {
+                    " (shadowed by built-in)".into()
+                } else if custom.is_some_and(|c| c.contains(&name)) {
+                    " (shadowed by custom command)".into()
+                } else if let Some(path) = s.shadowed_by {
+                    format!(" (shadowed by {})", path.display())
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "{}",
+                    harn::terminal::Filter::default()
+                        .push(&format!("{name}  {} [skill]{shadow}", s.description))
+                );
+            }
+            if let Some(commands) = custom {
+                for line in commands.help() {
                     eprintln!("{}", harn::terminal::Filter::default().push(&line));
                 }
             }
@@ -78,6 +102,7 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             }
         }
         "/new" => app.new_session()?,
+        "/skills" => super::list_skills(&app.opts.cwd, io::stderr().lock())?,
         "/sessions" => list_sessions(&app.opts.cwd, true)?,
         "/history" => history::Options::default().list(
             &harn::history::History::new(harn::config::harn_home()?),
@@ -107,8 +132,11 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
                 eprintln!("Claude Code manages its own tools.");
             }
         }
-        _ if app.model.provider != "claude-code"
-            && app.native_hooks()?.customization.contains(name) =>
+        _ if (app.model.provider != "claude-code"
+            && app.native_hooks()?.customization.contains(name))
+            || harn::context::skills(&app.opts.cwd)
+                .iter()
+                .any(|s| name.strip_prefix('/') == Some(&s.name)) =>
         {
             *failed |= app.turn(text, false)? != ExitCode::SUCCESS;
         }
@@ -172,6 +200,9 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
     let mut failed = false;
     let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
     loop {
+        if app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
+            break;
+        }
         let text = if let Some(tty) = &mut tty {
             let history = match &app.history {
                 Some(store) => store.recall(&app.opts.cwd)?,

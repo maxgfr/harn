@@ -187,6 +187,14 @@ fn refresh_rotation_models_and_terminal_error() {
 fn plan_payload_and_unauthorized_retry() {
     let dir = tempfile::tempdir().unwrap();
     account(&dir, true);
+    fs::write(
+        dir.path().join("config.json"),
+        json!({"pricing":{"models":{
+            "openai/test":{"input":2,"output":10,"cache_read":0.1}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let stream = [
         json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
         json!({"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":2,"input_tokens_details":{"cached_tokens":20}}}}),
@@ -204,6 +212,11 @@ fn plan_payload_and_unauthorized_retry() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains(" · plan"));
+    let meter = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        meter.contains("cache 20.0%") && meter.contains("≈$0.0002 api-equiv"),
+        "{meter}"
+    );
     let requests = handle.join().unwrap();
     assert!(
         requests[0]

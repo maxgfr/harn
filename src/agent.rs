@@ -3,6 +3,8 @@ pub use event::{AgentEvent, ApprovalRequest};
 /// Present a single approval request. Returning true approves this call only.
 pub type ApprovalCallback = Box<dyn FnMut(&ApprovalRequest) -> bool>;
 mod compaction;
+mod meter;
+pub use meter::Meter;
 mod hooks;
 use crate::hooks::{Event as HookEvent, Hooks};
 mod tool_batch;
@@ -30,6 +32,8 @@ pub struct Agent {
     pub model: ModelRef,
     pub tools: Vec<Box<dyn Tool>>,
     pub system: String,
+    frozen_system: Option<String>,
+    pub meter: Meter,
     pub messages: Vec<Message>,
     pub cwd: PathBuf,
     pub max_turns: usize,
@@ -166,12 +170,20 @@ fn store_results(
 impl Agent {
     pub fn attach_session(&mut self, mut session: Session) -> Result<(), ProviderError> {
         session.claim().map_err(storage_error)?;
-        let (_, messages, model, claude_id) = session.load().map_err(storage_error)?;
+        let ((_, messages, model, claude_id), accounting) =
+            session.load_accounted().map_err(storage_error)?;
         self.end_hooks("resume", &mut |_| {});
         if !messages.is_empty() {
             self.hook_source = "resume".into();
         }
         self.session_id = session.header.id.clone();
+        self.frozen_system = accounting.system;
+        self.meter.turns = accounting.turns;
+        self.meter.claude_total = if self.model == model {
+            accounting.claude_total
+        } else {
+            0.0
+        };
         self.messages = messages;
         if self.model != model {
             session
@@ -192,6 +204,7 @@ impl Agent {
     ) -> Result<(), ProviderError> {
         self.flush_pending_results()?;
         if self.model != model {
+            self.meter.claude_total = 0.0;
             if let Some(session) = &self.session {
                 session.append_model_change(&model).map_err(storage_error)?;
             }
@@ -229,6 +242,27 @@ impl Agent {
         tools: Vec<Box<dyn Tool>>,
         cwd: PathBuf,
     ) -> Self {
+        let system = context::system_prompt(&cwd);
+        Self::with_system(backend, model, tools, cwd, system)
+    }
+
+    /// Resume with the saved prompt, including its original environment snapshot.
+    pub fn resume(&mut self, session: Session) -> Result<(), ProviderError> {
+        self.attach_session(session)?;
+        self.system = self
+            .frozen_system
+            .clone()
+            .unwrap_or_else(|| context::system_prompt(&self.cwd));
+        Ok(())
+    }
+
+    pub fn with_system(
+        backend: Backend,
+        model: ModelRef,
+        tools: Vec<Box<dyn Tool>>,
+        cwd: PathBuf,
+        system: String,
+    ) -> Self {
         let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
         let max_tokens = match &backend {
             Backend::Native(p) => p.default_max_tokens(),
@@ -251,7 +285,9 @@ impl Agent {
             history: None,
             model,
             tools,
-            system: context::system_prompt(&cwd),
+            system,
+            frozen_system: None,
+            meter: Meter::default(),
             messages: vec![],
             tool_ctx,
             cwd,
@@ -268,6 +304,30 @@ impl Agent {
             start_context: String::new(),
             pending_results: None,
         }
+    }
+
+    fn request_system(&mut self) -> Result<String, ProviderError> {
+        if let Some(system) = &self.frozen_system {
+            return Ok(system.clone());
+        }
+        let mut system = self.system.clone();
+        if let Some(policy) = &self.tool_ctx.sandbox {
+            let at = system
+                .rfind("\n</environment>\n")
+                .map_or(system.len(), |pos| pos + 1);
+            let network = if policy.network { "on" } else { "off" };
+            system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
+        }
+        if let Some(base) = &self.hooks.customization.base
+            && system.starts_with(context::PROMPT)
+        {
+            system.replace_range(..context::PROMPT.len(), base);
+        }
+        if let Some(s) = &self.session {
+            s.append_system(&system).map_err(storage_error)?;
+        }
+        self.frozen_system = Some(system.clone());
+        Ok(system)
     }
 
     fn flush_pending_results(&mut self) -> Result<(), ProviderError> {
@@ -308,7 +368,7 @@ impl Agent {
         text: impl Into<String>,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
-        self.flush_pending_results()?;
+        self.begin_meter()?;
         let text = text.into();
         let text = if matches!(self.backend, Backend::Native(_)) {
             self.screen_prompt(text, on)?
@@ -320,7 +380,7 @@ impl Agent {
             if !crate::customization::is_builtin(name) {
                 self.record_prompt(&text)?;
             }
-            text
+            context::expand_skill(&self.cwd, &text).unwrap_or(text)
         };
         push(
             &mut self.messages,
@@ -364,28 +424,21 @@ impl Agent {
                     }
                 };
                 let usage = turn.message.usage.unwrap_or_default();
-                push(&mut self.messages, &self.session, turn.message)?;
+                if previous != backend.session_id {
+                    self.meter.claude_total = 0.0;
+                }
+                self.save_assistant(turn.message, turn.cost)?;
                 let input = usage
                     .input
                     .saturating_add(usage.cache_read)
                     .saturating_add(usage.cache_write);
-                let mut status = format!(
+                let status = format!(
                     "turn 1 · top-level in {} (cache {}) · out {}",
                     compact(input),
                     compact(usage.cache_read),
                     compact(usage.output)
                 );
-                if let Some(cost) = turn.cost {
-                    status.push_str(&format!(" · session ≈${cost:.2} api-equiv"));
-                }
-                on(AgentEvent::TurnEnd {
-                    turn: 1,
-                    usage,
-                    cumulative: usage,
-                    context_tokens: None,
-                    status,
-                });
-                return Ok(());
+                return self.end_turn(1, usage, None, status, on);
             }
         };
         self.tool_ctx.cwd = self.cwd.clone();
@@ -400,19 +453,7 @@ impl Agent {
             .enumerate()
             .map(|(i, s)| (s.name.clone(), i))
             .collect();
-        let mut system = self.system.clone();
-        if let Some(policy) = &self.tool_ctx.sandbox {
-            let at = system
-                .find("\n</environment>\n")
-                .map_or(system.len(), |pos| pos + 1);
-            let network = if policy.network { "on" } else { "off" };
-            system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
-        }
-        if let Some(base) = &self.hooks.customization.base
-            && system.starts_with(context::PROMPT)
-        {
-            system.replace_range(..context::PROMPT.len(), base);
-        }
+        let system = self.request_system()?;
         let mut req = Request {
             system,
             session_id: self.session_id.clone(),
@@ -488,14 +529,8 @@ impl Agent {
                 on(AgentEvent::Error(e.to_string()));
                 return Err(e);
             }
-            push(&mut self.messages, &self.session, assistant)?;
-            on(AgentEvent::TurnEnd {
-                turn,
-                usage,
-                cumulative,
-                context_tokens: Some(context_tokens),
-                status,
-            });
+            self.save_assistant(assistant, None)?;
+            self.end_turn(turn, cumulative, Some(context_tokens), status, on)?;
             let cancelled =
                 self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted);
             if !cancelled && stop == Some(StopReason::Length) && !calls.is_empty() {

@@ -80,9 +80,11 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    pub scope: &'static str,
+    pub shadowed_by: Option<PathBuf>,
 }
 
-fn skill(root: &Path, path: PathBuf) -> Option<Skill> {
+fn skill(root: &Path, path: PathBuf, scope: &'static str) -> Option<Skill> {
     let mut lines = BufReader::new(regular(root, &path)?.take(LIMIT + 1)).lines();
     if lines.next()?.ok()?.trim() != "---" {
         return None;
@@ -119,7 +121,11 @@ fn skill(root: &Path, path: PathBuf) -> Option<Skill> {
         return None;
     }
     Some(Skill {
-        name: name?,
+        name: name.filter(|s| {
+            !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains(char::is_control)
+        })?,
+        scope,
+        shadowed_by: None,
         description,
         path,
     })
@@ -139,20 +145,20 @@ fn project_dirs<'a>(cwd: &'a Path, root: Option<&Path>) -> Vec<&'a Path> {
 }
 
 fn discover_skills(dirs: &[&Path]) -> Vec<Skill> {
-    let mut skills = BTreeMap::new();
+    let mut skills = BTreeMap::<String, Vec<Skill>>::new();
     let mut roots = vec![];
     if let Ok(home) = home_dir() {
         for name in [".claude/skills", ".agents/skills"] {
-            roots.push((home.clone(), home.join(name)));
+            roots.push((home.clone(), home.join(name), "user"));
         }
     }
     if let Some(project) = dirs.first() {
         roots.extend(
             dirs.iter()
-                .map(|dir| (project.to_path_buf(), dir.join(".agents/skills"))),
+                .map(|dir| (project.to_path_buf(), dir.join(".agents/skills"), "project")),
         );
     }
-    for (base, root) in roots {
+    for (base, root, scope) in roots {
         if !root
             .ancestors()
             .take_while(|p| *p != base)
@@ -161,14 +167,25 @@ fn discover_skills(dirs: &[&Path]) -> Vec<Skill> {
             continue;
         }
         if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                if let Some(s) = skill(&base, entry.path().join("SKILL.md")) {
-                    skills.insert(s.name.clone(), s);
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if let Some(s) = skill(&base, path.join("SKILL.md"), scope) {
+                    skills.entry(s.name.clone()).or_default().push(s);
                 }
             }
         }
     }
-    skills.into_values().collect()
+    let mut list = Vec::new();
+    for mut matches in skills.into_values() {
+        let winner = matches.pop().expect("group contains a skill");
+        for s in &mut matches {
+            s.shadowed_by = Some(winner.path.clone());
+        }
+        list.push(winner);
+        list.extend(matches);
+    }
+    list
 }
 
 pub fn skills(cwd: &Path) -> Vec<Skill> {
@@ -177,39 +194,69 @@ pub fn skills(cwd: &Path) -> Vec<Skill> {
     discover_skills(&project_dirs(&cwd, root.as_deref()))
 }
 
+const SKILL_INDEX_BYTES: usize = 2048;
+
+fn skill_index(skills: &[Skill]) -> String {
+    let mut index = String::new();
+    let active = skills.iter().filter(|s| s.shadowed_by.is_none());
+    let count = active.clone().count();
+    for (i, skill) in active.enumerate() {
+        let description: String = skill.description.chars().take(160).collect();
+        let line = format!("- {}: {}\n", skill.name, description);
+        let tail = format!("+{} more, run harn skills\n", count - i);
+        if index.len() + line.len() + tail.len() > SKILL_INDEX_BYTES {
+            index.push_str(&tail);
+            break;
+        }
+        index.push_str(&line);
+    }
+    index
+}
+
+pub fn expand_skill(cwd: &Path, text: &str) -> Option<String> {
+    let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = command.strip_prefix('/')?;
+    if crate::customization::is_builtin(command) {
+        return None;
+    }
+    let skill = skills(cwd).into_iter().find(|s| s.name == name)?;
+    let mut instruction = format!(
+        "Use the skill {name} ({}): read its SKILL.md first",
+        skill.path.display()
+    );
+    if !args.trim().is_empty() {
+        instruction.push('\n');
+        instruction.push_str(args.trim());
+    }
+    Some(instruction)
+}
+
 pub fn system_prompt(cwd: &Path) -> String {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
     let root = command(&cwd, "git", &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let date = command(&cwd, "date", &["+%Y-%m-%d"]).unwrap_or_else(|| "unknown".into());
-    let mut prompt = format!(
-        "{PROMPT}\n<environment>\ncwd: {}\nOS: {}\ndate: {date}\ngit repo: {}\n</environment>\n<project_instructions>\n",
-        cwd.display(),
-        std::env::consts::OS,
-        if root.is_some() { "yes" } else { "no" }
-    );
+    let dirs = project_dirs(&cwd, root.as_deref());
+    let mut prompt = format!("{PROMPT}\n<skills>\n");
+    prompt.push_str(&skill_index(&discover_skills(&dirs)));
+    prompt.push_str("</skills>\n<project_instructions>\n");
     if let Ok(home) = harn_home()
         && let global = home.join("AGENTS.md")
         && let Some(content) = instruction(&home, &global)
     {
         let _ = writeln!(prompt, "## {}\n{content}", global.display());
     }
-    let dirs = project_dirs(&cwd, root.as_deref());
     for dir in &dirs {
         if let Some((path, content)) = instructions(dirs[0], dir) {
             let _ = writeln!(prompt, "## {}\n{content}", path.display());
         }
     }
-    prompt.push_str("</project_instructions>\n<skills>\n");
-    for skill in discover_skills(&dirs) {
-        let _ = writeln!(
-            prompt,
-            "- {}: {} ({})",
-            skill.name,
-            skill.description,
-            skill.path.display()
-        );
-    }
-    prompt.push_str("</skills>\n");
+    let _ = writeln!(
+        prompt,
+        "</project_instructions>\n<environment>\ncwd: {}\nOS: {}\ndate: {date}\ngit repo: {}\n</environment>",
+        cwd.display(),
+        std::env::consts::OS,
+        if root.is_some() { "yes" } else { "no" }
+    );
     prompt
 }
 
@@ -235,7 +282,7 @@ mod tests {
         assert!(instructions(dir.path(), dir.path()).is_none());
         let path = dir.path().join("SKILL.md");
         fs::write(&path, "---\nname: truncated\n").unwrap();
-        assert!(skill(dir.path(), path).is_none());
+        assert!(skill(dir.path(), path, "project").is_none());
     }
 
     #[test]
@@ -257,7 +304,7 @@ mod tests {
             "---\nname: test-skill\ndescription: >-\n  First line.\n  Second line.\n---\nBody",
         )
         .unwrap();
-        let entry = skill(dir.path(), path.clone()).unwrap();
+        let entry = skill(dir.path(), path.clone(), "project").unwrap();
         assert_eq!(entry.name, "test-skill");
         assert_eq!(entry.description, "First line. Second line.");
         assert_eq!(entry.path, path);
@@ -272,7 +319,10 @@ mod tests {
         let mut data = b"---\nname: bounded-test-example\ndescription: useful\n---\n".to_vec();
         data.extend(vec![0xff; LIMIT as usize + 1]);
         fs::write(&path, data).unwrap();
-        assert_eq!(skill(outside.path(), path).unwrap().description, "useful");
+        assert_eq!(
+            skill(outside.path(), path, "user").unwrap().description,
+            "useful"
+        );
         fs::create_dir(dir.path().join(".agents")).unwrap();
         symlink(outside.path(), dir.path().join(".agents/skills")).unwrap();
         assert!(

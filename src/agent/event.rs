@@ -32,6 +32,9 @@ pub enum AgentEvent {
         cumulative: Usage,
         context_tokens: Option<u64>,
         status: String,
+        cost_usd: Option<f64>,
+        cost_source: Option<String>,
+        session_cost_usd: Option<f64>,
     },
     Compacted {
         messages: usize,

@@ -8,6 +8,9 @@ use std::io::{self, IsTerminal, Write};
 
 use super::args::Result;
 
+pub(super) const PRICE_NOTE: &str =
+    "[harn] pricing refresh unavailable. Using saved prices where available.";
+
 pub fn status(line: &str) -> Result<()> {
     let line = harn::terminal::stderr(line);
     let mut err = io::stderr().lock();
@@ -27,9 +30,16 @@ pub fn json_line(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-pub fn result(text: &str, usage: Usage, session: Option<&str>, is_error: bool) -> Result<()> {
+pub fn result(
+    text: &str,
+    usage: Usage,
+    session: Option<&str>,
+    is_error: bool,
+    cost: (Option<f64>, Option<&str>),
+    session_cost: Option<f64>,
+) -> Result<()> {
     json_line(
-        &json!({"type":"result","data":{"text":text,"usage":usage,"session":session,"is_error":is_error}}),
+        &json!({"type":"result","data":{"text":text,"usage":usage,"session":session,"is_error":is_error,"cost_usd":cost.0,"cost_source":cost.1,"session_cost_usd":session_cost}}),
     )
 }
 
@@ -37,7 +47,7 @@ pub fn failure(message: &str, json: bool, session: Option<&str>) -> Result<()> {
     eprintln!("harn: {}", harn::terminal::stderr(message));
     if json {
         json_line(&AgentEvent::Error(message.into()))?;
-        result("", Usage::default(), session, true)?;
+        result("", Usage::default(), session, true, (None, None), None)?;
     }
     Ok(())
 }
@@ -193,6 +203,8 @@ impl TurnOutput {
                 self.usage,
                 agent.session.as_ref().map(|s| s.header.id.as_str()),
                 error,
+                agent.meter.prompt_cost(),
+                agent.meter.session_cost(),
             )
         } else {
             let mut out = io::stdout().lock();

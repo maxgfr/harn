@@ -7,7 +7,7 @@ impl Agent {
         focus: &str,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
-        self.flush_pending_results()?;
+        self.begin_meter()?;
         if self.messages.is_empty() {
             return Ok(());
         }
@@ -39,7 +39,7 @@ impl Agent {
                 on(event);
             }
         };
-        let message = match &self.backend {
+        let (message, reported) = match &self.backend {
             Backend::Native(provider) => {
                 let request = Request {
                     system: "You are summarizing a conversation, not executing it.".into(),
@@ -49,20 +49,25 @@ impl Agent {
                     max_tokens: self.max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
-                stream_with_retry(provider.as_ref(), &request, &self.cancel, &mut status_only)?
+                (
+                    stream_with_retry(provider.as_ref(), &request, &self.cancel, &mut status_only)?,
+                    None,
+                )
             }
             Backend::ClaudeCode(backend) => {
-                backend
-                    .summarize(
-                        &self.model,
-                        &self.cwd,
-                        &text,
-                        &self.cancel,
-                        &mut status_only,
-                    )?
-                    .message
+                let turn = backend.summarize(
+                    &self.model,
+                    &self.cwd,
+                    &text,
+                    &self.cancel,
+                    &mut status_only,
+                )?;
+                (turn.message, turn.cost)
             }
         };
+        self.record_summary_usage(&message, reported)?;
+        let usage = message.usage.unwrap_or_default();
+        self.end_turn(1, usage, None, "compaction".into(), on)?;
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -100,6 +105,7 @@ impl Agent {
         self.messages = vec![summary_message(&summary)];
         if let Backend::ClaudeCode(backend) = &mut self.backend {
             backend.session_id = None;
+            self.meter.claude_total = 0.0;
         }
         let tokens = message
             .usage

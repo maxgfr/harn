@@ -1,0 +1,95 @@
+//! Read the append-only ledger, including history removed from active context.
+use super::*;
+use crate::pricing::TurnUsage;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(crate) struct TurnMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Accounting {
+    pub turns: Vec<TurnUsage>,
+    pub system: Option<String>,
+    pub claude_total: f64,
+}
+
+impl Accounting {
+    pub(super) fn observe(&mut self, entry: &Entry, model: &ModelRef, created: &str) {
+        match entry {
+            Entry::Message { message, meta, .. } if message.role == Role::Assistant => {
+                let reported_usd = meta.total_cost_usd.map(|total| {
+                    let delta = reported_delta(self.claude_total, total);
+                    self.claude_total = total;
+                    delta
+                });
+                self.turns.push(TurnUsage {
+                    model: message.model.as_ref().unwrap_or(model).clone(),
+                    usage: message.usage,
+                    timestamp: meta.timestamp.as_deref().unwrap_or(created).into(),
+                    long_write: meta.long_write,
+                    reported_usd,
+                });
+            }
+            Entry::SystemPrompt { text } => self.system = Some(text.clone()),
+            Entry::Usage { turn } => self.turns.push(turn.clone()),
+            Entry::ClaudeSession { .. } | Entry::Compaction { .. } | Entry::ModelChange { .. } => {
+                self.claude_total = 0.0
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Session {
+    pub fn usage(&self) -> io::Result<Vec<TurnUsage>> {
+        let mut reader = BufReader::new(open_regular(&self.path, false)?);
+        let header = read_header(&mut reader)?;
+        let mut model: ModelRef = header.model.parse().map_err(io::Error::other)?;
+        let mut state = Accounting::default();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+                break;
+            }
+            let entry =
+                serde_json::from_slice(&line).map_err(|_| invalid("invalid session record"))?;
+            state.observe(&entry, &model, &header.created);
+            if let Entry::ModelChange { model: next } = entry {
+                model = next.parse().map_err(io::Error::other)?;
+            }
+        }
+        Ok(state.turns)
+    }
+
+    pub(crate) fn append_system(&self, text: &str) -> io::Result<()> {
+        self.append(Entry::SystemPrompt { text: text.into() })
+    }
+
+    pub(crate) fn append_usage(&self, turn: TurnUsage) -> io::Result<()> {
+        self.append(Entry::Usage { turn })
+    }
+
+    pub(crate) fn append_turn(&self, message: &Message, meta: TurnMeta) -> io::Result<()> {
+        self.append(Entry::Message {
+            message: message.clone(),
+            journaled: message.role == Role::Assistant,
+            meta,
+        })
+    }
+}
+
+/// A new Claude conversation (or a reset reported counter) starts from zero.
+pub(crate) fn reported_delta(previous: f64, total: f64) -> f64 {
+    if total < previous {
+        total
+    } else {
+        total - previous
+    }
+}

@@ -976,11 +976,9 @@ fn custom_prompts_use_the_trusted_order_and_remain_stable_within_a_session() {
         let sys = req[0]["messages"][0]["content"].as_str().unwrap();
         assert_eq!(req[1]["messages"][0]["content"], sys);
         if trusted {
-            assert!(
-                sys.starts_with("project base\n\nuser appendix\n\nproject appendix\n<environment>")
-            );
+            assert!(sys.starts_with("project base\n\nuser appendix\n\nproject appendix\n<skills>"));
         } else {
-            assert!(sys.starts_with("user base\n\nuser appendix\n<environment>"));
+            assert!(sys.starts_with("user base\n\nuser appendix\n<skills>"));
             assert!(!sys.contains("project appendix"));
         }
         assert!(sys.contains("<skills>"));
@@ -1213,4 +1211,130 @@ fn one_shot_deny_only_bash_rules_leave_ordinary_pipelines_automatic() {
         .collect();
     assert!(response[0].starts_with("60000\n"), "{response:?}");
     assert!(response[1].contains("denied by permission rule"));
+}
+
+#[test]
+fn skills_list_invoke_and_resolve_slash_collisions() {
+    let p = Project::new();
+    for (root, name) in [(&p.work, "pdf"), (&p.home, "review"), (&p.work, "tools")] {
+        markdown(
+            root.join(".agents/skills").join(name).join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: Help with {name}\n---\nprivate-skill-body"),
+        );
+    }
+    markdown(p.home.join(".harn/commands/review.md"), "custom review");
+    let list = checked(p.command(&["skills"]));
+    assert!(list.contains("/pdf  Help with pdf  [project]"));
+    assert!(list.contains("/review  Help with review  [user]"));
+    let path = p
+        .work
+        .canonicalize()
+        .unwrap()
+        .join(".agents/skills/pdf/SKILL.md");
+    assert!(list.contains(path.to_str().unwrap()));
+    let (url, server) = mock::server(vec![text("one"), text("two"), text("three")]);
+    checked(p.cli(&url).arg("/pdf summarize x.pdf").output().unwrap());
+    let repl = piped(
+        &p,
+        &url,
+        &["--repl"],
+        "/help\n/skills\n/pdf second\n/review\n/tools\n/quit\n",
+    );
+    let stderr = String::from_utf8(repl.stderr.clone()).unwrap();
+    checked(repl);
+    for note in [
+        "[skill] (shadowed by custom command)",
+        "[skill] (shadowed by built-in)",
+        "/pdf  Help with pdf  [project]",
+    ] {
+        assert!(stderr.contains(note), "{stderr}");
+    }
+    let req = server.join().unwrap();
+    for (r, arg) in req.iter().zip(["summarize x.pdf", "second"]) {
+        assert_eq!(
+            r["messages"][1]["content"],
+            format!(
+                "Use the skill pdf ({}): read its SKILL.md first\n{arg}",
+                path.display()
+            )
+        );
+        assert!(!r.to_string().contains("private-skill-body"));
+    }
+    assert_eq!(
+        req[2]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "custom review"
+    );
+}
+
+#[test]
+fn bounded_skill_index_omits_paths_and_keeps_hidden_names_invocable() {
+    let p = Project::new();
+    for i in 0..80 {
+        markdown(
+            p.work.join(format!(".agents/skills/s{i:02}/SKILL.md")),
+            &format!(
+                "---\nname: s{i:02}\ndescription: {}\n---\n",
+                "é".repeat(150)
+            ),
+        );
+    }
+    let (url, server) = mock::server(vec![text("ok")]);
+    checked(p.cli(&url).arg("/s79").output().unwrap());
+    let req = server.join().unwrap();
+    let system = req[0]["messages"][0]["content"].as_str().unwrap();
+    let index = system
+        .split_once("<skills>\n")
+        .unwrap()
+        .1
+        .split_once("</skills>")
+        .unwrap()
+        .0;
+    assert!(index.len() <= 2048 && !index.contains("/SKILL.md") && !index.contains("s79:"));
+    let listed = index.lines().filter(|s| s.starts_with("- ")).count();
+    assert!(index.ends_with(&format!("+{} more, run harn skills\n", 80 - listed)));
+    assert!(
+        req[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("/s79/SKILL.md")
+    );
+}
+
+#[test]
+fn project_skill_shadows_user_skill_and_delegated_route_records_reported_delta() {
+    let p = Project::new();
+    for root in [&p.work, &p.home] {
+        markdown(
+            root.join(".agents/skills/audit/SKILL.md"),
+            "---\nname: audit\ndescription: review\n---\n",
+        );
+    }
+    let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-claude.sh");
+    let run = |args: &[&str]| {
+        checked(
+            p.cli("")
+                .env("HARN_CLAUDE_BIN", exe)
+                .args(["-m", "claude-code/sonnet"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    run(&["/audit now"]);
+    let first = fs::read_to_string(p.work.join("prompt.txt")).unwrap();
+    assert!(first.contains("work/.agents/skills/audit/SKILL.md): read its SKILL.md first\nnow"));
+    run(&["-c", "follow up"]);
+    let list = checked(p.command(&["skills"]));
+    assert!(list.contains("[project]") && list.contains("[user]") && list.contains("shadowed by"));
+    let report: Value = serde_json::from_str(&checked(p.command(&["usage", "--json"]))).unwrap();
+    assert_eq!(report[0]["turns"], 2);
+    assert_eq!(report[0]["cost_sources"], json!(["reported"]));
+    let total = p
+        .records()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|record| record["total_cost_usd"].as_f64())
+        .next()
+        .unwrap();
+    assert_eq!(report[0]["cost_usd"], total);
 }

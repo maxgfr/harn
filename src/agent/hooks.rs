@@ -93,7 +93,8 @@ impl Agent {
             .hooks
             .customization
             .expand(&typed)
-            .map_err(ProviderError::new)?;
+            .map_err(ProviderError::new)?
+            .or_else(|| crate::context::expand_skill(&self.cwd, &typed));
         let vote = self.hook(
             HookEvent::UserPromptSubmit,
             json!({"prompt":expanded.as_ref().unwrap_or(&typed)}),

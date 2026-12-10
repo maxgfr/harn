@@ -67,6 +67,17 @@ impl OpenAiChat {
             }
             messages.extend(results);
         }
+        if self.model.provider == "openrouter" && self.model.model.starts_with("anthropic/") {
+            let last = messages.len().checked_sub(1);
+            for (i, message) in messages.iter_mut().enumerate() {
+                if (message["role"] == "system" || Some(i) == last)
+                    && let Some(text) = message["content"].as_str().filter(|s| !s.is_empty())
+                {
+                    message["content"] =
+                        json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
+                }
+            }
+        }
         let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}});
         body["messages"] = Value::Array(messages);
         if matches!(self.model.provider.as_str(), "openai" | "openrouter") {
@@ -373,6 +384,53 @@ mod tests {
                     assert_eq!(body["reasoning_effort"], level);
                     assert!(body.get("reasoning").is_none());
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn router_claude_marks_system_and_only_latest_content_part() {
+        let req = Request {
+            system: "instructions".into(),
+            session_id: "id".into(),
+            messages: vec![
+                Message::text(Role::User, "first"),
+                Message::new(
+                    Role::User,
+                    vec![Block::ToolResult {
+                        call_id: "x".into(),
+                        content: "ok".into(),
+                        is_error: false,
+                    }],
+                ),
+            ],
+            tools: vec![],
+            max_tokens: 100,
+            reasoning: None,
+        };
+        for id in [
+            "openrouter/anthropic/test",
+            "openrouter/openai/test",
+            "custom/anthropic/test",
+        ] {
+            let body = OpenAiChat::new(id.parse().unwrap(), "", None).payload(&req);
+            let m = &body["messages"];
+            assert_eq!(m[1]["content"], "first");
+            if id == "openrouter/anthropic/test" {
+                assert_eq!(body.to_string().matches("cache_control").count(), 2);
+                for (i, t) in [(0, "instructions"), (2, "ok")] {
+                    assert_eq!(
+                        m[i]["content"],
+                        json!([{"type":"text","text":t,"cache_control":{"type":"ephemeral"}}])
+                    );
+                }
+            } else {
+                assert_eq!(m[0]["content"], "instructions");
+                assert_eq!(m[2]["content"], "ok");
             }
         }
     }

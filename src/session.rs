@@ -1,4 +1,5 @@
 //! Append-only local conversation transcripts. A newline commits each record.
+mod accounting;
 mod discovery;
 use crate::config::LockedFile;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     message::{Block, Message, Role},
     provider::ModelRef,
 };
+pub(crate) use accounting::{Accounting, TurnMeta, reported_delta};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,6 +34,14 @@ enum Entry {
         message: Message,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         journaled: bool,
+        #[serde(flatten)]
+        meta: TurnMeta,
+    },
+    SystemPrompt {
+        text: String,
+    },
+    Usage {
+        turn: crate::pricing::TurnUsage,
     },
     ModelChange {
         model: String,
@@ -199,12 +209,15 @@ pub(crate) fn replay_message(messages: &mut Vec<Message>, message: Message) {
     messages.push(message);
 }
 
-fn replay(entries: &[Entry]) -> io::Result<Loaded> {
+fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Result<Loaded> {
     let header = header(entries)?;
     let mut model = header.model.parse().map_err(io::Error::other)?;
     let mut messages = Vec::new();
     let mut claude = None;
     for entry in &entries[1..] {
+        if let Some(state) = accounting.as_deref_mut() {
+            state.observe(entry, &model, &header.created);
+        }
         match entry {
             Entry::Message { message, .. } => replay_message(&mut messages, message.clone()),
             Entry::ModelChange { model: next } => {
@@ -216,7 +229,7 @@ fn replay(entries: &[Entry]) -> io::Result<Loaded> {
                 claude = None;
             }
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
-            Entry::ToolStarted { .. } => {}
+            Entry::ToolStarted { .. } | Entry::SystemPrompt { .. } | Entry::Usage { .. } => {}
             Entry::Session(_) => return Err(invalid("duplicate session header")),
         }
     }
@@ -295,13 +308,19 @@ impl Session {
     }
 
     pub fn load(&self) -> io::Result<Loaded> {
-        self.with_file(Self::load_locked)
+        self.with_file(|f| Self::load_locked(f, None))
     }
 
-    fn load_locked(file: &mut File) -> io::Result<Loaded> {
+    pub(crate) fn load_accounted(&self) -> io::Result<(Loaded, Accounting)> {
+        let mut state = Accounting::default();
+        let loaded = self.with_file(|f| Self::load_locked(f, Some(&mut state)))?;
+        Ok((loaded, state))
+    }
+
+    fn load_locked(file: &mut File, accounting: Option<&mut Accounting>) -> io::Result<Loaded> {
         file.rewind()?;
         let entries = read_records(file)?;
-        let mut loaded = replay(&entries)?;
+        let mut loaded = replay(&entries, accounting)?;
         let started: std::collections::HashSet<_> = entries
             .iter()
             .rev()
@@ -318,9 +337,9 @@ impl Session {
             .iter()
             .rev()
             .find_map(|e| match e {
-                Entry::Message { message, journaled } if message.role == Role::Assistant => {
-                    Some(*journaled)
-                }
+                Entry::Message {
+                    message, journaled, ..
+                } if message.role == Role::Assistant => Some(*journaled),
                 _ => None,
             })
             .unwrap_or(false);
@@ -339,6 +358,7 @@ impl Session {
                 file,
                 Entry::Message {
                     journaled: false,
+                    meta: Default::default(),
                     message: message.clone(),
                 },
             )?;
@@ -423,10 +443,14 @@ impl Session {
     }
 
     pub fn append_message(&self, message: &Message) -> io::Result<()> {
-        self.append(Entry::Message {
-            journaled: message.role == Role::Assistant,
-            message: message.clone(),
-        })
+        let timestamp = (message.role == Role::Assistant).then(|| timestamp(SystemTime::now()));
+        self.append_turn(
+            message,
+            TurnMeta {
+                timestamp,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn append_model_change(&self, model: &ModelRef) -> io::Result<()> {

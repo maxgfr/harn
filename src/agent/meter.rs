@@ -1,0 +1,176 @@
+use super::*;
+use crate::{
+    pricing::{Prices, TurnUsage},
+    session::{TurnMeta, timestamp},
+};
+use std::time::SystemTime;
+
+#[derive(Default)]
+pub struct Meter {
+    pub prices: Prices,
+    pub max_cost_usd: Option<f64>,
+    pub budget_stopped: bool,
+    pub(super) turns: Vec<TurnUsage>,
+    pub(super) claude_total: f64,
+    prompt_start: usize,
+}
+
+impl Meter {
+    fn total(&self, turns: &[TurnUsage]) -> (Option<f64>, Option<&str>) {
+        let mut total = 0.0;
+        let mut source = None;
+        for turn in turns {
+            let Some((usd, src)) = self.prices.estimate(turn) else {
+                return (None, None);
+            };
+            total += usd;
+            source = match source {
+                Some(prev) if prev != src => Some("mixed"),
+                _ => Some(src),
+            };
+        }
+        (Some(total), source)
+    }
+
+    pub fn prompt_cost(&self) -> (Option<f64>, Option<&str>) {
+        if self.turns.len() == self.prompt_start {
+            return (None, None);
+        }
+        self.total(&self.turns[self.prompt_start..])
+    }
+
+    pub fn session_cost(&self) -> Option<f64> {
+        self.total(&self.turns).0
+    }
+
+    pub(super) fn check(&mut self) -> Result<(), ProviderError> {
+        if let Some(limit) = self.max_cost_usd {
+            let error = match self.session_cost() {
+                Some(n) if n >= limit => Some(format!(
+                    "session cost ${n:.4} reached --max-cost ${limit:.4}"
+                )),
+                None => Some("cannot enforce --max-cost: session cost is unknown".into()),
+                _ => None,
+            };
+            if let Some(message) = error {
+                self.budget_stopped = true;
+                return Err(ProviderError::new(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Agent {
+    pub(super) fn begin_meter(&mut self) -> Result<(), ProviderError> {
+        self.meter.prompt_start = self.meter.turns.len();
+        self.meter.budget_stopped = false;
+        self.flush_pending_results()?;
+        self.meter.prices.prepare(&self.model);
+        for t in &self.meter.turns {
+            self.meter.prices.prepare(&t.model);
+        }
+        self.meter.prices.poll(false);
+        self.meter.check()
+    }
+
+    fn usage_record(&self, usage: Option<Usage>, reported_usd: Option<f64>) -> TurnUsage {
+        TurnUsage {
+            usage,
+            model: self.model.clone(),
+            timestamp: timestamp(SystemTime::now()),
+            long_write: matches!(&self.backend, Backend::Native(p) if p.long_cache_write()),
+            reported_usd,
+        }
+    }
+
+    pub(super) fn save_assistant(
+        &mut self,
+        mut message: Message,
+        total_cost_usd: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        message.model = Some(self.model.clone());
+        let delta =
+            total_cost_usd.map(|n| crate::session::reported_delta(self.meter.claude_total, n));
+        let turn = self.usage_record(message.usage, delta);
+        if let Some(s) = &self.session {
+            s.append_turn(
+                &message,
+                TurnMeta {
+                    timestamp: Some(turn.timestamp.clone()),
+                    long_write: turn.long_write,
+                    total_cost_usd,
+                },
+            )
+            .map_err(storage_error)?;
+        }
+        if let Some(n) = total_cost_usd {
+            self.meter.claude_total = n;
+        }
+        self.messages.push(message);
+        self.meter.turns.push(turn);
+        Ok(())
+    }
+
+    pub(super) fn record_summary_usage(
+        &mut self,
+        message: &Message,
+        reported: Option<f64>,
+    ) -> Result<(), ProviderError> {
+        let turn = self.usage_record(message.usage, reported);
+        if let Some(s) = &self.session {
+            s.append_usage(turn.clone()).map_err(storage_error)?;
+        }
+        self.meter.turns.push(turn);
+        Ok(())
+    }
+
+    pub(super) fn end_turn(
+        &mut self,
+        turn: usize,
+        cumulative: Usage,
+        context_tokens: Option<u64>,
+        mut status: String,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), ProviderError> {
+        self.meter.prices.poll(false);
+        let last = self.meter.turns.last().expect("completed turn");
+        let cost = self.meter.prices.estimate(last);
+        let session_cost_usd = self.meter.session_cost();
+        status.push_str(&format!(" · cache {:.1}%", cumulative.cache_percent()));
+        if let Some((usd, source)) = cost {
+            let label = if self.model.provider == "chatgpt" {
+                " api-equiv"
+            } else if source == "reported" {
+                " reported"
+            } else {
+                ""
+            };
+            status.push_str(&format!(" · ≈${usd:.4}{label}"));
+            if let Some(n) = session_cost_usd {
+                if source == "reported" {
+                    status.push_str(&format!(" · session ≈${n:.2} api-equiv"));
+                } else {
+                    status.push_str(&format!(" · session ≈${n:.4}{label}"));
+                }
+            } else {
+                status.push_str(" · session cost unknown");
+            }
+        }
+        on(AgentEvent::TurnEnd {
+            turn,
+            usage: last.usage.unwrap_or_default(),
+            cumulative,
+            context_tokens,
+            status,
+            cost_usd: cost.map(|(n, _)| n),
+            cost_source: cost.map(|(_, s)| s.to_owned()),
+            session_cost_usd,
+        });
+        if let Err(error) = self.meter.check() {
+            self.flush_pending_results()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
