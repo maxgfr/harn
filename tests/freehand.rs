@@ -742,3 +742,29 @@ fn prompt_attaches_images_and_rejects_oversized_files() {
     let err = a.prompt("and @huge.jpg", &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("larger than 3.75 MiB"), "{err}");
 }
+
+#[test]
+fn chat_tool_calls_with_stop_finish_reason_still_run() {
+    let call = vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ran\",\"description\":\"Echo\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let end = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let (url, server) = mock::server(vec![call, end]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Agent::new(
+        Box::new(OpenAiChat::new("test/model".parse().unwrap(), url, None)),
+        "test/model".parse().unwrap(),
+        default_tools(),
+        dir.path().into(),
+    );
+    a.tool_ctx.spool_dir = dir.path().join("spool");
+    a.set_freehand(true).unwrap();
+    a.prompt("run it", &mut |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    assert!(requests[1].to_string().contains("ran"));
+}

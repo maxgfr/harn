@@ -362,7 +362,7 @@ impl ChatGptSession {
                 ],
             ) {
                 Ok(token) => {
-                    if let Some(id) = token.get("id_token") {
+                    let verified = token.get("id_token").map_or(Ok(()), |id| {
                         let claims = oidc::validate(
                             agent,
                             &self.store,
@@ -375,6 +375,20 @@ impl ChatGptSession {
                         if claims["sub"] != account.sub {
                             return Err(error("replacement ID token subject mismatch"));
                         }
+                        Ok(())
+                    });
+                    if let Err(e) = verified {
+                        // The server already spent the old refresh token. Keep its
+                        // replacement, but not the unverified access token.
+                        if let Some(refresh) =
+                            token["refresh_token"].as_str().filter(|s| !s.is_empty())
+                        {
+                            account.refresh_token = refresh.into();
+                            account.access_token.clear();
+                            account.expires_at = 0;
+                            self.store.save_rotation(&data)?;
+                        }
+                        return Err(e);
                     }
                     account.apply(&token, false)?;
                 }

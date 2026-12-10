@@ -189,6 +189,21 @@ fn refresh_rotation_models_and_terminal_error() {
 }
 
 #[test]
+fn rejected_replacement_id_token_keeps_the_rotated_refresh_token() {
+    let dir = tempfile::tempdir().unwrap();
+    account(&dir, false);
+    let token = json!({"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600,"id_token":5}).to_string();
+    let (base, handle) = server(vec![(200, token)]);
+    let out = run(&dir, &base, &["models", "chatgpt"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid replacement ID token"));
+    handle.join().unwrap();
+    let data = auth_file(&dir);
+    let a = &data["chatgpt"]["accounts"][0];
+    assert!(a["refresh_token"] == "new-refresh" && a["access_token"] == "");
+}
+
+#[test]
 fn plan_payload_and_unauthorized_retry() {
     let dir = tempfile::tempdir().unwrap();
     account(&dir, true);

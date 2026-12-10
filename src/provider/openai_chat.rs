@@ -313,6 +313,10 @@ impl Provider for OpenAiChat {
             if !text.is_empty() {
                 message.content.push(Block::Text { text });
             }
+            // Some compatible servers report "stop" alongside complete tool calls.
+            if !calls.is_empty() && message.stop_reason == Some(StopReason::Stop) {
+                message.stop_reason = Some(StopReason::ToolUse);
+            }
             for c in calls.into_values() {
                 message.content.push(Block::ToolCall {
                     arguments: message

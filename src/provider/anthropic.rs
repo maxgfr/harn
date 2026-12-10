@@ -74,8 +74,11 @@ impl Anthropic {
         };
         let mut messages: Vec<Value> = req.messages.iter().map(|m| {
             let blocks: Vec<Value> = m.content.iter().filter_map(|b| Some(match b {
+                // A cancelled stream can leave blocks the API rejects on replay.
+                Block::Text { text } if text.is_empty() => return None,
                 Block::Text { text } => json!({"type":"text","text":text}),
                 Block::Thinking { .. } if !keep_thinking(m,&self.model,"anthropic") => return None,
+                Block::Thinking { opaque: Some(item), .. } if item["type"] == "thinking" && !item["signature"].is_string() => return None,
                 Block::Thinking { opaque: Some(item), .. } => {
                     let mut item = item.clone();
                     if let Some(fields) = item.as_object_mut() {
@@ -129,6 +132,16 @@ impl Anthropic {
                     .any(|prefix| id.starts_with(prefix))
                 {
                     body["output_config"] = json!({"effort":"low"});
+                } else if ["opus-5", "sonnet-5", "haiku-5-5"]
+                    .iter()
+                    .any(|prefix| id.starts_with(prefix))
+                {
+                    // These run adaptive thinking when the field is omitted.
+                    body["thinking"] = json!({"type":"disabled"});
+                    if id.starts_with("opus-5") {
+                        // Disabled thinking is rejected above high effort.
+                        body["output_config"] = json!({"effort":"high"});
+                    }
                 }
             } else {
                 body["thinking"] = json!({"type":"adaptive","display":"summarized"});
@@ -460,14 +473,23 @@ mod tests {
             let always = family == "opus-5-5"
                 || family.starts_with("fable-5")
                 || family.starts_with("mythos-");
+            let disabled = matches!(family, "opus-5" | "sonnet-5" | "haiku-5-5");
             assert_eq!(
                 body["output_config"]["effort"],
-                if always { json!("low") } else { Value::Null }
+                if always {
+                    json!("low")
+                } else if family == "opus-5" {
+                    json!("high")
+                } else {
+                    Value::Null
+                }
             );
             assert_eq!(
                 body["thinking"],
                 if family == "sonnet-5-5" {
                     json!({"type":"between_tools"})
+                } else if disabled {
+                    json!({"type":"disabled"})
                 } else {
                     Value::Null
                 }
@@ -579,6 +601,38 @@ mod tests {
             reasoning: None,
         };
         assert!(provider.payload(&request).is_object());
+    }
+
+    #[test]
+    fn cancelled_partial_blocks_are_not_replayed() {
+        let model: crate::provider::ModelRef = "anthropic/test".parse().unwrap();
+        let mut assistant = Message::assistant(&model);
+        assistant.stop_reason = Some(crate::message::StopReason::Aborted);
+        assistant.content = vec![
+            Block::Thinking {
+                text: "Let me think".into(),
+                signature: None,
+                opaque: Some(json!({"type":"thinking","thinking":"Let me think"})),
+            },
+            Block::Text {
+                text: String::new(),
+            },
+        ];
+        let req = Request {
+            system: String::new(),
+            messages: vec![
+                Message::text(Role::User, "first"),
+                assistant,
+                Message::text(Role::User, "again"),
+            ],
+            tools: vec![],
+            session_id: String::new(),
+            max_tokens: 1024,
+            reasoning: None,
+        };
+        let body = Anthropic::new(model, "", "").payload(&req);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.iter().all(|m| m["role"] == "user"), "{body}");
     }
 
     #[test]
