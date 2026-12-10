@@ -45,7 +45,10 @@ Commands:
   usage [daily|monthly|session|model] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
                               Report tokens, cache hit %, estimated USD, sessions and turns
                               --project (default), --all, --json. Dates are inclusive UTC.
-  sessions                    List sessions for the working directory
+  sessions [--search QUERY] [--json]
+                              List conversations for the working directory (title or first prompt)
+  sessions rm ID              Delete a conversation transcript
+  resume [ID]                 Pick a recent conversation (or open ID) and continue it in the REPL
   doctor                      Check local setup without model calls
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
   logout chatgpt [--account EMAIL]
@@ -86,7 +89,8 @@ Environment:
   HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
   HARN_SANDBOX                off, workspace or best-effort (CLI > env > config)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
-  ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN, NO_COLOR
+  ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN
+  NO_COLOR, HARN_PLAIN           Disable terminal styling (Markdown, spinner, dim lines)
 
 With no prompt on a terminal, enter the REPL (/help for commands and editing keys).
 Up/Down recall prompts, Ctrl-R searches, /history lists recent prompts.
@@ -117,6 +121,7 @@ pub struct Options {
     pub strip_api_key: bool,
     pub latest: bool,
     pub resume: Option<String>,
+    pub search: Option<String>,
     pub no_session: bool,
     pub repl: bool,
     pub prompt: Vec<String>,
@@ -152,6 +157,7 @@ impl Options {
             strip_api_key: false,
             latest: false,
             resume: None,
+            search: None,
             no_session: false,
             repl: std::env::var("HARN_FORCE_REPL").as_deref() == Ok("1"),
             prompt: vec![],
@@ -203,6 +209,9 @@ impl Options {
                         "all" => opts.usage.all = true,
                         _ => opts.usage.project = true,
                     }
+                }
+                Long("search") if opts.prompt.first().is_some_and(|s| s == "sessions") => {
+                    opts.search = Some(parser.value()?.string()?)
                 }
                 Long("all") if opts.prompt.first().is_some_and(|s| s == "history") => {
                     opts.history.all = true

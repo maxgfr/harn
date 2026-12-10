@@ -25,6 +25,7 @@ Modules:
 - `src/session.rs` owns conversation transcripts. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
 - `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard and terminal I/O.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
+- `src/cli/sessions.rs` lists, picks, exports and removes conversations. `src/cli/ui.rs` holds terminal-only styling: Markdown lines, the spinner and tool previews. Keep piped, `--json` and `-q` output byte-identical.
 - `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 
 The static website lives in `site/` and deploys through GitHub Pages. `BENCHMARKS.md` explains the measured results. The reproducible fixtures, checkers, runner and published data live in `bench/`. Both directories are outside the crate package.

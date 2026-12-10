@@ -246,3 +246,35 @@ fn managed_hard_link_cannot_change_imported_permissions() {
     assert!(session.load().is_err());
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o644);
 }
+
+#[test]
+fn titles_list_and_remove_with_context_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let model = "anthropic/test".parse().unwrap();
+    let session = Session::create_at(root.path(), &cwd, &model).unwrap();
+    session
+        .append_message(&Message::text(Role::User, "first prompt\nmore"))
+        .unwrap();
+    session.set_title("  Parser\n work ").unwrap();
+    assert!(session.set_title(" ").is_err());
+    let listed = Session::list_at(root.path(), &cwd).unwrap();
+    assert_eq!(listed[0].label(), "Parser work");
+    assert_eq!(listed[0].first_user_line, "first prompt");
+    assert_eq!(session.load().unwrap().1.len(), 1);
+    let sidecar = session
+        .path
+        .with_file_name(format!("{}.context.json", session.header.id));
+    fs::write(&sidecar, "{}").unwrap();
+    listed.into_iter().next().unwrap().session.remove().unwrap();
+    assert!(!session.path.exists() && !sidecar.exists());
+    // A transcript opened by path is not managed and cannot be removed.
+    let other = Session::create_at(root.path(), &cwd, &model).unwrap();
+    assert!(
+        Session::open_at(root.path(), &other.path)
+            .unwrap()
+            .remove()
+            .is_err()
+    );
+    assert!(other.path.exists());
+}

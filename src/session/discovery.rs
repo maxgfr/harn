@@ -154,30 +154,40 @@ impl Session {
     fn preview(path: &Path, cwd: &Path) -> io::Result<Option<(SystemTime, SessionInfo)>> {
         let file = open_regular(path, false)?;
         let modified = file.metadata()?.modified()?;
-        let mut reader = BufReader::new(file).take(128 * 1024);
+        let mut reader = BufReader::new(file);
         let header = read_header(&mut reader)?;
         if header.cwd != cwd {
             return Ok(None);
         }
         let model = header.model.parse().map_err(io::Error::other)?;
         let mut line = Vec::new();
-        let mut first_user_line = String::new();
+        let mut first_user_line = None;
+        let mut title = None;
+        let mut scanned = 0;
         while reader.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-            match serde_json::from_slice(&line).map_err(|_| invalid("invalid session record"))? {
-                Entry::Message { message, .. } if message.role == Role::User => {
-                    if let Some(text) = message.content.iter().find_map(|b| match b {
-                        Block::Text { text } => Some(text),
-                        _ => None,
-                    }) {
-                        first_user_line =
-                            text.lines().next().unwrap_or("").chars().take(60).collect();
-                        break;
-                    }
+            scanned += line.len();
+            if line.starts_with(br#"{"type":"title""#) {
+                if let Ok(Entry::Title { title: t }) = serde_json::from_slice(&line) {
+                    title = Some(t);
                 }
-                _ => {}
+            } else if first_user_line.is_none() && scanned <= 128 * 1024 {
+                match serde_json::from_slice(&line)
+                    .map_err(|_| invalid("invalid session record"))?
+                {
+                    Entry::Message { message, .. } if message.role == Role::User => {
+                        first_user_line = message.content.iter().find_map(|b| match b {
+                            Block::Text { text } => {
+                                Some(text.lines().next().unwrap_or("").chars().take(60).collect())
+                            }
+                            _ => None,
+                        });
+                    }
+                    _ => {}
+                }
             }
             line.clear();
         }
+        let first_user_line = first_user_line.unwrap_or_default();
         Ok(Some((
             modified,
             SessionInfo {
@@ -189,6 +199,7 @@ impl Session {
                 },
                 model,
                 first_user_line,
+                title,
             },
         )))
     }

@@ -5,6 +5,8 @@ mod history;
 mod hooks;
 mod output;
 mod repl;
+mod sessions;
+mod ui;
 mod usage;
 
 use args::{Options, Result};
@@ -27,22 +29,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-fn list_sessions(cwd: &Path, to_stderr: bool) -> Result<()> {
-    for info in Session::list(cwd)? {
-        let h = info.session.header;
-        let line = format!(
-            "{}  {}  {}  {}",
-            h.id, h.created, info.model, info.first_user_line
-        );
-        if to_stderr {
-            eprintln!("{}", harn::terminal::stderr(&line));
-        } else {
-            println!("{}", harn::terminal::stdout(&line));
-        }
-    }
-    Ok(())
-}
 
 fn list_skills(cwd: &Path, mut out: impl io::Write) -> Result<()> {
     for s in harn::context::skills(cwd) {
@@ -315,12 +301,45 @@ impl App {
         Ok(agent)
     }
 
-    fn session_id(&self) -> Option<&str> {
+    fn session(&self) -> Option<&Session> {
         self.agent
             .as_ref()
             .and_then(|a| a.session.as_ref())
             .or(self.pending_session.as_ref())
-            .map(|s| s.header.id.as_str())
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        self.session().map(|s| s.header.id.as_str())
+    }
+
+    fn resume_session(&mut self, mut session: Session) -> Result<()> {
+        if self.session_id() == Some(session.header.id.as_str()) {
+            return Err("already in this conversation".into());
+        }
+        if session.header.cwd.canonicalize()? != self.opts.cwd {
+            return Err(format!(
+                "that conversation belongs to {}; run harn -r {} there",
+                session.header.cwd.display(),
+                session.header.id
+            )
+            .into());
+        }
+        session.claim()?;
+        let (_, messages, model, _) = session.load()?;
+        if let Some(agent) = &mut self.agent {
+            agent.end_hooks("other", &mut hook_status);
+        }
+        self.hook_source = "resume".into();
+        self.agent = None;
+        self.model = model;
+        eprintln!(
+            "Resumed {} ({} messages, {})",
+            session.header.id,
+            messages.len(),
+            harn::terminal::stderr(&self.model.to_string())
+        );
+        self.pending_session = Some(session);
+        Ok(())
     }
 
     fn switch_model(&mut self, name: &str) -> Result<()> {
@@ -469,7 +488,8 @@ pub fn run() -> Result<ExitCode> {
     opts.validate()?;
     let home = harn::config::harn_home()?;
     tools::bash::cleanup_spools(&home.join("tmp"));
-    let command = opts.prompt.first().map(String::as_str);
+    let command = opts.prompt.first().cloned();
+    let command = command.as_deref();
     if matches!(command, Some("login" | "logout" | "models"))
         && opts.prompt.get(1).is_some_and(|s| s == "chatgpt")
     {
@@ -526,13 +546,44 @@ pub fn run() -> Result<ExitCode> {
         hooks::command(&config, &opts.cwd, &opts.prompt)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if matches!(command, Some("sessions" | "doctor")) && opts.prompt.len() == 1 {
+    if command == Some("sessions") {
+        match &opts.prompt[1..] {
+            [] => sessions::list(
+                &opts.cwd,
+                opts.search.as_deref().unwrap_or(""),
+                opts.json,
+                false,
+            )?,
+            [rm, id] if rm == "rm" && opts.search.is_none() && !opts.json => sessions::remove(id)?,
+            _ => {
+                return Err(
+                    "usage: harn sessions [--search QUERY] [--json] | harn sessions rm ID".into(),
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if opts.search.is_some() {
+        return Err("--search requires harn sessions".into());
+    }
+    if command == Some("resume") && opts.prompt.len() <= 2 {
+        if opts.json || opts.latest || opts.resume.is_some() || opts.no_session {
+            return Err("usage: harn resume [ID]".into());
+        }
+        match opts.prompt.get(1) {
+            Some(id) => opts.resume = Some(id.clone()),
+            None if io::stdin().is_terminal() => match sessions::pick(&opts.cwd)? {
+                Some(session) => opts.resume = Some(session.header.id),
+                None => return Ok(ExitCode::SUCCESS),
+            },
+            None => return Err("harn resume needs a terminal or a session ID".into()),
+        }
+        opts.prompt.clear();
+        opts.repl = true;
+    }
+    if command == Some("doctor") && opts.prompt.len() == 1 {
         if opts.json {
             return Err("--json is for conversation output".into());
-        }
-        if command == Some("sessions") {
-            list_sessions(&opts.cwd, false)?;
-            return Ok(ExitCode::SUCCESS);
         }
         let hooks_ok = hooks::doctor(&config, &opts.cwd);
         return Ok(
