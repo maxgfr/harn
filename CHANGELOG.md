@@ -1,3 +1,11 @@
+# [1.2.0](https://github.com/maxgfr/harn/compare/v1.1.0...v1.2.0) (2026-12-10)
+
+
+### Features
+
+* add freehand mode with a bash-only runtime, editable context and a model-visible meter ([0346555](https://github.com/maxgfr/harn/commit/03465551d0931cf87a865a0da249f28a8b8b1e9e))
+* add terminal rendering, conversation titles, resume picker and Markdown export ([92ecd94](https://github.com/maxgfr/harn/commit/92ecd94b86b516ccc4276976042d61faa96d1bc9))
+
 # [1.1.0](https://github.com/maxgfr/harn/compare/v1.0.1...v1.1.0) (2026-12-10)
 
 
