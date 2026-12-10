@@ -1340,3 +1340,32 @@ fn project_skill_shadows_user_skill_and_delegated_route_records_reported_delta()
         .unwrap();
     assert_eq!(report[0]["cost_usd"], total);
 }
+
+#[test]
+fn halted_session_start_runs_again_before_the_next_prompt() {
+    let p = Project::new();
+    p.config(json!({"hooks":{"SessionStart":group("cat >> events; echo; echo '{\"continue\":false,\"stopReason\":\"nope\"}'")}}));
+    let (url, mock) = mock::server(vec![]);
+    let mut child = p
+        .cli(&url)
+        .args(["--repl", "--no-session"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello\nagain\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(mock.join().unwrap().is_empty());
+    let events = fs::read_to_string(p.work.join("events")).unwrap();
+    assert_eq!(events.matches("SessionStart").count(), 2, "{events}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).matches("nope").count(),
+        2
+    );
+}

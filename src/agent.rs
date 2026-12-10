@@ -595,6 +595,8 @@ impl Agent {
                 .iter()
                 .any(|(id, name, _)| id.is_empty() || name.is_empty() || !ids.insert(id))
             {
+                // Keep the billed usage even though the reply stays out of history.
+                self.record_summary_usage(&assistant, None)?;
                 let e = ProviderError::new("provider returned an invalid tool call");
                 on(AgentEvent::Error(e.to_string()));
                 return Err(e);

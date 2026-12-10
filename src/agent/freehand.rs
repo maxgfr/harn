@@ -80,7 +80,13 @@ impl Freehand {
         let bytes = serde_json::to_vec_pretty(&Document { messages })?;
         let hash = Sha256::digest(&bytes).into();
         for path in &self.paths {
-            crate::config::atomic_write(path, |w| w.write_all(&bytes))?;
+            if let Err(e) = crate::config::atomic_write(path, |w| w.write_all(&bytes)) {
+                // A copy newer than the recorded hash would look like an edit.
+                for path in &self.paths {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(e);
+            }
         }
         Ok(ContextEdit::Saved(messages.len(), hash))
     }

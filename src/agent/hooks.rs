@@ -44,7 +44,6 @@ impl Agent {
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
         if !self.hook_started {
-            self.hook_started = true;
             let vote = self.hook(
                 HookEvent::SessionStart,
                 json!({"source":self.hook_source,"model":self.model.to_string()}),
@@ -52,6 +51,8 @@ impl Agent {
                 on,
             )?;
             vote.require_accept()?;
+            // Only an accepted start counts; a halted start runs again next prompt.
+            self.hook_started = true;
             self.start_context = vote.context;
         }
         Ok(())

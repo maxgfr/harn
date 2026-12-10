@@ -722,6 +722,23 @@ fn freehand_keeps_user_prompt_customization() {
 }
 
 #[test]
+fn invalid_tool_call_reply_is_still_metered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let mut a = agent(dir.path(), |_| Ok(bash("", "true")));
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    let err = a.prompt("go", &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("invalid tool call"), "{err}");
+    let transcript = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        transcript.matches(r#""type":"usage""#).count(),
+        1,
+        "{transcript}"
+    );
+}
+
+#[test]
 fn prompt_attaches_images_and_rejects_oversized_files() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("shot.png"), b"png").unwrap();
