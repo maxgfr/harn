@@ -812,3 +812,81 @@ fn one_shot_cache_share_and_cost_cover_each_model_response() {
     assert_eq!(result["session_cost_usd"], result["cost_usd"]);
     assert_eq!(server.join().unwrap().len(), 2);
 }
+
+#[test]
+fn sessions_rename_search_export_resume_and_remove() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![text_response("done")]);
+    let events = json_events(
+        cli(&dir, &url)
+            .args(["--json", "fix the parser"])
+            .output()
+            .unwrap(),
+    );
+    handle.join().unwrap();
+    let id = events.last().unwrap()["data"]["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let repl = |input: &str, args: &[&str]| {
+        let mut child = cli(&dir, &url)
+            .arg("--repl")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (ok, err) = repl(
+        "/rename  Parser   work\n/export\n/sessions parser\n",
+        &["-r", &id],
+    );
+    assert!(ok && err.contains("Renamed conversation"), "{err}");
+    assert!(
+        err.contains(&format!("{id}  ")) && err.contains("Parser work"),
+        "{err}"
+    );
+    let exported = std::fs::read_to_string(dir.path().join(format!("harn-{id}.md"))).unwrap();
+    assert!(exported.starts_with("# Parser work\n"), "{exported}");
+    assert!(exported.contains("## User\n\nfix the parser\n\n## Assistant\n\ndone\n"));
+
+    // Resuming the active conversation again is refused and fails the REPL.
+    let (ok, err) = repl("/resume\n1\n/resume\n1\n", &[]);
+    assert!(
+        !ok && err.contains("  1. 20") && err.contains("Parser work"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("Resumed {id} (2 messages")), "{err}");
+    assert!(err.contains("already in this conversation"), "{err}");
+
+    let list = |args: &[&str]| {
+        let output = cli(&dir, &url).arg("sessions").args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let found: Value =
+        serde_json::from_str(list(&["--search", "PARSER", "--json"]).trim()).unwrap();
+    assert_eq!(found["id"], id.as_str());
+    assert_eq!(found["title"], "Parser work");
+    assert_eq!(found["first_prompt"], "fix the parser");
+    assert!(list(&["--search", "nothing"]).is_empty());
+    let output = cli(&dir, &url)
+        .args(["sessions", "rm", &id[..8]])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(list(&[]).is_empty());
+}

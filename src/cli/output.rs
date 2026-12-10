@@ -6,7 +6,7 @@ use harn::{
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
 
-use super::args::Result;
+use super::{args::Result, ui};
 
 pub(super) const PRICE_NOTE: &str =
     "[harn] pricing refresh unavailable. Using saved prices where available.";
@@ -14,7 +14,10 @@ pub(super) const PRICE_NOTE: &str =
 pub fn status(line: &str) -> Result<()> {
     let line = harn::terminal::stderr(line);
     let mut err = io::stderr().lock();
-    if io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+    if io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("HARN_PLAIN").is_none()
+    {
         writeln!(err, "\x1b[2m{line}\x1b[0m")?;
     } else {
         writeln!(err, "{line}")?;
@@ -63,6 +66,9 @@ pub struct TurnOutput {
     needs_newline: bool,
     pub error_seen: bool,
     write_error: Option<Box<dyn std::error::Error>>,
+    // Present only when both streams are terminals and styling is allowed.
+    markdown: Option<ui::Markdown>,
+    spinner: Option<ui::Spinner>,
 }
 
 impl TurnOutput {
@@ -82,12 +88,39 @@ impl TurnOutput {
             needs_newline: false,
             error_seen: false,
             write_error: None,
+            markdown: None,
+            spinner: None,
         }
+        .styled(!json && !quiet && ui::rich())
+    }
+
+    fn styled(mut self, rich: bool) -> Self {
+        if rich {
+            self.markdown = Some(ui::Markdown::default());
+            self.spinner = Some(ui::Spinner::start("Thinking"));
+        }
+        self
+    }
+
+    fn print(&mut self, text: &str) {
+        let mut out = io::stdout().lock();
+        self.write_error = out
+            .write_all(text.as_bytes())
+            .and_then(|_| out.flush())
+            .err()
+            .map(Into::into);
     }
 
     // Finish streamed text on stdout before displaying any subsequent diagnostic
     // on stderr, including when both streams share the same terminal or file.
     fn end_text(&mut self) {
+        if let Some(md) = &mut self.markdown {
+            let rest = md.finish();
+            if !rest.is_empty() && self.write_error.is_none() {
+                self.print(&rest);
+            }
+            return;
+        }
         if self.json || self.quiet || !self.needs_newline || self.write_error.is_some() {
             return;
         }
@@ -101,6 +134,14 @@ impl TurnOutput {
     }
 
     pub fn event(&mut self, event: AgentEvent) {
+        let visible = match &event {
+            AgentEvent::Provider(Event::TextDelta(text)) => !text.is_empty(),
+            AgentEvent::Provider(_) => false,
+            _ => true,
+        };
+        if visible && let Some(spinner) = &self.spinner {
+            spinner.pause();
+        }
         if matches!(
             &event,
             AgentEvent::Provider(Event::Done(_))
@@ -157,12 +198,11 @@ impl TurnOutput {
                         } else {
                             text
                         };
-                        let mut out = io::stdout().lock();
-                        self.write_error = out
-                            .write_all(text.as_bytes())
-                            .and_then(|_| out.flush())
-                            .err()
-                            .map(Into::into);
+                        let text = match &mut self.markdown {
+                            Some(md) => md.push(&text),
+                            None => text,
+                        };
+                        self.print(&text);
                     }
                     AgentEvent::ToolStart { name, args, .. } => {
                         let bash = name.eq_ignore_ascii_case("bash");
@@ -175,11 +215,32 @@ impl TurnOutput {
                         .lines()
                         .next()
                         .unwrap_or("");
-                        let separator = if bash { ": " } else { " " };
-                        self.write_error = status(&format!("● {name}{separator}{detail}")).err();
+                        if let Some(spinner) = &self.spinner {
+                            let line = ui::tool_line(
+                                &harn::terminal::stderr(&name),
+                                &harn::terminal::stderr(detail),
+                            );
+                            eprintln!("{line}");
+                            spinner.resume(&format!("Running {name}"));
+                        } else {
+                            let separator = if bash { ": " } else { " " };
+                            self.write_error =
+                                status(&format!("● {name}{separator}{detail}")).err();
+                        }
+                    }
+                    AgentEvent::ToolEnd {
+                        output, is_error, ..
+                    } if self.spinner.is_some() => {
+                        let width = super::editor::terminal_width(&io::stderr());
+                        let text = harn::terminal::stderr(&output);
+                        eprintln!("{}", ui::preview(&text, is_error, width));
+                        self.spinner.as_ref().unwrap().resume("Thinking");
                     }
                     AgentEvent::TurnEnd { status: line, .. } => {
-                        self.write_error = status(&line).err()
+                        self.write_error = status(&line).err();
+                        if let Some(spinner) = &self.spinner {
+                            spinner.resume("Thinking");
+                        }
                     }
                     _ => {}
                 }
@@ -192,6 +253,7 @@ impl TurnOutput {
     }
 
     pub fn finish(mut self, agent: &Agent, error: bool) -> Result<()> {
+        self.spinner = None;
         self.end_text();
         if let Some(e) = self.write_error {
             return Err(e);

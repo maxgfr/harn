@@ -103,9 +103,11 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 harn
 harn -c                         # continue the latest local session
 harn -r a1b2c3                   # resume by unique ID prefix or JSONL path
+harn resume                      # pick from recent conversations in this directory
 harn --no-session "Explain the project"
 harn --json "Run the tests"      # one JSON object per line
-harn sessions
+harn sessions --search parser    # titles and first prompts; --json for scripts
+harn sessions rm a1b2c3
 harn history --all -n 10 "release"
 harn doctor
 ```
@@ -120,20 +122,23 @@ A resumed session uses its original working directory and model unless you expli
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
 | `/skills`, `/<skill-name> [args]` | List skills or ask the model to read and apply one. |
-| `/sessions` | List sessions in this directory. |
+| `/sessions [QUERY]` | List conversations in this directory, filtered by title or first prompt. |
+| `/resume [ID]` | Pick a recent conversation by number, or open ID, and continue it. |
+| `/rename TITLE` | Name the current conversation. Listings and pickers show the title. |
+| `/export [PATH]` | Write the conversation as Markdown, without reasoning (default `harn-ID.md`, never overwritten). |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
 
-Text streams to stdout. Tool descriptions and usage meters go to stderr. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
+Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line (headings, bold, inline code, fenced blocks, lists, quotes), shows a spinner with elapsed time while it waits, and previews each tool result in one line. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
 `harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
 Set `HARN_DEBUG_REQUESTS=/path/to/directory` to save one owner-only JSON file per native model request attempt. Each file contains the request body and the names of the headers harn set. Credential fields, encrypted reasoning and recognized token-like strings are redacted. Dumps can contain source code, prompts and tool results.
 
-Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-cost`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` to disable dim terminal status lines.
+Run `harn --help` for all options, including `--sandbox`, `--no-network`, `--max-tokens`, `--reasoning`, `--max-cost`, `--max-turns` (default 100), `--tools`, `--cwd`, and `--account`. Set `NO_COLOR` or `HARN_PLAIN=1` to disable terminal styling.
 
 ### Prompt history
 
@@ -381,7 +386,7 @@ Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
 | `HARN_HISTORY` | Set to `0` to disable prompt recording and recall. |
 | `HARN_DEBUG_REQUESTS` | Directory for redacted native request bodies and header names. Dumps can still contain private prompts, code and tool results. |
 | `CODEX_HOME` | Locate imported Codex hooks when that import is enabled. |
-| `NO_COLOR` | Disable dim status lines. |
+| `NO_COLOR`, `HARN_PLAIN` | Disable terminal styling: Markdown rendering, spinner, tool previews and dim status lines. |
 
 ## How it works
 
@@ -469,9 +474,9 @@ Pricing refreshes run in the background during conversations. A turn can finish 
 
 ## Sessions
 
-Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
+Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and the latest `/rename` title, or a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
 
-The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `usage` (compaction requests) and `claude_session`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
+The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `usage` (compaction requests), `claude_session` and `title`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
 
 ## JSON output
 
@@ -513,7 +518,7 @@ Codex sent 4.31 times as many input tokens and had a higher cache share. Weight 
 
 ## Limits
 
-- No TUI. The interface is a line-based prompt.
+- No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - No native MCP support.
 - No automatic context compaction. Use `/compact` when needed.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.

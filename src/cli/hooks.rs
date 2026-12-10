@@ -236,6 +236,7 @@ pub(super) fn approval(
         .open("/dev/tty")
         .ok()?;
     Some(Box::new(move |req| {
+        super::ui::pause_current();
         if write!(
             tty,
             "[harn] allow {}: {}? ({}) [y/N] ",

@@ -56,6 +56,9 @@ enum Entry {
     ToolStarted {
         id: String,
     },
+    Title {
+        title: String,
+    },
 }
 
 #[derive(Debug)]
@@ -71,6 +74,14 @@ pub struct SessionInfo {
     pub session: Session,
     pub model: ModelRef,
     pub first_user_line: String,
+    pub title: Option<String>,
+}
+
+impl SessionInfo {
+    /// The latest title set with /rename, else the first prompt line.
+    pub fn label(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.first_user_line)
+    }
 }
 
 pub type Loaded = (Header, Vec<Message>, ModelRef, Option<String>);
@@ -229,7 +240,10 @@ fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Res
                 claude = None;
             }
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
-            Entry::ToolStarted { .. } | Entry::SystemPrompt { .. } | Entry::Usage { .. } => {}
+            Entry::ToolStarted { .. }
+            | Entry::SystemPrompt { .. }
+            | Entry::Usage { .. }
+            | Entry::Title { .. } => {}
             Entry::Session(_) => return Err(invalid("duplicate session header")),
         }
     }
@@ -468,6 +482,31 @@ impl Session {
 
     pub fn append_claude_session(&self, id: &str) -> io::Result<()> {
         self.append(Entry::ClaudeSession { id: id.into() })
+    }
+
+    pub fn set_title(&self, title: &str) -> io::Result<()> {
+        let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            return Err(invalid("title must not be empty"));
+        }
+        self.append(Entry::Title {
+            title: title.chars().take(120).collect(),
+        })
+    }
+
+    /// Delete a managed transcript and its sidecar files.
+    pub fn remove(self) -> io::Result<()> {
+        if !self.managed {
+            return Err(invalid(
+                "only sessions stored under HARN_HOME can be removed",
+            ));
+        }
+        fs::remove_file(&self.path)?;
+        match fs::remove_file(self.path.with_extension("context.json")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        Ok(())
     }
 }
 

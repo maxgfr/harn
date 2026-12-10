@@ -2,7 +2,7 @@ use super::{
     App,
     args::Result,
     editor::{Input, Tty},
-    history, list_sessions,
+    history, sessions,
 };
 use harn::{
     auth::{self, Store},
@@ -20,7 +20,10 @@ const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
 /skills                List skills, scopes and paths (invoke with /name [args])
-/sessions              List sessions for this directory
+/sessions [QUERY]      List conversations for this directory
+/resume [ID]           Pick a recent conversation (or open ID) and continue it
+/rename TITLE          Name the current conversation
+/export [PATH]         Write the conversation as Markdown (default harn-ID.md)
 /history [QUERY]       List recent prompts in this directory
 /compact [focus]       Summarize earlier context without tools
 /tools                 Show selected tools
@@ -58,10 +61,15 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
                 } else {
                     String::new()
                 };
+                // One line per skill; harn skills prints the full descriptions.
+                let mut about: String = s.description.chars().take(72).collect();
+                if s.description.chars().count() > 72 {
+                    about.push('…');
+                }
                 eprintln!(
                     "{}",
                     harn::terminal::Filter::default()
-                        .push(&format!("{name}  {} [skill]{shadow}", s.description))
+                        .push(&format!("{name}  {about} [skill]{shadow}"))
                 );
             }
             if let Some(commands) = custom {
@@ -103,7 +111,34 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         }
         "/new" => app.new_session()?,
         "/skills" => super::list_skills(&app.opts.cwd, io::stderr().lock())?,
-        "/sessions" => list_sessions(&app.opts.cwd, true)?,
+        "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
+        "/resume" => {
+            let picked = if arg.is_empty() {
+                sessions::pick(&app.opts.cwd)?
+            } else {
+                Some(harn::session::Session::open(arg)?)
+            };
+            if let Some(session) = picked {
+                app.resume_session(session)?;
+            }
+        }
+        "/rename" | "/export" => {
+            let Some(session) = app.session() else {
+                return Err("no conversation yet; send a prompt first".into());
+            };
+            if name == "/export" {
+                let path = sessions::export(session, &app.opts.cwd, arg)?;
+                eprintln!(
+                    "Exported {}",
+                    harn::terminal::stderr(&path.display().to_string())
+                );
+            } else if arg.is_empty() {
+                return Err("usage: /rename TITLE".into());
+            } else {
+                session.set_title(arg)?;
+                eprintln!("Renamed conversation");
+            }
+        }
         "/history" => history::Options::default().list(
             &harn::history::History::new(harn::config::harn_home()?),
             &app.opts.cwd,
@@ -149,18 +184,14 @@ pub(super) fn use_editor() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
-fn plain_prompt(
-    app: &App,
-    stdin: &mut impl BufRead,
-    interrupts: &mut usize,
-    failed: &mut bool,
-) -> Result<Option<String>> {
+fn plain_prompt(app: &App, interrupts: &mut usize, failed: &mut bool) -> Result<Option<String>> {
     let mut pending = String::new();
     loop {
         eprint!("{}", if pending.is_empty() { "› " } else { "… " });
         io::stderr().flush()?;
         let mut line = String::new();
-        let n = match stdin.read_line(&mut line) {
+        // Lock per line so commands such as /resume can read their own answer.
+        let n = match io::stdin().lock().read_line(&mut line) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 pending.clear();
@@ -192,11 +223,39 @@ fn plain_prompt(
     }
 }
 
+fn welcome(app: &App) {
+    let cwd = app.opts.cwd.display().to_string();
+    let cwd = match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && cwd.starts_with(&home) => {
+            format!("~{}", &cwd[home.len()..])
+        }
+        _ => cwd,
+    };
+    let reasoning = app
+        .reasoning
+        .as_deref()
+        .map(|r| format!(" · {r}"))
+        .unwrap_or_default();
+    let resumed = match app.session_id() {
+        Some(id) => format!(" · resumed {id}"),
+        None => String::new(),
+    };
+    let line = format!("{}{reasoning} · {cwd}{resumed}", app.model);
+    eprintln!(
+        "\x1b[1mharn\x1b[0m {} \x1b[2m{}\x1b[0m",
+        harn::VERSION,
+        harn::terminal::stderr(&line)
+    );
+    eprintln!("\x1b[2m/help commands · /resume past conversations · ctrl-d exits\x1b[0m\n");
+}
+
 pub fn run(app: &mut App) -> Result<ExitCode> {
     let mut tty = use_editor()
         .then(|| Tty::new(app.signals.clone()))
         .transpose()?;
-    let mut stdin = io::stdin().lock();
+    if tty.is_some() && super::ui::rich() {
+        welcome(app);
+    }
     let mut failed = false;
     let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
     loop {
@@ -213,7 +272,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 Input::Eof => break,
                 Input::Interrupted => return Ok(ExitCode::from(130)),
             }
-        } else if let Some(text) = plain_prompt(app, &mut stdin, &mut interrupts, &mut failed)? {
+        } else if let Some(text) = plain_prompt(app, &mut interrupts, &mut failed)? {
             text
         } else {
             break;
