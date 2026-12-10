@@ -60,6 +60,9 @@ enum Entry {
     Title {
         title: String,
     },
+    Mode {
+        mode: String,
+    },
 }
 
 #[derive(Debug)]
@@ -293,7 +296,8 @@ fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Res
             Entry::ToolStarted { .. }
             | Entry::SystemPrompt { .. }
             | Entry::Usage { .. }
-            | Entry::Title { .. } => {}
+            | Entry::Title { .. }
+            | Entry::Mode { .. } => {}
             Entry::Session(_) => return Err(invalid("duplicate session header")),
         }
     }
@@ -535,6 +539,19 @@ impl Session {
 
     pub fn append_claude_session(&self, id: &str) -> io::Result<()> {
         self.append(Entry::ClaudeSession { id: id.into() })
+    }
+
+    /// Record the runtime mode so resume can restore it.
+    pub fn append_mode(&self, freehand: bool) -> io::Result<()> {
+        self.append(Entry::Mode {
+            mode: if freehand { "freehand" } else { "tools" }.into(),
+        })
+    }
+
+    /// The last recorded runtime mode: Some(true) for freehand. Transcripts with
+    /// context edits but no mode record came from freehand sessions.
+    pub fn recorded_mode(&self) -> io::Result<Option<bool>> {
+        Ok(self.load_accounted()?.1.freehand)
     }
 
     pub fn set_title(&self, title: &str) -> io::Result<()> {

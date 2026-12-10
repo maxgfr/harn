@@ -13,7 +13,7 @@ use std::{
 
 const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
-/mode freehand|default  Select the native runtime mode
+/mode freehand|tools   Select the native runtime mode (freehand: one bash tool)
 /models                List available provider routes
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
@@ -77,8 +77,21 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             }
         }
         "/mode" => {
-            app.opts.freehand = super::freehand(arg)?;
-            eprintln!("Mode: {arg}");
+            if arg.is_empty() {
+                let mode = if app.opts.freehand {
+                    "freehand"
+                } else {
+                    "tools"
+                };
+                eprintln!("Mode: {mode} (use /mode freehand|tools to switch)");
+            } else {
+                let freehand = super::freehand(arg)?;
+                if freehand && !app.opts.tool_list().split(',').any(|t| t.trim() == "bash") {
+                    return Err("freehand mode requires bash in --tools".into());
+                }
+                app.opts.freehand = freehand;
+                eprintln!("Mode: {}", if freehand { "freehand" } else { "tools" });
+            }
         }
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
         "/model" => eprintln!(
@@ -116,7 +129,7 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
         "/resume" => {
             let picked = if arg.is_empty() {
-                sessions::pick(&app.opts.cwd)?
+                sessions::pick(&app.opts.cwd, app.session_id())?
             } else {
                 Some(harn::session::Session::open(arg)?)
             };

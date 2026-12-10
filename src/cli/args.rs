@@ -17,7 +17,9 @@ Options:
       --no-session            Skip conversation transcripts (prompt history stays enabled)
       --json                  Emit JSONL events and a final result
   -q, --quiet                 Print final assistant text only
-      --freehand              Native bash-only mode with editable context and a model-visible meter
+      --mode MODE             freehand (default): one bash tool, editable context, model-visible meter
+                              tools: read, write, edit and bash (implied by --tools)
+      --freehand              Same as --mode freehand
       --tools LIST            Native tools (default: read,write,edit,bash)
       --reasoning LEVEL       none|minimal|low|medium|high|xhigh|max
       --max-tokens N          Native output-token limit (ChatGPT plan uses its server limit)
@@ -83,7 +85,7 @@ Environment:
   HARN_HOME                   Config, credentials, sessions and history (default: ~/.harn)
   HARN_OFFLINE                Set to 1 to disable catalog fetching
   HARN_HISTORY                Set to 0 to disable prompt recording and recall
-  HARN_MODE                   default or freehand (CLI > env > config)
+  HARN_MODE                   freehand or tools (CLI > resumed session > env > config)
   HARN_MODEL                  Default model (overrides config default)
   HARN_REASONING              Default reasoning (CLI > env > config)
   HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
@@ -94,6 +96,7 @@ Environment:
 
 With no prompt on a terminal, enter the REPL (/help for commands and editing keys).
 Up/Down recall prompts, Ctrl-R searches, /history lists recent prompts.
+/rename TITLE names the conversation, /resume opens the picker, /export [PATH] writes Markdown.
 Piped stdin is combined with prompt arguments. Ctrl-C cancels a turn.
 Claude Code manages its own tools, permissions and configuration.";
 
@@ -105,6 +108,7 @@ pub struct Options {
     pub max_cost: Option<f64>,
     pub model: Option<String>,
     pub freehand: bool,
+    pub mode: Option<bool>,
     pub reasoning: Option<String>,
     pub tools: Option<String>,
     pub max_turns: usize,
@@ -141,6 +145,7 @@ impl Options {
             max_cost: None,
             model: None,
             freehand: false,
+            mode: None,
             reasoning: None,
             tools: None,
             max_turns: 100,
@@ -171,7 +176,8 @@ impl Options {
                 Long("version") | Short('V') => opts.version = true,
                 Long("model") | Short('m') => opts.model = Some(parser.value()?.string()?),
                 Long("reasoning") => opts.reasoning = Some(parser.value()?.string()?),
-                Long("freehand") => opts.freehand = true,
+                Long("freehand") => opts.mode = Some(true),
+                Long("mode") => opts.mode = Some(super::freehand(&parser.value()?.string()?)?),
                 Long("tools") => opts.tools = Some(parser.value()?.string()?),
                 Long("max-tokens") => opts.max_tokens = Some(parser.value()?.parse()?),
                 Long("no-network") => opts.no_network = true,

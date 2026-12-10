@@ -39,7 +39,12 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+        let mut c = {
+            // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+            let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+            c.env("HARN_MODE", "tools");
+            c
+        };
         c.env("HARN_HOME", &self.home)
             .env("HARN_OFFLINE", "1")
             .current_dir(&self.work)

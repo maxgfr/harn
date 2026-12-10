@@ -1,6 +1,6 @@
 # harn contributor instructions
 
-harn is an ultra-light coding agent harness built as a single Rust crate with a library and a CLI. Its goal is to support four tools, a short prompt, and multiple model providers with minimal overhead.
+harn is an ultra-light coding agent harness built as a single Rust crate with a library and a CLI. Its goal is a tiny model-facing side, multiple model providers and minimal overhead. The default freehand mode gives the model one bash tool, an editable context file and a meter; `--mode tools` adds read, write and edit.
 
 ## Architecture
 
@@ -9,20 +9,20 @@ Modules:
 - `src/message.rs` defines shared messages and tool calls.
 - `src/provider/{sse,anthropic,openai_responses,openai_chat}.rs` handle streaming events and model provider protocols.
 - `src/backend/claude_code.rs` delegates Claude subscription requests to the official CLI.
-- `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication.
+- `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication. `src/auth/oidc.rs` verifies ID tokens.
 - `src/config.rs` resolves the home directory, model aliases and provider configuration.
-- `src/tools/{bash,read,write,edit}.rs` implement the four tools.
+- `src/tools/{bash,read,write,edit}.rs` implement the tools. Freehand exposes only bash.
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
-- `src/agent.rs` owns the agent loop. `src/agent/meter.rs` tracks turn and session costs and closes pending calls on budget stops. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
-- `src/agent/freehand.rs` synchronizes editable context, validates history and appends the native Freehand meter. `src/prompt_freehand.md` describes its runtime. Window overflow uses `src/agent/compaction.rs`.
+- `src/agent.rs` owns the agent loop. `src/agent/meter.rs` tracks turn and session costs and closes pending calls on budget stops. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication. `src/agent/tool_batch.rs` runs eligible read batches concurrently.
+- `src/agent/freehand.rs` synchronizes editable context, validates history, records the runtime mode and appends the native Freehand meter. `src/prompt_freehand.md` describes its runtime. Window overflow uses `src/agent/compaction.rs`.
 - `src/hooks/` owns command discovery, dialect projections, decisions, subprocess supervision and the project trust manifest. `src/cli/hooks.rs` handles trust review and hook listings.
 - `src/permissions.rs` evaluates native permission rules on original and effective calls. Bind file operations to the checked target in the tool process, including sandbox helpers.
 - `src/customization.rs` loads prompt files and slash templates from user sources and verified project bytes. Expand templates once before submission hooks.
 - `src/context.rs` and `src/prompt.md` assemble the stable prompt prefix, compact skill index and session environment. Skill discovery and explicit invocation live in `context.rs`.
 - `src/pricing.rs` resolves rates and context tiers. `src/pricing/catalog.rs` refreshes the private daily price cache from models.dev and OpenRouter or the llm-models CLI.
 - `src/session/accounting.rs` recovers per-turn usage, reported costs and the saved prompt. `src/cli/usage.rs` groups session usage by UTC day, month, model or session.
-- `src/session.rs` owns conversation transcripts. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
+- `src/session.rs` owns conversation transcripts, titles and mode records. `src/session/discovery.rs` resolves saved conversations by ID or path and lists them. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
 - `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard and terminal I/O.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
 - `src/cli/sessions.rs` lists, picks, exports and removes conversations. `src/cli/ui.rs` holds terminal-only styling: Markdown lines, the spinner and tool previews. Keep piped, `--json` and `-q` output byte-identical.

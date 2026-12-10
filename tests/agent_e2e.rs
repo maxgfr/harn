@@ -17,7 +17,12 @@ fn text_response(text: &str) -> Vec<Value> {
 }
 
 fn cli(dir: &tempfile::TempDir, url: &str) -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_harn"));
+    let mut command = {
+        // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_harn"));
+        c.env("HARN_MODE", "tools");
+        c
+    };
     command
         .env("HARN_HOME", dir.path().join("harn"))
         .env("ANTHROPIC_BASE_URL", url)
@@ -863,14 +868,15 @@ fn sessions_rename_search_export_resume_and_remove() {
     assert!(exported.starts_with("# Parser work\n"), "{exported}");
     assert!(exported.contains("## User\n\nfix the parser\n\n## Assistant\n\ndone\n"));
 
-    // Resuming the active conversation again is refused and fails the REPL.
+    // The picker never offers the active conversation, so the second /resume fails.
     let (ok, err) = repl("/resume\n1\n/resume\n1\n", &[]);
     assert!(
         !ok && err.contains("  1. 20") && err.contains("Parser work"),
         "{err}"
     );
     assert!(err.contains(&format!("Resumed {id} (2 messages")), "{err}");
-    assert!(err.contains("already in this conversation"), "{err}");
+    assert!(err.contains("no other conversations"), "{err}");
+    assert!(err.contains("tools mode"), "{err}");
 
     let list = |args: &[&str]| {
         let output = cli(&dir, &url).arg("sessions").args(args).output().unwrap();

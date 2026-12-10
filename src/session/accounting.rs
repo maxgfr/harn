@@ -18,6 +18,7 @@ pub(crate) struct Accounting {
     pub context: ContextHistory,
     pub system: Option<String>,
     pub claude_total: f64,
+    pub freehand: Option<bool>,
 }
 
 impl Accounting {
@@ -38,6 +39,8 @@ impl Accounting {
                 });
             }
             Entry::SystemPrompt { text } => self.system = Some(text.clone()),
+            Entry::Mode { mode } => self.freehand = Some(mode == "freehand"),
+            Entry::ContextEdit(_) if self.freehand.is_none() => self.freehand = Some(true),
             Entry::Usage { turn } => self.turns.push(turn.clone()),
             Entry::Compaction { .. } | Entry::ClaudeSession { .. } | Entry::ModelChange { .. } => {
                 self.claude_total = 0.0

@@ -2,26 +2,26 @@
 
 A coding agent for your terminal, in one Rust binary.
 
-Give harn a task in your working directory. It streams the answer, runs tools and saves a readable transcript you can resume with another model. Choose an API key, a local model, your ChatGPT plan or Claude Code's official CLI.
+Give harn a task in your working directory. By default the model gets one shell tool, its own editable context and a meter of tokens, cost and time, and decides the rest, as in [Microsoft FreeHand](https://github.com/microsoft/FreeHand). harn streams the answer and saves a readable transcript you can resume with another model. Choose an API key, a local model, your ChatGPT plan or Claude Code's official CLI.
 
 [Website](https://maxgfr.github.io/harn/) · [Quick start](#quick-start) · [Benchmark results](BENCHMARKS.md) · [FAQ](#faq)
 
 ```console
 $ harn -m chatgpt/gpt-6.2-sol --reasoning high --no-session "Read a.txt and reply with its content only."
-turn 1 · ctx 1.6k · in 1.6k (cache 0) · out 18 · plan
-● read a.txt
+turn 1 · ctx 769 · in 743 (cache 0) · out 26 · plan · cache 0.0% · ≈$0.0017 api-equiv · session ≈$0.0017 api-equiv
+● bash: Read a.txt
 hello harn
-turn 2 · ctx 1.6k · in 1.6k (cache 1.3k) · out 7 · plan
+turn 2 · ctx 846 · in 839 (cache 0) · out 7 · plan · cache 0.0% · ≈$0.0017 api-equiv · session ≈$0.0035 api-equiv
 ```
 
-Excerpt from the native ChatGPT read check, rendered in the CLI's terminal format from the recorded JSON events. The answer streams to stdout. The tool line and usage meters appear dimmed on a terminal.
+Recorded December 10, 2026 with output piped. The answer streams to stdout; tool lines and meters go to stderr. On a terminal harn renders Markdown, shows a spinner and previews each tool result.
 
 ## Why harn
 
-- **Same pass rate, far less context:** on 10 scored repository tasks (30 runs each) harn and Codex CLI both passed 30/30 with gpt-6.2-sol; harn sent 4.3x fewer input tokens (0.59M vs 2.54M), about 22% fewer cache-weighted input units. [Benchmarks](BENCHMARKS.md) The empty-directory probe used 1,600 input tokens with harn and 16,164 with Codex CLI on the same Sol model. [Prompt overhead](BENCHMARKS.md#prompt-overhead)
-- **Small installation.** The macOS arm64 release binary measured 4.05 MiB. [Footprint](BENCHMARKS.md#cli-footprint)
-- **Quick to launch.** A warm `--version` launch took 4.3 ms at the median. Peak startup RSS was 6.05 MiB. [Startup measurements](BENCHMARKS.md#cli-footprint)
-- **A loop you can inspect.** Four native tools read files, write, edit and run shell commands. JSONL sessions keep the messages and tool results. [Tool and session checks](BENCHMARKS.md#live-verification)
+- **Same pass rate, far less context.** Across 10 scored repository tasks with three attempts each, freehand harn, four-tool harn and Codex CLI all passed 30/30 with gpt-6.2-sol. Freehand sent 268k input tokens, four-tool harn 460k and Codex 2.90M, and freehand had the lowest median wall time (24.9 s). [Benchmarks](BENCHMARKS.md#freehand-four-tools-and-codex)
+- **Small installation.** The v1.2.0 macOS arm64 release binary is 4.34 MiB. [Footprint](BENCHMARKS.md#cli-footprint)
+- **Quick to launch.** A warm `--version` launch of a December 9 build took 4.3 ms at the median. Peak startup RSS was 6.05 MiB. [Startup measurements](BENCHMARKS.md#cli-footprint)
+- **A loop you can inspect.** Freehand mode gives the model one Bash tool; `--mode tools` adds read, write and edit. JSONL sessions keep the messages and tool results. [Modes](#modes) · [Tool and session checks](BENCHMARKS.md#live-verification)
 - **Bring your model.** Use compatible API endpoints, run a local model offline, or sign in with a supported plan. [Routes tested](BENCHMARKS.md#method)
 - **Yours to shape.** Claude Code- and Codex-compatible [hooks](#lifecycle-hooks) work with secretgate. Configure [permission rules](#permissions), [SYSTEM.md and Markdown slash commands](#custom-prompts-and-commands), the optional [sandbox](#safety) and [prompt history](#prompt-history).
 
@@ -45,7 +45,7 @@ Pick one install command above, or download a prebuilt binary. [Releases](https:
 
 Each binary has a matching `.sha256` file. The release also includes `checksums.txt`. Verify the download, make it executable and put it on your PATH.
 
-crates.io publishing is planned.
+Registry publication runs only when a publishing token is configured. Until then, install from Homebrew, a GitHub release or Git.
 
 ## Quick start
 
@@ -71,7 +71,7 @@ harn -m chatgpt/gpt-6.2-sol "Explain this project"
 harn -m claude-code/sonnet "Explain this project"
 ```
 
-For a local model already loaded in Ollama, try `harn -m ollama/qwen3`. Run `harn doctor` to check your setup.
+For a local model already loaded in Ollama, try `harn -m ollama/qwen3` (replace `qwen3` with a tool-capable name from `ollama list`). Run `harn doctor` to check your setup.
 
 ## Use
 
@@ -112,11 +112,11 @@ harn history --all -n 10 "release"
 harn doctor
 ```
 
-A resumed session uses its original working directory and model unless you explicitly change the model with `-m`. Sessions are saved by default. `--no-session` disables harn transcript storage. Prompt history, Bash spools and Claude Code’s own storage are independent.
+A resumed session uses its original working directory, model and mode unless you change them with `-m` or `--mode`. Sessions are saved by default. `--no-session` disables harn transcript storage. Prompt history, Bash spools and Claude Code’s own storage are independent.
 
 | REPL command | Action |
 | --- | --- |
-| `/mode freehand\|default` | Switch native runtime mode for this conversation. |
+| `/mode [freehand\|tools]` | Show or switch the native runtime mode. The transcript records the switch. |
 | `/model PROVIDER/MODEL` | Switch model (aliases work too). |
 | `/reasoning LEVEL` | Set reasoning effort for subsequent turns; omit LEVEL to show the current setting. |
 | `/models` | List provider routes and aliases. |
@@ -126,7 +126,7 @@ A resumed session uses its original working directory and model unless you expli
 | `/sessions [QUERY]` | List conversations in this directory, filtered by title or first prompt. |
 | `/resume [ID]` | Pick a recent conversation by number, or open ID, and continue it. |
 | `/rename TITLE` | Name the current conversation. Listings and pickers show the title. |
-| `/export [PATH]` | Write the conversation as Markdown, without reasoning (default `harn-ID.md`, never overwritten). |
+| `/export [PATH]` | Write the active conversation as Markdown, without reasoning. The default `harn-ID.md` is never overwritten; an explicit PATH is replaced. After compaction or a context edit the export shows the active history; the JSONL transcript keeps the original record. |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
 | `/tools` | Show selected native tools. |
@@ -159,17 +159,19 @@ harn history --clear --yes       # Skip confirmation, including in scripts
 
 Text rows show UTC time, a session ID prefix when available, and the first line of the prompt. Use `harn -r <session>` to resume.
 
-## Freehand mode
+## Modes
 
-Run `harn --freehand -m chatgpt/gpt-6.2-sol` to give a frontier model one shell tool, editable conversation history, and a token, time, and cost meter. The model chooses how to work and what to remember. The design follows [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
+**Freehand (default).** The model gets one Bash tool, an editable copy of its conversation and a meter. It chooses how to work and what to remember. The design follows [Microsoft FreeHand](https://github.com/microsoft/FreeHand). In the December 10 benchmark it matched the four-tool mode's pass rate with 42% fewer input tokens. [Results](BENCHMARKS.md#freehand-four-tools-and-codex)
 
-Enable it with `--freehand`, `HARN_MODE=freehand`, or `"mode": "freehand"` in `config.json`, in that order of precedence. In the REPL, use `/mode freehand` or `/mode default`. The default mode provides the usual four tools. The delegated Claude CLI manages its own runtime.
+**Tools.** `--mode tools` provides read, write, edit and Bash, as in harn 1.x. `--tools LIST` selects native tools and implies this mode unless `--mode freehand` is given. Freehand requires `bash` in the list.
 
-Harn saves `<session-id>.context.json` beside the session transcript. Bash can edit its JSON messages. Harn validates the edit, keeps the current turn's new messages, and tells the model what it loaded. Resuming a session replays the adopted history. With `--no-session`, the editable file lives in a private temporary directory until exit.
+The command line (`--mode`, `--freehand`, `--tools`) wins, then the mode recorded in a resumed conversation, then `HARN_MODE`, then `"mode"` in `config.json`. Conversations from before harn 2.0 resume in tools mode. In the REPL, `/mode tools` or `/mode freehand` switches and records the change. The delegated Claude CLI manages its own runtime.
 
-The meter is appended after each turn so ordinary turns share a cacheable prefix. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Harn attempts automatic compaction only when the estimated next input exceeds a known window or the provider reports overflow.
+harn saves `<session-id>.context.json` beside the session transcript. Bash can edit its JSON messages. harn validates the edit, keeps the current turn's new messages, and tells the model what it loaded. Resuming a session replays the adopted history. With `--no-session`, the editable file lives in a private temporary directory until exit. If a provider rejects the edited history with a 4xx error about the messages, harn restores the previous history and retries once.
 
-Freehand uses the same full-auto native execution and permission rules. Use `--sandbox` or run harn in a container to confine shell commands. With a persistent sandboxed session, the shell edits a private temp copy that harn synchronizes with the session file. Linux's per-command PID sandbox also limits detached jobs to the lifetime of that sandbox.
+The meter is appended after each turn so ordinary turns share a cacheable prefix. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Freehand compacts automatically only as a last resort, once, when the estimated next input exceeds a known window or the provider reports overflow.
+
+Bash runs as a login shell (`bash -lc`) in freehand mode. A redirected background job such as `nohup CMD > LOG 2>&1 &` outlives the call and can be polled later. Both modes use the same full-auto native execution and permission rules. Use `--sandbox` or run harn in a container to confine shell commands. With a persistent sandboxed session, the shell edits a private temp copy that harn synchronizes with the session file. Linux's per-command PID sandbox ends detached jobs when the command exits.
 
 ## Safety
 
@@ -238,7 +240,7 @@ Each import enables commands under harn’s trust policy independently of upstre
 | `PreToolUse` | Projected tool name | Deny, allow, add context or replace the argument object. An `ask` requests single-call approval (see Permissions). |
 | `PostToolUse` | Projected tool name | Screen successful and failed results before JSON output, persistence and the next request. |
 | `Stop` | All completed turns | Request one continuation per submission. |
-| `PreCompact` | `manual` | Veto compaction or supply summary instructions. Codex uses `continue:false` to veto. |
+| `PreCompact` | `manual` for `/compact`, `auto` for freehand overflow recovery | Veto compaction or supply summary instructions. Codex uses `continue:false` to veto. |
 | `Notification` | `permission_prompt` | Observe a native tool permission prompt. |
 | `SessionEnd` | Shutdown reason | Run cleanup with a shared three-second budget. |
 
@@ -265,7 +267,7 @@ A live check with secretgate screened a submitted credential and redacted a Bash
 
 ### Custom prompts and commands
 
-Native routes start with the embedded system prompt. `$HARN_HOME/SYSTEM.md` replaces that base, and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the skill index, project instructions and session environment. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
+Native routes start with the embedded system prompt of the active mode. `$HARN_HOME/SYSTEM.md` replaces that base in both modes (in freehand mode it also replaces the description of the context file), and a trusted project’s `.harn/SYSTEM.md` takes precedence over both. harn then appends `APPEND_SYSTEM.md` from the user directory followed by the trusted project directory, before adding the skill index, project instructions and session environment. For example, put `Report the tests you ran.` in `.harn/APPEND_SYSTEM.md` and run `harn trust`. Prompt files must be regular UTF-8 files of at most 64 KiB each. The delegated `claude-code` route ignores harn’s custom prompt files and uses the official CLI’s prompt and command handling.
 
 Save this example as `$HARN_HOME/commands/review/api.md` (the default user directory is `~/.harn`).
 
@@ -407,7 +409,9 @@ harn sends the prompt, conversation and tool schemas to the selected model. It s
 
 With tool hooks or permission rules configured, native calls run sequentially in call order. Otherwise, when a turn requests multiple reads, harn runs up to eight concurrently and returns results in call order. A turn containing bash, write or edit executes sequentially. Native model requests reuse HTTP connections across turns.
 
-### Four tools
+### Tools
+
+Freehand mode exposes only `bash`. Tools mode exposes all four.
 
 | Tool | Behavior |
 | --- | --- |
@@ -418,13 +422,13 @@ With tool hooks or permission rules configured, native calls run sequentially in
 
 Write and edit stage a sibling file, sync it and atomically rename it into place. They preserve ownership and access permissions and clear setuid/setgid bits on replacement. Existing symlinks resolve to their target. Other hard links retain the previous inode. Edit rechecks the original bytes immediately before replacement.
 
-By default Bash combines stdout and stderr in an owner-only spool under `$HARN_HOME/tmp/<id>/<n>.txt`. Each call captures up to 50 MiB, subject to a 512 MiB aggregate quota. Excess output is drained and discarded with a truncation notice. The preview contains up to 20,000 characters from each end of the captured output. The shell’s process group is terminated when the shell exits, times out or is cancelled. Seven-day-old spools are removed at startup.
+By default Bash combines stdout and stderr in an owner-only spool under `$HARN_HOME/tmp/<id>/<n>.txt`. Each call captures up to 50 MiB, subject to a 512 MiB aggregate quota. Excess output is drained and discarded with a truncation notice. The preview contains up to 20,000 characters from each end of the captured output. In tools mode the shell runs with `-c` and its process group is terminated when the shell exits. In freehand mode it runs with `-lc` and redirected background jobs may outlive a successful call. Timeout or cancellation kills the running group in both modes. Seven-day-old spools are removed at startup.
 
 The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `EDITOR`, `VISUAL`, `PWD`, `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NVM_DIR`, `GPG_TTY` and `SSH_AUTH_SOCK`. Configured `api_key_env` names are always removed. Sensitive names containing KEY, TOKEN, SECRET, CREDENTIAL, AUTH, PASS, PRIVATE, COOKIE or SESSION are removed case-insensitively, with an explicit exception for the SSH agent socket. Provider variables, connection strings such as `DATABASE_URL` and shell startup overrides are outside the allowlist. By default, commands run with the user’s filesystem and SSH-agent access.
 
 ### Prompt and context
 
-The [base prompt](src/prompt.md) is about 200 words. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
+The [tools-mode prompt](src/prompt.md) is about 210 words and the [freehand prompt](src/prompt_freehand.md) about 180. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
 
 Automatic discovery accepts regular files through symlink-free paths beneath each scan root. Instruction files and skill frontmatter are limited to 64 KiB each.
 
@@ -446,11 +450,11 @@ harn discovers `~/.claude/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md` and 
 
 ## Prompt caching
 
-Native requests start with the base prompt and its customizations, the compact skill index, and project instructions. The working directory, OS, date and Git status come last. harn saves this system prompt once and reuses its exact bytes after midnight, model switches, compaction and resume. Older sessions acquire a snapshot on their first new native prompt. Start a new session to pick up changed instructions.
+Native requests start with the base prompt and its customizations, the compact skill index, and project instructions. The working directory, OS, date and Git status come last. harn saves this system prompt once and reuses its exact bytes after midnight, model switches, compaction and resume. Freehand inserts the path of its context file; resuming a sandboxed session can change that path and reduce prefix reuse once. Older sessions acquire a snapshot on their first new native prompt. Start a new session to pick up changed instructions.
 
 OpenAI Responses sends the system prompt as the first developer message. Responses and OpenRouter reuse a conversation cache key across turns and saved-session resumes. ChatGPT also receives session routing headers. Compaction makes a separate tool-free summary request, then replaces the active history once. Later turns append to the same summary prefix.
 
-In default mode, Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block. The default cache lifetime is five minutes. Set `"anthropic": {"cache_ttl": "1h"}` in `config.json` for longer pauses between turns. Hourly writes cost twice the base input rate, compared with 1.25 times for five-minute writes. In default mode, OpenRouter requests to `anthropic/*` mark the system and final message content parts. Freehand uses automatic cache breakpoints on both routes to keep serialized history stable. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+In tools mode, Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block. The default cache lifetime is five minutes. Set `"anthropic": {"cache_ttl": "1h"}` in `config.json` for longer pauses between turns. Hourly writes cost twice the base input rate, compared with 1.25 times for five-minute writes. In tools mode, OpenRouter requests to `anthropic/*` mark the system and final message content parts. Freehand uses automatic cache breakpoints on both routes to keep serialized history stable. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 ## Costs and usage
 
@@ -489,7 +493,7 @@ Pricing refreshes run in the background during conversations. A turn can finish 
 
 Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and the latest `/rename` title, or a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
 
-The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `context_edit` (Freehand), `usage` (compaction requests), `claude_session` and `title`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
+The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `context_edit` and `mode` (runtime mode changes), `usage` (compaction requests), `claude_session` and `title`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
 
 ## JSON output
 
@@ -518,22 +522,24 @@ The result includes the final answer with its text continuations and total usage
 
 ## Benchmarks
 
-Same ten scored tasks, three attempts per task on an Apple Silicon Mac. Both Sol routes used `gpt-6.2-sol` with high reasoning effort.
+Ten scored tasks, three attempts each, on an Apple Silicon Mac on December 10, 2026. All routes used `gpt-6.2-sol` with high reasoning effort.
 
-| Route | Passes | Median wall | Total input | Cache reads |
-| --- | ---: | ---: | ---: | ---: |
-| harn · ChatGPT Sol | 30/30 | 34.8 s | 589,769 | 295,936 |
-| Codex CLI · Sol | 30/30 | 32.4 s | 2,542,821 | 2,365,824 |
-| harn · official Claude CLI | 30/30 | 10.3 s | 2,535,578 | 2,222,788 |
-| Claude CLI · Sonnet | 30/30 | 9.8 s | 2,386,200 | 2,094,961 |
+| Route | Passes | Median wall | Total input | Cache reads | Tool calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| harn · freehand | 30/30 | 24.9 s | 268,049 | 81,152 | 99 |
+| harn · four tools | 30/30 | 36.2 s | 459,568 | 213,760 | 204 |
+| Codex CLI | 30/30 | 31.7 s | 2,899,751 | 2,683,904 | 144 |
 
-Codex sent 4.31 times as many input tokens and had a higher cache share. Weight each cache read at one tenth of an uncached token and harn's input was 21.8% lower. Sonnet is a different model. The report includes the ambiguous retry question, the corrected timeout checker and a same-task comparison before and after the cache fix. [Full results, verification and reproduction](BENCHMARKS.md)
+Weighting each cache read at one tenth of an uncached token, freehand used 27% less input than four-tool harn and 60% less than Codex. The December 9 run compares the four-tool mode with Sonnet through harn and through Claude Code directly, and records the ambiguous retry question and the corrected timeout checker. [Full results, verification and reproduction](BENCHMARKS.md)
 
 ## Limits
 
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - No native MCP support.
-- No automatic context compaction. Use `/compact` when needed.
+- Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
+- No undo of a turn. Commit or stash before risky work and use Git to roll back.
+- No image or screenshot input. Describe the screen or attach text output.
+- Esc does not interrupt a running turn. Press Ctrl-C.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.
 - Windows is not supported. macOS and Linux only.
 
@@ -575,6 +581,8 @@ With the repository checked out, build this example with `cargo build --examples
 **Where does my work go?** Project changes go into the working directory. harn stores transcripts under `~/.harn/sessions` and accepted prompts in `~/.harn/history.jsonl`. Use `--no-session` and `HARN_HISTORY=0` to disable the two stores independently.
 
 **Can I use harn in a script?** Pipe a prompt into `harn --json`, read the final `result` record and check the process exit status. Use `-q` for answer text alone. [JSON output](#json-output)
+
+**Can I run it in GitHub Actions?** Use [`maxgfr/harness-action@v2`](https://github.com/maxgfr/harness-action) with `harness: harn` and a native API route. The adapter returns the final reply and supports loops with `loop_until`.
 
 [Read the full website FAQ](https://maxgfr.github.io/harn/#faq).
 

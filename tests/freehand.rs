@@ -647,3 +647,76 @@ fn repeated_overflow_stops_after_one_summary() {
     assert!(a.prompt("test", &mut |_| {}).is_err());
     assert_eq!(*counts.borrow(), (2, 1));
 }
+
+#[test]
+fn default_is_freehand_and_resume_restores_the_recorded_mode() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let runs: [(&[&str], usize); 5] = [
+        (&[], 1),
+        (&["--mode", "tools"], 4),
+        (&["-c"], 4),
+        (&["-c", "--freehand"], 1),
+        (&["-c"], 1),
+    ];
+    let (url, server) = mock::server(vec![reply; runs.len()]);
+    let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    for (args, _) in runs {
+        let out = cli(home.path())
+            .args(args)
+            .arg("hello")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let requests = server.join().unwrap();
+    for (request, (args, tools)) in requests.iter().zip(runs) {
+        assert_eq!(
+            request["tools"].as_array().unwrap().len(),
+            tools,
+            "{args:?}"
+        );
+    }
+    let out = cli(home.path())
+        .args(["--freehand", "--tools", "read", "hello"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("freehand mode requires bash"));
+}
+
+#[test]
+fn freehand_keeps_user_prompt_customization() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let (url, server) = mock::server(vec![reply.clone(), reply]);
+    let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    fs::write(home.path().join("APPEND_SYSTEM.md"), "Appendix marker.").unwrap();
+    for _ in 0..2 {
+        let out = cli(home.path())
+            .args(["--no-session", "hello"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::write(home.path().join("SYSTEM.md"), "Replacement base.").unwrap();
+    }
+    let requests = server.join().unwrap();
+    let system = |i: usize| {
+        requests[i]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(system(0).contains("editable context file") && system(0).contains("Appendix marker."));
+    assert!(system(1).starts_with("Replacement base.\n\nAppendix marker.\n<skills>"));
+}

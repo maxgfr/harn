@@ -115,6 +115,12 @@ impl Agent {
                 .map_err(storage_error)?;
             self.tool_ctx.freehand = enabled;
         }
+        if let (Some(s), Backend::Native(_)) = (&self.session, &self.backend)
+            && self.recorded_mode != Some(enabled)
+        {
+            s.append_mode(enabled).map_err(storage_error)?;
+            self.recorded_mode = Some(enabled);
+        }
         Ok(())
     }
 

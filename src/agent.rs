@@ -35,6 +35,7 @@ pub struct Agent {
     pub system: String,
     frozen_system: Option<String>,
     freehand: Option<freehand::Freehand>,
+    recorded_mode: Option<bool>,
     context_history: crate::session::ContextHistory,
     pub meter: Meter,
     pub messages: Vec<Message>,
@@ -182,6 +183,7 @@ impl Agent {
         }
         self.session_id = session.header.id.clone();
         let freehand = self.freehand.take().is_some();
+        self.recorded_mode = accounting.freehand;
         self.context_history = accounting.context;
         self.frozen_system = accounting.system;
         self.meter.turns = accounting.turns;
@@ -299,6 +301,7 @@ impl Agent {
             system,
             frozen_system: None,
             freehand: None,
+            recorded_mode: None,
             context_history: Default::default(),
             meter: Meter::default(),
             messages: vec![],
@@ -331,10 +334,12 @@ impl Agent {
             let network = if policy.network { "on" } else { "off" };
             system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
         }
-        if let Some(base) = &self.hooks.customization.base
+        let custom = &self.hooks.customization;
+        if (custom.system.is_some() || !custom.append.is_empty())
             && system.starts_with(context::PROMPT)
         {
-            system.replace_range(..context::PROMPT.len(), base);
+            let base = custom.system.as_deref().unwrap_or(context::PROMPT);
+            system.replace_range(..context::PROMPT.len(), &format!("{base}{}", custom.append));
         }
         if let Some(s) = &self.session {
             s.append_system(&system).map_err(storage_error)?;
@@ -504,9 +509,16 @@ impl Agent {
                     " The Linux PID sandbox ends background jobs when the command exits.",
                 );
             }
-            let base = include_str!("prompt_freehand.md")
-                .replace("{context_path}", &f.paths[0].to_string_lossy());
-            system.replace_range(..system.find("\n<skills>\n").unwrap_or(system.len()), &base);
+            // The runtime prompt replaces the default base; SYSTEM.md still replaces
+            // it and APPEND_SYSTEM.md parts still follow it.
+            let custom = &self.hooks.customization;
+            let base = match &custom.system {
+                Some(text) => text.clone(),
+                None => include_str!("prompt_freehand.md")
+                    .replace("{context_path}", &f.paths[0].to_string_lossy()),
+            };
+            let end = system.find("\n<skills>\n").unwrap_or(system.len());
+            system.replace_range(..end, &format!("{base}{}", custom.append));
         }
         let mut req = Request {
             system,

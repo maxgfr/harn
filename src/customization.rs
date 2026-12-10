@@ -1,7 +1,6 @@
 //! Markdown customizations loaded alongside the trust snapshot.
 use crate::{
     config::{harn_home, home_dir},
-    context::PROMPT,
     hooks::trust::{Snapshot, open},
 };
 use nix::dir::Dir;
@@ -144,7 +143,9 @@ impl Command {
 
 #[derive(Default, Debug)]
 pub struct Customization {
-    pub(crate) base: Option<String>,
+    /// SYSTEM.md replaces the mode's base prompt; APPEND_SYSTEM.md parts follow it.
+    pub(crate) system: Option<String>,
+    pub(crate) append: String,
     commands: BTreeMap<String, Command>,
     notes: Vec<String>,
     count: usize,
@@ -180,13 +181,10 @@ impl Customization {
                 }
             }
         }
-        if base.is_some() || !append.is_empty() {
-            let mut text = base.unwrap_or_else(|| PROMPT.to_owned());
-            for part in append {
-                text.push_str("\n\n");
-                text.push_str(&part);
-            }
-            this.base = Some(text);
+        this.system = base;
+        for part in append {
+            this.append.push_str("\n\n");
+            this.append.push_str(&part);
         }
         if claude {
             let home = home_dir()?;

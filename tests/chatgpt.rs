@@ -98,16 +98,21 @@ fn auth_file(dir: &tempfile::TempDir) -> Value {
 }
 
 fn run(dir: &tempfile::TempDir, base: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_harn"))
-        .env("HARN_HOME", dir.path())
-        .env("HARN_TEST_LOOPBACK", "1")
-        .env("HARN_TEST_OPENAI_ORIGIN", base)
-        .env("HARN_OPENAI_AUTH_BASE", "http://127.0.0.1:1")
-        .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    {
+        // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+        c.env("HARN_MODE", "tools");
+        c
+    }
+    .env("HARN_HOME", dir.path())
+    .env("HARN_TEST_LOOPBACK", "1")
+    .env("HARN_TEST_OPENAI_ORIGIN", base)
+    .env("HARN_OPENAI_AUTH_BASE", "http://127.0.0.1:1")
+    .env("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+    .args(args)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap()
 }
 
 fn response_token() -> String {

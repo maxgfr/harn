@@ -51,10 +51,14 @@ pub(super) fn list(cwd: &Path, query: &str, json: bool, to_stderr: bool) -> Resu
 }
 
 /// Show the most recent conversations for this directory and read a number.
-pub(super) fn pick(cwd: &Path) -> Result<Option<Session>> {
-    let mut all = Session::list(cwd)?;
+/// Empty conversations and the current one are not offered.
+pub(super) fn pick(cwd: &Path, current: Option<&str>) -> Result<Option<Session>> {
+    let mut all: Vec<_> = Session::list(cwd)?
+        .into_iter()
+        .filter(|i| Some(i.session.header.id.as_str()) != current && !i.label().is_empty())
+        .collect();
     if all.is_empty() {
-        return Err("no sessions in this directory".into());
+        return Err("no other conversations in this directory".into());
     }
     all.truncate(20);
     for (i, info) in all.iter().enumerate() {

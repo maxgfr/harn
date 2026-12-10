@@ -196,11 +196,19 @@ struct App {
     interactive: bool,
 }
 
+/// A transcript's runtime mode. Conversations from before mode records used tools.
+fn session_mode(session: &Session) -> Result<Option<bool>> {
+    Ok(match session.recorded_mode()? {
+        None if !session.load()?.1.is_empty() => Some(false),
+        mode => mode,
+    })
+}
+
 fn freehand(mode: &str) -> Result<bool> {
     match mode {
         "freehand" => Ok(true),
-        "default" => Ok(false),
-        _ => Err("mode must be freehand or default".into()),
+        "tools" | "default" => Ok(false),
+        _ => Err("mode must be freehand or tools".into()),
     }
 }
 
@@ -326,6 +334,9 @@ impl App {
         }
         session.claim()?;
         let (_, messages, model, _) = session.load()?;
+        if let Some(mode) = session_mode(&session)? {
+            self.opts.freehand = mode;
+        }
         if let Some(agent) = &mut self.agent {
             agent.end_hooks("other", &mut hook_status);
         }
@@ -333,10 +344,15 @@ impl App {
         self.agent = None;
         self.model = model;
         eprintln!(
-            "Resumed {} ({} messages, {})",
+            "Resumed {} ({} messages, {}, {} mode)",
             session.header.id,
             messages.len(),
-            harn::terminal::stderr(&self.model.to_string())
+            harn::terminal::stderr(&self.model.to_string()),
+            if self.opts.freehand {
+                "freehand"
+            } else {
+                "tools"
+            }
         );
         self.pending_session = Some(session);
         Ok(())
@@ -412,7 +428,7 @@ impl App {
                 )?;
                 self.warned_claude_sandbox = true;
             }
-            if self.opts.freehand && !self.warned_claude_freehand {
+            if self.opts.mode == Some(true) && !self.warned_claude_freehand {
                 output::status(
                     "[harn] Claude Code manages its own runtime. Ignoring freehand mode.",
                 )?;
@@ -572,7 +588,7 @@ pub fn run() -> Result<ExitCode> {
         }
         match opts.prompt.get(1) {
             Some(id) => opts.resume = Some(id.clone()),
-            None if io::stdin().is_terminal() => match sessions::pick(&opts.cwd)? {
+            None if io::stdin().is_terminal() => match sessions::pick(&opts.cwd, None)? {
                 Some(session) => opts.resume = Some(session.header.id),
                 None => return Ok(ExitCode::SUCCESS),
             },
@@ -636,9 +652,27 @@ pub fn run() -> Result<ExitCode> {
     if let Some(names) = &opts.tools {
         tools::select(names)?;
     }
-    if !opts.freehand {
-        let mode = std::env::var("HARN_MODE").ok().or(config.mode.clone());
-        opts.freehand = freehand(mode.as_deref().unwrap_or("default"))?;
+    // An explicit flag wins, then the resumed conversation, then env and config.
+    opts.freehand = match opts.mode.or(opts.tools.is_some().then_some(false)) {
+        Some(mode) => mode,
+        None => match pending_session
+            .as_ref()
+            .map(session_mode)
+            .transpose()?
+            .flatten()
+        {
+            Some(mode) => mode,
+            None => freehand(
+                std::env::var("HARN_MODE")
+                    .ok()
+                    .or(config.mode.clone())
+                    .as_deref()
+                    .unwrap_or("freehand"),
+            )?,
+        },
+    };
+    if opts.freehand && !opts.tool_list().split(',').any(|t| t.trim() == "bash") {
+        return Err("freehand mode requires bash in --tools".into());
     }
     let reasoning = config.resolve_reasoning(opts.reasoning.as_deref())?;
     let sandbox = SandboxMode::resolve(&opts, &config)?;

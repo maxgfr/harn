@@ -47,7 +47,9 @@ impl Project {
             self.file(&file, &config);
         }
         let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+        // These tests cover the four-tool mode; tests/freehand.rs covers the default.
         c.env_clear()
+            .env("HARN_MODE", "tools")
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.home)
             .env("HARN_HOME", self.home.join(".harn"))

@@ -109,17 +109,22 @@ fn cli_config_permission_override_and_api_key_flag() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_harn"))
-            .env("HARN_HOME", dir.path())
-            .env("HARN_CLAUDE_BIN", &bin)
-            .env("ANTHROPIC_API_KEY", "fixture-key")
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .args(["-m", "claude-code/sonnet"])
-            .args(args)
-            .arg("hello")
-            .output()
-            .unwrap()
+        {
+            // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+            let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+            c.env("HARN_MODE", "tools");
+            c
+        }
+        .env("HARN_HOME", dir.path())
+        .env("HARN_CLAUDE_BIN", &bin)
+        .env("ANTHROPIC_API_KEY", "fixture-key")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .args(["-m", "claude-code/sonnet"])
+        .args(args)
+        .arg("hello")
+        .output()
+        .unwrap()
     };
     let output = run(&[]);
     assert!(output.status.success());
@@ -171,15 +176,20 @@ fn cli_resumes_persisted_claude_id() {
     let bin =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_harn"))
-            .env("HARN_HOME", dir.path().join("harn"))
-            .env("HARN_CLAUDE_BIN", &bin)
-            .env_remove("HARN_FORCE_REPL")
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .args(args)
-            .output()
-            .unwrap()
+        {
+            // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+            let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+            c.env("HARN_MODE", "tools");
+            c
+        }
+        .env("HARN_HOME", dir.path().join("harn"))
+        .env("HARN_CLAUDE_BIN", &bin)
+        .env_remove("HARN_FORCE_REPL")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .args(args)
+        .output()
+        .unwrap()
     };
     let first = run(&["-m", "claude-code/sonnet", "--json", "first"]);
     assert!(
@@ -214,16 +224,21 @@ fn repl_interrupt_resets_cancel_flag() {
     let dir = tempfile::tempdir().unwrap();
     let bin =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harn"))
-        .env("HARN_HOME", dir.path().join("harn"))
-        .env("HARN_CLAUDE_BIN", &bin)
-        .current_dir(dir.path())
-        .args(["-m", "claude-code/sonnet", "--repl", "--no-session"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+        c.env("HARN_MODE", "tools");
+        c
+    }
+    .env("HARN_HOME", dir.path().join("harn"))
+    .env("HARN_CLAUDE_BIN", &bin)
+    .current_dir(dir.path())
+    .args(["-m", "claude-code/sonnet", "--repl", "--no-session"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"cancel\n").unwrap();
     let start = Instant::now();
@@ -266,25 +281,30 @@ fn cli_reasoning_is_ignored_with_one_note_across_turns() {
     let dir = tempfile::tempdir().unwrap();
     let bin =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harn"))
-        .env("HARN_HOME", dir.path().join("harn"))
-        .env("HARN_CLAUDE_BIN", &bin)
-        .env_remove("ANTHROPIC_API_KEY")
-        .current_dir(dir.path())
-        .args([
-            "-m",
-            "claude-code/sonnet",
-            "--repl",
-            "--no-session",
-            "--sandbox",
-            "--reasoning",
-            "high",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        // These tests cover the four-tool mode; tests/freehand.rs covers the default.
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+        c.env("HARN_MODE", "tools");
+        c
+    }
+    .env("HARN_HOME", dir.path().join("harn"))
+    .env("HARN_CLAUDE_BIN", &bin)
+    .env_remove("ANTHROPIC_API_KEY")
+    .current_dir(dir.path())
+    .args([
+        "-m",
+        "claude-code/sonnet",
+        "--repl",
+        "--no-session",
+        "--sandbox",
+        "--reasoning",
+        "high",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     child
         .stdin
         .take()
