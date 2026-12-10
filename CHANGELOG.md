@@ -1,3 +1,10 @@
+# [2.2.0](https://github.com/maxgfr/harn/compare/v2.1.0...v2.2.0) (2026-12-10)
+
+
+### Features
+
+* pick a working model on first run, harn config, Codex skills and a harn skill ([a583024](https://github.com/maxgfr/harn/commit/a58302439776626b3a3a19cb693a260b379632fa))
+
 # [2.1.0](https://github.com/maxgfr/harn/compare/v2.0.0...v2.1.0) (2026-12-10)
 
 
