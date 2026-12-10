@@ -557,6 +557,41 @@ pub fn run() -> Result<ExitCode> {
         list_skills(&opts.cwd, io::stdout().lock())?;
         return Ok(ExitCode::SUCCESS);
     }
+    if command == Some("config") {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        let usage = "usage: harn config | harn config set KEY VALUE | harn config unset KEY";
+        match &opts.prompt[1..] {
+            [] => {
+                let path = harn::config::harn_home()?.join("config.json");
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}\n".into());
+                println!("{}", harn::terminal::stdout(&path.display().to_string()));
+                print!("{}", harn::terminal::stdout(&text));
+                let model = doctor::default_model(&Config::load()?);
+                println!(
+                    "{}",
+                    harn::terminal::stdout(&format!("default model in use: {model}"))
+                );
+            }
+            [verb, key, value] if verb == "set" => {
+                let path = Config::edit(key, Some(value))?;
+                eprintln!(
+                    "Saved {key} in {}",
+                    harn::terminal::stderr(&path.display().to_string())
+                );
+            }
+            [verb, key] if verb == "unset" => {
+                let path = Config::edit(key, None)?;
+                eprintln!(
+                    "Removed {key} from {}",
+                    harn::terminal::stderr(&path.display().to_string())
+                );
+            }
+            _ => return Err(usage.into()),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = Config::load()?;
     if command == Some("usage") {
         opts.usage
@@ -654,7 +689,7 @@ pub fn run() -> Result<ExitCode> {
     } else if let Some(session) = &pending_session {
         session.load()?.2
     } else {
-        config.resolve_model(&config.default_model_name())?
+        config.resolve_model(&doctor::default_model(&config))?
     };
     // Validate the tool list before entering interactive mode.
     if let Some(names) = &opts.tools {

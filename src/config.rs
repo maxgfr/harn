@@ -148,22 +148,82 @@ impl Config {
 
     pub fn load() -> io::Result<Self> {
         match crate::hooks::read_config(&harn_home()?.join("config.json")) {
-            Ok(bytes) => {
-                let config: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                if config
-                    .max_cost_usd
-                    .is_some_and(|n| !n.is_finite() || n < 0.0)
-                    || config.pricing.models.values().any(|r| !r.valid())
-                {
-                    return Err(io::Error::other(
-                        "prices and max_cost_usd must be finite and nonnegative",
-                    ));
-                }
-                Ok(config)
-            }
+            Ok(bytes) => Self::parse(&bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        let config: Self = serde_json::from_slice(bytes).map_err(io::Error::other)?;
+        if config
+            .max_cost_usd
+            .is_some_and(|n| !n.is_finite() || n < 0.0)
+            || config.pricing.models.values().any(|r| !r.valid())
+        {
+            return Err(io::Error::other(
+                "prices and max_cost_usd must be finite and nonnegative",
+            ));
+        }
+        Ok(config)
+    }
+
+    /// Set (or with `None` remove) a dotted key in `config.json`, keeping the file valid.
+    /// A value that parses as JSON is stored as JSON, anything else as a string.
+    pub fn edit(key: &str, value: Option<&str>) -> io::Result<PathBuf> {
+        let home = harn_home()?;
+        let path = home.join("config.json");
+        let mut doc: serde_json::Value = match crate::hooks::read_config(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(e) => return Err(e),
+        };
+        let (parents, last) = key
+            .rsplit_once('.')
+            .map_or((None, key), |(p, l)| (Some(p), l));
+        let mut node = &mut doc;
+        for part in parents.into_iter().flat_map(|p| p.split('.')) {
+            if !node.is_object() {
+                return Err(io::Error::other(format!("{key} is not inside an object")));
+            }
+            node = node
+                .as_object_mut()
+                .unwrap()
+                .entry(part)
+                .or_insert_with(|| serde_json::json!({}));
+        }
+        let object = node
+            .as_object_mut()
+            .ok_or_else(|| io::Error::other(format!("{key} is not inside an object")))?;
+        match value {
+            Some(v) => {
+                let v = serde_json::from_str(v).unwrap_or_else(|_| v.into());
+                object.insert(last.into(), v);
+            }
+            None => {
+                object.remove(last);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&doc)?;
+        let config =
+            Self::parse(&bytes).map_err(|e| io::Error::other(format!("invalid {key}: {e}")))?;
+        if let Some(level) = &config.reasoning {
+            validate_reasoning(level).map_err(|e| io::Error::other(e.to_string()))?;
+        }
+        if config
+            .mode
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "freehand" | "tools" | "default"))
+        {
+            return Err(io::Error::other("mode must be freehand or tools"));
+        }
+        private_dir(&home)?;
+        atomic_write(&path, |w| {
+            use io::Write;
+            w.write_all(&bytes)?;
+            w.write_all(b"\n")
+        })?;
+        Ok(path)
     }
 }
 

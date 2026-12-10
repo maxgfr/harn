@@ -73,6 +73,8 @@ harn -m claude-code/sonnet "Explain this project"
 
 For a local model already loaded in Ollama, try `harn -m ollama/qwen3` (replace `qwen3` with a tool-capable name from `ollama list`). Run `harn doctor` to check your setup.
 
+Without `-m`, harn uses the first route it finds: an Anthropic key, a ChatGPT sign-in, an OpenAI or OpenRouter key, then a signed-in Claude CLI. To fix your choice, run `harn config set default_model chatgpt/gpt-6.2-sol` (any model above works).
+
 ## Use
 
 ### One-shot and interactive use
@@ -363,7 +365,15 @@ Login and refresh verify ID-token signatures with the issuer’s RS256 keys. Key
 
 ## Configuration
 
-Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory.
+Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_HOME` to change the home directory. `harn config` prints the file and the default model in use. `harn config set KEY VALUE` saves a setting and `harn config unset KEY` removes it. Keys can be dotted (`claude_code.permission_mode`), values that parse as JSON are stored as JSON, and harn refuses a change that would make the file invalid.
+
+```sh
+harn config set default_model chatgpt/gpt-6.2-sol
+harn config set reasoning high
+harn config set mode tools
+```
+
+Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-5` when `ANTHROPIC_API_KEY` is set. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, then a Claude CLI on `PATH`. `harn doctor` shows the result.
 
 ```json
 {
@@ -451,7 +461,25 @@ Read the diff, inspect the affected callers, and report findings with file and l
 
 Invoke it with `harn "/review the parser change"` or type `/review the parser change` in the REPL. The model receives the skill name, path, a request to read the file first, and your arguments. Native submission hooks see the expanded instruction. An ordinary prompt carries only a 2 KiB index of names and one-line descriptions. Skills omitted from the index remain available by name.
 
-harn discovers `~/.claude/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md` and project `.agents/skills/*/SKILL.md` from the Git root down to the working directory. Later locations take precedence. Built-in slash commands take priority over native custom commands, followed by skills. `/help` identifies shadowed names.
+harn discovers `~/.claude/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md`, Codex’s `$CODEX_HOME/skills/*/SKILL.md` (default `~/.codex/skills`) and project `.claude/skills/*/SKILL.md` and `.agents/skills/*/SKILL.md` from the Git root down to the working directory. Skills you already wrote for Claude Code or Codex work unchanged. Later locations take precedence. Built-in slash commands take priority over native custom commands, followed by skills. `/help` identifies shadowed names.
+
+## Use from Claude Code or Codex
+
+Claude Code and Codex can hand a task to harn through their shell tool, for example to run it on another model or plan:
+
+```sh
+harn -q --no-session -m chatgpt/gpt-6.2-sol "Fix the failing parser test and run cargo test"
+```
+
+Install the bundled skill so they know when and how to call harn:
+
+```sh
+mkdir -p ~/.claude/skills/harn ~/.agents/skills/harn
+curl -fsSL https://raw.githubusercontent.com/maxgfr/harn/main/skills/harn/SKILL.md -o ~/.claude/skills/harn/SKILL.md
+cp ~/.claude/skills/harn/SKILL.md ~/.agents/skills/harn/SKILL.md   # Codex
+```
+
+In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). A sandboxed Codex run needs network access for remote models. harn also reads the configuration these tools already use: `AGENTS.md` and `CLAUDE.md`, their skills, Claude and Codex hooks (`hooks_import`) and Claude Markdown commands.
 
 ## Prompt caching
 
@@ -585,6 +613,8 @@ With the repository checked out, build this example with `cargo build --examples
 **Where does my work go?** Project changes go into the working directory. harn stores transcripts under `~/.harn/sessions` and accepted prompts in `~/.harn/history.jsonl`. Use `--no-session` and `HARN_HISTORY=0` to disable the two stores independently.
 
 **Can I use harn in a script?** Pipe a prompt into `harn --json`, read the final `result` record and check the process exit status. Use `-q` for answer text alone. [JSON output](#json-output)
+
+**Can Claude Code or Codex use harn?** Yes. They call `harn -q` through their shell tool, and the bundled skill tells them when. harn also reuses their skills, hooks, commands and project instructions. [Use from Claude Code or Codex](#use-from-claude-code-or-codex)
 
 **Can I run it in GitHub Actions?** Use [`maxgfr/harness-action@v2`](https://github.com/maxgfr/harness-action) with `harness: harn` and a native API route. The adapter returns the final reply and supports loops with `loop_until`.
 

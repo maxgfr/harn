@@ -281,3 +281,127 @@ fn history_lists_filters_limits_and_clears_across_directories() {
     list(&["--clear", "--yes"]);
     assert!(!path.exists());
 }
+
+/// A harn command with an isolated home and no credentials or Claude CLI.
+fn isolated(home: &std::path::Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_harn"));
+    c.env_clear()
+        .env("HOME", home)
+        .env("HARN_HOME", home.join(".harn"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("HARN_CLAUDE_BIN", home.join("missing-claude"))
+        .env("HARN_OFFLINE", "1")
+        .current_dir(home)
+        .stdin(std::process::Stdio::null());
+    c
+}
+
+#[test]
+fn config_set_unset_validates_and_drives_the_default_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let out = isolated(&home)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    // With no route at all, the built-in default stays.
+    assert!(
+        run(&["config"], &[])
+            .1
+            .contains("default model in use: anthropic/")
+    );
+    // The first available route is used when nothing is configured.
+    let (_, doctor) = run(&["doctor"], &[("OPENROUTER_API_KEY", "x")]);
+    assert!(
+        doctor.contains("Default model: openrouter/anthropic/"),
+        "{doctor}"
+    );
+    let fake = home.join("claude");
+    std::fs::write(&fake, "#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = fake.to_str().unwrap();
+    let (_, doctor) = run(&["doctor"], &[("HARN_CLAUDE_BIN", claude)]);
+    assert!(
+        doctor.contains("Default model: claude-code/sonnet"),
+        "{doctor}"
+    );
+    let (_, doctor) = run(
+        &["doctor"],
+        &[("HARN_CLAUDE_BIN", claude), ("ANTHROPIC_API_KEY", "x")],
+    );
+    assert!(doctor.contains("Default model: anthropic/"), "{doctor}");
+
+    assert!(run(&["config", "set", "default_model", "ollama/qwen3"], &[]).0);
+    assert!(
+        run(
+            &["config", "set", "claude_code.permission_mode", "plan"],
+            &[]
+        )
+        .0
+    );
+    let (ok, error) = run(&["config", "set", "reasoning", "bogus"], &[]);
+    assert!(!ok && error.contains("reasoning must be one of"), "{error}");
+    let (ok, error) = run(&["config", "set", "max_cost_usd", "\"lots\""], &[]);
+    assert!(!ok && error.contains("invalid max_cost_usd"), "{error}");
+    let path = home.join(".harn/config.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"default_model":"ollama/qwen3","claude_code":{"permission_mode":"plan"}})
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let (_, shown) = run(&["config"], &[("HARN_CLAUDE_BIN", claude)]);
+    assert!(
+        shown.contains("default model in use: ollama/qwen3"),
+        "{shown}"
+    );
+    assert!(run(&["config", "unset", "default_model"], &[]).0);
+    assert!(
+        run(&["config"], &[])
+            .1
+            .contains("default model in use: anthropic/")
+    );
+    assert!(!run(&["config", "set", "only-key"], &[]).0);
+}
+
+#[test]
+fn skills_from_codex_home_and_project_claude_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let skill = |dir: std::path::PathBuf, name: &str| {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(
+            dir.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} skill\n---\nBody\n"),
+        )
+        .unwrap();
+    };
+    skill(home.join("codex/skills"), "from-codex");
+    let project = home.join("project");
+    skill(project.join(".claude/skills"), "from-claude-project");
+    let out = isolated(&home)
+        .env("CODEX_HOME", home.join("codex"))
+        .current_dir(&project)
+        .arg("skills")
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        listing.contains("/from-codex") && listing.contains("[user]"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("/from-claude-project") && listing.contains("[project]"),
+        "{listing}"
+    );
+}

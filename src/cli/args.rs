@@ -52,6 +52,9 @@ Commands:
   sessions rm ID              Delete a conversation transcript
   resume [ID]                 Pick a recent conversation (or open ID) and continue it in the REPL
   doctor                      Check local setup without model calls
+  config                      Show ~/.harn/config.json and the default model in use
+  config set KEY VALUE        Save a setting (dotted keys; JSON values), e.g. default_model chatgpt/gpt-6.2-sol
+  config unset KEY            Remove a setting
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
   logout chatgpt [--account EMAIL]
   models chatgpt [--account EMAIL]

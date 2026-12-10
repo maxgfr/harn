@@ -151,12 +151,20 @@ fn discover_skills(dirs: &[&Path]) -> Vec<Skill> {
         for name in [".claude/skills", ".agents/skills"] {
             roots.push((home.clone(), home.join(name), "user"));
         }
+        // Codex keeps user skills in $CODEX_HOME/skills (default ~/.codex/skills).
+        let codex = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".codex"));
+        roots.push((codex.clone(), codex.join("skills"), "user"));
     }
     if let Some(project) = dirs.first() {
-        roots.extend(
-            dirs.iter()
-                .map(|dir| (project.to_path_buf(), dir.join(".agents/skills"), "project")),
-        );
+        for name in [".claude/skills", ".agents/skills"] {
+            roots.extend(
+                dirs.iter()
+                    .map(|dir| (project.to_path_buf(), dir.join(name), "project")),
+            );
+        }
     }
     for (base, root, scope) in roots {
         if !root

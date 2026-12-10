@@ -10,7 +10,7 @@ Modules:
 - `src/provider/{sse,anthropic,openai_responses,openai_chat}.rs` handle streaming events and model provider protocols.
 - `src/backend/claude_code.rs` delegates Claude subscription requests to the official CLI.
 - `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication. `src/auth/oidc.rs` verifies ID tokens.
-- `src/config.rs` resolves the home directory, model aliases and provider configuration.
+- `src/config.rs` resolves the home directory, model aliases and provider configuration, and validates `harn config set` edits. `src/cli/doctor.rs` also picks the first usable route when no model is configured.
 - `src/tools/{bash,read,write,edit}.rs` implement the tools. Freehand exposes only bash.
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
@@ -28,7 +28,7 @@ Modules:
 - `src/cli/sessions.rs` lists, picks, exports and removes conversations. `src/cli/undo.rs` snapshots the work tree in a private git index before each interactive turn for `/undo`. `src/cli/ui.rs` holds terminal-only styling: Markdown lines, the spinner and tool previews. Keep piped, `--json` and `-q` output byte-identical.
 - `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 
-The static website lives in `site/` and deploys through GitHub Pages. `BENCHMARKS.md` explains the measured results. The reproducible fixtures, checkers, runner and published data live in `bench/`. Both directories are outside the crate package.
+`skills/harn/SKILL.md` is the skill that lets Claude Code and Codex delegate to harn; it is outside the crate package. The static website lives in `site/` and deploys through GitHub Pages. `BENCHMARKS.md` explains the measured results. The reproducible fixtures, checkers, runner and published data live in `bench/`. Both directories are outside the crate package.
 
 ## Invariants
 

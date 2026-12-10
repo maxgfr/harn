@@ -64,6 +64,31 @@ fn executable(name: &std::ffi::OsStr) -> bool {
     }
 }
 
+/// The model to use when none is configured: the built-in default with an
+/// Anthropic key, else the first route that works on this machine.
+pub fn default_model(config: &Config) -> String {
+    let configured = key_present("HARN_MODEL") || config.default_model.is_some();
+    if configured || key_present("ANTHROPIC_API_KEY") {
+        return config.default_model_name();
+    }
+    let signed_in = Store::from_env()
+        .and_then(|store| store.sign_in_status(None))
+        .is_ok_and(|info| info.is_some_and(|i| i.signed_in && i.plan_scope));
+    let claude = env::var_os("HARN_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
+    if signed_in {
+        "chatgpt/gpt-6.2-sol"
+    } else if key_present("OPENAI_API_KEY") {
+        "openai/gpt-6.2-sol"
+    } else if key_present("OPENROUTER_API_KEY") {
+        "openrouter/anthropic/claude-sonnet-5-5"
+    } else if executable(&claude) {
+        "claude-code/sonnet"
+    } else {
+        return config.default_model_name();
+    }
+    .into()
+}
+
 pub fn run(config: &Config, account: Option<&str>) -> bool {
     check(writable(), "HARN_HOME writable");
     let probe = |network| {
@@ -78,7 +103,7 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
         }
         Err(e) => check(false, &format!("Workspace sandbox unavailable: {e}")),
     }
-    match config.resolve_model(&config.default_model_name()) {
+    match config.resolve_model(&default_model(config)) {
         Ok(model) => check(true, &format!("Default model: {model}")),
         Err(_) => check(false, "Default model: invalid"),
     }
