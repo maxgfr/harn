@@ -66,7 +66,7 @@ Automated via semantic-release on every push to `main`:
 
 1. Use Conventional Commits. `feat:` releases a minor version, `fix:` and `perf:` release a patch, and a `BREAKING CHANGE:` footer releases a major version. Non-release commits such as `docs:`, `test:`, and `ci:` do not publish.
 2. The semantic-release workflow runs the Rust gates before analyzing commits.
-3. `.version-hook.sh` updates `Cargo.toml` and `Cargo.lock`. Semantic-release updates `CHANGELOG.md`, creates the release commit and `v<crate-version>` tag, records the registry policy and creates a draft GitHub release. The registry job publishes the prepared SHA when `CARGO_REGISTRY_TOKEN` is configured.
+3. `.version-hook.sh` updates `Cargo.toml` and `Cargo.lock`. Semantic-release updates `CHANGELOG.md`, creates the release commit and `v<crate-version>` tag, records the registry policy and creates a draft GitHub release. The registry job publishes the prepared SHA to crates.io through trusted publishing (GitHub OIDC, `crates-io` environment limited to main). crates.io rejects API tokens for harn, so never add a `CARGO_REGISTRY_TOKEN` secret.
 4. A successful semantic release calls `release.yml` synchronously. It checks the tag against the crate version, builds the four macOS and Linux binaries, creates individual `.sha256` files and `checksums.txt`, attaches them, and then publishes the release.
 
 Never edit the crate version or create release tags by hand. Use the manual dispatch of `release.yml` to rebuild the assets of an existing tag. If semantic-release fails after preparing the version or tag, use `recover-release.yml` with the expected `v<version>` and the prepared release commit SHA to reconcile the tag and draft release before rebuilding the assets.

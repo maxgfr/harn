@@ -31,7 +31,7 @@ harn takes inspiration from [Pi](https://github.com/earendil-works/pi) and [Micr
 
 ```sh
 brew install maxgfr/tap/harn
-cargo install --git https://github.com/maxgfr/harn --locked
+cargo install harn --locked
 ```
 
 Pick one install command above, or download a prebuilt binary. [Releases](https://github.com/maxgfr/harn/releases)
@@ -45,7 +45,7 @@ Pick one install command above, or download a prebuilt binary. [Releases](https:
 
 Each binary has a matching `.sha256` file. The release also includes `checksums.txt`. Verify the download, make it executable and put it on your PATH.
 
-Registry publication runs only when a publishing token is configured. Until then, install from Homebrew, a GitHub release or Git.
+The crate is on [crates.io](https://crates.io/crates/harn), which also makes harn usable as a library.
 
 ## Quick start
 
@@ -646,11 +646,11 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Releases are automated by semantic-release on main. Use Conventional Commits: `feat:` for a minor version, `fix:` or `perf:` for a patch, and a `BREAKING CHANGE:` footer for a major version. The workflow runs the gates, updates the crate version and changelog, publishes to crates.io when configured, and builds the four release binaries and checksums. Do not create release tags or edit versions manually.
+Releases are automated by semantic-release on main. Use Conventional Commits: `feat:` for a minor version, `fix:` or `perf:` for a patch, and a `BREAKING CHANGE:` footer for a major version. The workflow runs the gates, updates the crate version and changelog, publishes to crates.io, and builds the four release binaries and checksums. Do not create release tags or edit versions manually.
 
-The prepared release commit records `required` when registry publishing is configured and `binary-only` when the token is absent. Artifact builds resolve the full tag ref once, use the same validated commit for all four targets, and recheck the remote tag before upload. Protect `v*` tags against changes and deletion in repository settings.
+crates.io accepts harn versions only through trusted publishing: the registry job of `semantic-release.yml` exchanges its GitHub OIDC identity for a short-lived token from the `crates-io` environment, which allows only main, and API tokens are rejected. Re-running the job skips a version crates.io already has. The prepared release commit records the `required` registry policy; tags from before crates.io publishing record `binary-only`. Artifact builds resolve the full tag ref once, use the same validated commit for all four targets, and recheck the remote tag before upload. Protect `v*` tags against changes and deletion in repository settings.
 
-To recover an interrupted release, dispatch `recover-release.yml` with the expected tag and the full SHA of the original prepared release commit. Recovery verifies its release subject, version and ancestry on main. Required releases and legacy tags without an explicit binary-only policy require the matching crate version to be visible on crates.io before binaries can be published. If crate publication failed, finish that publication from the prepared commit first. A recorded binary-only release can publish GitHub binaries directly. Use `release.yml` to rebuild assets for an existing tag.
+To recover an interrupted release, dispatch `recover-release.yml` with the expected tag and the full SHA of the original prepared release commit. Recovery verifies its release subject, version and ancestry on main. Required releases and legacy tags without an explicit binary-only policy require the matching crate version to be visible on crates.io before binaries can be published. If crate publication failed, re-run the registry job of the original Semantic Release run first: only that workflow can publish. A recorded binary-only release can publish GitHub binaries directly. Use `release.yml` to rebuild assets for an existing tag.
 
 The website is plain HTML, CSS and JavaScript. Serve it locally with `python3 -m http.server --directory site`. The [benchmark harness](bench/README.md) runs its checker self-tests without model credentials.
 
