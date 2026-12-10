@@ -1,3 +1,10 @@
+# [2.3.0](https://github.com/maxgfr/harn/compare/v2.2.0...v2.3.0) (2026-12-10)
+
+
+### Features
+
+* built-in Z.AI, DeepSeek, Kimi, Qwen and MiniMax routes with saved keys ([7012187](https://github.com/maxgfr/harn/commit/7012187c8c5d6068de143feedfdf9735dc350b7a))
+
 # [2.2.0](https://github.com/maxgfr/harn/compare/v2.1.0...v2.2.0) (2026-12-10)
 
 
