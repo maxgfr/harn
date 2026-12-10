@@ -3,6 +3,7 @@ pub use event::{AgentEvent, ApprovalRequest};
 /// Present a single approval request. Returning true approves this call only.
 pub type ApprovalCallback = Box<dyn FnMut(&ApprovalRequest) -> bool>;
 mod compaction;
+mod freehand;
 mod meter;
 pub use meter::Meter;
 mod hooks;
@@ -33,6 +34,8 @@ pub struct Agent {
     pub tools: Vec<Box<dyn Tool>>,
     pub system: String,
     frozen_system: Option<String>,
+    freehand: Option<freehand::Freehand>,
+    context_history: crate::session::ContextHistory,
     pub meter: Meter,
     pub messages: Vec<Message>,
     pub cwd: PathBuf,
@@ -135,13 +138,14 @@ fn storage_error(e: std::io::Error) -> ProviderError {
     ProviderError::new(format!("could not persist session: {e}"))
 }
 
-fn push(
+fn append_user(
     messages: &mut Vec<Message>,
     session: &Option<Session>,
-    message: Message,
-) -> Result<(), ProviderError> {
+    text: impl Into<String>,
+) -> std::io::Result<()> {
+    let message = Message::text(Role::User, text);
     if let Some(session) = session {
-        session.append_message(&message).map_err(storage_error)?;
+        session.append_message(&message)?;
     }
     messages.push(message);
     Ok(())
@@ -177,6 +181,8 @@ impl Agent {
             self.hook_source = "resume".into();
         }
         self.session_id = session.header.id.clone();
+        let freehand = self.freehand.take().is_some();
+        self.context_history = accounting.context;
         self.frozen_system = accounting.system;
         self.meter.turns = accounting.turns;
         self.meter.claude_total = if self.model == model {
@@ -194,7 +200,7 @@ impl Agent {
         }
         self.session = Some(session);
         self.pending_results = None;
-        Ok(())
+        self.set_freehand(freehand)
     }
 
     pub fn switch_model(
@@ -219,8 +225,13 @@ impl Agent {
         }
         if matches!(backend, Backend::ClaudeCode(_)) {
             self.end_hooks("other", &mut |_| {});
+            self.set_freehand(false)?;
         } else if matches!(self.backend, Backend::ClaudeCode(_)) {
             self.hook_source = "resume".into();
+        }
+        if let (Some(f), Backend::Native(p)) = (&mut self.freehand, &mut backend) {
+            f.estimate = None;
+            p.automatic_cache(true);
         }
         self.model = model;
         self.backend = backend;
@@ -287,6 +298,8 @@ impl Agent {
             tools,
             system,
             frozen_system: None,
+            freehand: None,
+            context_history: Default::default(),
             meter: Meter::default(),
             messages: vec![],
             tool_ctx,
@@ -363,6 +376,10 @@ impl Agent {
         Ok(())
     }
 
+    fn append_user(&mut self, text: impl Into<String>) -> Result<(), ProviderError> {
+        append_user(&mut self.messages, &self.session, text).map_err(storage_error)
+    }
+
     pub fn prompt(
         &mut self,
         text: impl Into<String>,
@@ -382,11 +399,7 @@ impl Agent {
             }
             context::expand_skill(&self.cwd, &text).unwrap_or(text)
         };
-        push(
-            &mut self.messages,
-            &self.session,
-            Message::text(Role::User, &text),
-        )?;
+        self.append_user(&text)?;
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -428,10 +441,7 @@ impl Agent {
                     self.meter.claude_total = 0.0;
                 }
                 self.save_assistant(turn.message, turn.cost)?;
-                let input = usage
-                    .input
-                    .saturating_add(usage.cache_read)
-                    .saturating_add(usage.cache_write);
+                let input = usage.total_input();
                 let status = format!(
                     "turn 1 · top-level in {} (cache {}) · out {}",
                     compact(input),
@@ -441,19 +451,63 @@ impl Agent {
                 return self.end_turn(1, usage, None, status, on);
             }
         };
+        let result = self.native_turns(on);
+        self.sync_context().map_err(storage_error)?;
+        result
+    }
+
+    fn stream_request(
+        &mut self,
+        req: &mut Request,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<Message, ProviderError> {
+        let Backend::Native(provider) = &self.backend else {
+            unreachable!()
+        };
+        let native_filter = provider.filters_history();
+        req.messages = if native_filter {
+            std::mem::take(&mut self.messages)
+        } else {
+            for_model(&self.messages, &self.model)
+        };
+        let result = stream_with_retry(provider.as_ref(), req, &self.cancel, on);
+        if native_filter {
+            self.messages = std::mem::take(&mut req.messages);
+        }
+        result
+    }
+
+    fn native_turns(&mut self, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
         self.tool_ctx.cwd = self.cwd.clone();
         self.tool_ctx.cancel = self.cancel.clone();
         let mut cumulative = Usage::default();
         let mut stop_active = false;
         let mut continuations = 0;
         let mut truncated_turns = 0;
-        let specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
+        let mut specs: Vec<_> = self.tools.iter().map(|t| t.spec()).collect();
         let indices: std::collections::HashMap<_, _> = specs
             .iter()
             .enumerate()
+            .filter(|(_, s)| self.freehand.is_none() || s.name == "bash")
             .map(|(i, s)| (s.name.clone(), i))
             .collect();
-        let system = self.request_system()?;
+        let mut system = self.request_system()?;
+        if let Some(f) = &self.freehand {
+            specs.retain(|s| s.name == "bash");
+            let bash = specs.first_mut().ok_or_else(|| {
+                ProviderError::new("freehand mode requires bash in the selected tools")
+            })?;
+            bash.description = "Runs bash -lc in the workdir and returns combined stdout+stderr with the exit code. Choose timeout_s in seconds (1–86400, default 120). A timeout kills the process group. Start a long job detached with nohup CMD > LOG 2>&1 & and read LOG later.".into();
+            #[cfg(target_os = "linux")]
+            if self.tool_ctx.sandbox.is_some() {
+                bash.description.push_str(
+                    " The Linux PID sandbox ends background jobs when the command exits.",
+                );
+            }
+            let base = include_str!("prompt_freehand.md")
+                .replace("{context_path}", &f.paths[0].to_string_lossy());
+            system.replace_range(..system.find("\n<skills>\n").unwrap_or(system.len()), &base);
+        }
         let mut req = Request {
             system,
             session_id: self.session_id.clone(),
@@ -469,18 +523,10 @@ impl Agent {
             self.hooks
                 .check_trust()
                 .map_err(|e| ProviderError::new(e.to_string()))?;
-            let Backend::Native(provider) = &self.backend else {
-                unreachable!()
-            };
-            let native_filter = provider.filters_history();
-            req.messages = if native_filter {
-                std::mem::take(&mut self.messages)
-            } else {
-                for_model(&self.messages, &self.model)
-            };
-            let result = stream_with_retry(provider.as_ref(), &req, &self.cancel, on);
-            if native_filter {
-                self.messages = std::mem::take(&mut req.messages);
+            let start = self.meter.turns.len();
+            let result = self.next_response(&mut req, on);
+            for summary in &self.meter.turns[start..] {
+                cumulative += summary.usage.unwrap_or_default();
             }
             let assistant = match result {
                 Ok(m) => m,
@@ -492,10 +538,7 @@ impl Agent {
             };
             let usage = assistant.usage.unwrap_or_default();
             cumulative += usage;
-            let input = usage
-                .input
-                .saturating_add(usage.cache_read)
-                .saturating_add(usage.cache_write);
+            let input = usage.total_input();
             let context_tokens = input.saturating_add(usage.output);
             let mut status = format!(
                 "turn {turn} · ctx {} · in {} (cache {}) · out {}",
@@ -530,6 +573,10 @@ impl Agent {
                 return Err(e);
             }
             self.save_assistant(assistant, None)?;
+            if let Some(f) = &mut self.freehand {
+                f.status = Some(context_tokens);
+                f.estimate = (context_tokens > 0).then_some((self.messages.len(), context_tokens));
+            }
             self.end_turn(turn, cumulative, Some(context_tokens), status, on)?;
             let cancelled =
                 self.cancel.load(Ordering::Relaxed) || stop == Some(StopReason::Aborted);
@@ -597,13 +644,8 @@ impl Agent {
                 }
                 if stop == Some(StopReason::Length) && continuations < 2 {
                     continuations += 1;
-                    push(
-                        &mut self.messages,
-                        &self.session,
-                        Message::text(
-                            Role::User,
-                            "[harn] Your response was cut off by the output limit; continue.",
-                        ),
+                    self.append_user(
+                        "[harn] Your response was cut off by the output limit; continue.",
                     )?;
                     continue;
                 }
@@ -614,11 +656,7 @@ impl Agent {
                 }
                 if let Some(text) = self.stop_hook(stop_active, on)? {
                     stop_active = true;
-                    push(
-                        &mut self.messages,
-                        &self.session,
-                        Message::text(Role::User, text),
-                    )?;
+                    self.append_user(text)?;
                     continue;
                 }
                 return Ok(());

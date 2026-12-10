@@ -4,10 +4,7 @@ use super::{
     editor::{Input, Tty},
     history, list_sessions,
 };
-use harn::{
-    auth::{self, Store},
-    tools,
-};
+use harn::auth::{self, Store};
 use std::{
     io::{self, BufRead, IsTerminal, Write},
     process::ExitCode,
@@ -16,6 +13,7 @@ use std::{
 
 const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
+/mode freehand|default  Select the native runtime mode
 /models                List available provider routes
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
@@ -70,6 +68,10 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
                 }
             }
         }
+        "/mode" => {
+            app.opts.freehand = super::freehand(arg)?;
+            eprintln!("Mode: {arg}");
+        }
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
         "/model" => eprintln!(
             "Model: {} (use /model PROVIDER/MODEL to switch)",
@@ -115,18 +117,19 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;
         }
         "/tools" => {
-            let selected = match &app.opts.tools {
-                Some(s) => tools::select(s)?,
-                None => tools::default_tools(),
+            let list = if app.opts.freehand && app.model.provider != "claude-code" {
+                "bash"
+            } else {
+                app.opts.tool_list()
             };
-            let names: Vec<_> = selected.iter().map(|t| t.spec().name).collect();
+            let names = list
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(", ");
             eprintln!(
                 "Tools: {}",
-                if names.is_empty() {
-                    "(none)".into()
-                } else {
-                    names.join(", ")
-                }
+                if names.is_empty() { "(none)" } else { &names }
             );
             if app.model.provider == "claude-code" {
                 eprintln!("Claude Code manages its own tools.");

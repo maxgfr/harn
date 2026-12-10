@@ -114,6 +114,7 @@ A resumed session uses its original working directory and model unless you expli
 
 | REPL command | Action |
 | --- | --- |
+| `/mode freehand\|default` | Switch native runtime mode for this conversation. |
 | `/model PROVIDER/MODEL` | Switch model (aliases work too). |
 | `/reasoning LEVEL` | Set reasoning effort for subsequent turns; omit LEVEL to show the current setting. |
 | `/models` | List provider routes and aliases. |
@@ -152,6 +153,18 @@ harn history --clear --yes       # Skip confirmation, including in scripts
 ```
 
 Text rows show UTC time, a session ID prefix when available, and the first line of the prompt. Use `harn -r <session>` to resume.
+
+## Freehand mode
+
+Run `harn --freehand -m chatgpt/gpt-6.2-sol` to give a frontier model one shell tool, editable conversation history, and a token, time, and cost meter. The model chooses how to work and what to remember. The design follows [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
+
+Enable it with `--freehand`, `HARN_MODE=freehand`, or `"mode": "freehand"` in `config.json`, in that order of precedence. In the REPL, use `/mode freehand` or `/mode default`. The default mode provides the usual four tools. The delegated Claude CLI manages its own runtime.
+
+Harn saves `<session-id>.context.json` beside the session transcript. Bash can edit its JSON messages. Harn validates the edit, keeps the current turn's new messages, and tells the model what it loaded. Resuming a session replays the adopted history. With `--no-session`, the editable file lives in a private temporary directory until exit.
+
+The meter is appended after each turn so ordinary turns share a cacheable prefix. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Harn attempts automatic compaction only when the estimated next input exceeds a known window or the provider reports overflow.
+
+Freehand uses the same full-auto native execution and permission rules. Use `--sandbox` or run harn in a container to confine shell commands. With a persistent sandboxed session, the shell edits a private temp copy that harn synchronizes with the session file. Linux's per-command PID sandbox also limits detached jobs to the lifetime of that sandbox.
 
 ## Safety
 
@@ -432,7 +445,7 @@ Native requests start with the base prompt and its customizations, the compact s
 
 OpenAI Responses sends the system prompt as the first developer message. Responses and OpenRouter reuse a conversation cache key across turns and saved-session resumes. ChatGPT also receives session routing headers. Compaction makes a separate tool-free summary request, then replaces the active history once. Later turns append to the same summary prefix.
 
-Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block. The default cache lifetime is five minutes. Set `"anthropic": {"cache_ttl": "1h"}` in `config.json` for longer pauses between turns. Hourly writes cost twice the base input rate, compared with 1.25 times for five-minute writes. OpenRouter requests to `anthropic/*` mark the system and final message content parts. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+In default mode, Anthropic requests mark the last tool definition, the system prompt and the latest eligible message block. The default cache lifetime is five minutes. Set `"anthropic": {"cache_ttl": "1h"}` in `config.json` for longer pauses between turns. Hourly writes cost twice the base input rate, compared with 1.25 times for five-minute writes. In default mode, OpenRouter requests to `anthropic/*` mark the system and final message content parts. Freehand uses automatic cache breakpoints on both routes to keep serialized history stable. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 ## Costs and usage
 
@@ -471,7 +484,7 @@ Pricing refreshes run in the background during conversations. A turn can finish 
 
 Transcripts live under `$HARN_HOME/sessions/<cwd-prefix>-<sha256>/<UTC YYYYMMDDThhmmss>_<8-hex-id>.jsonl`. Legacy session directory names remain discoverable. Session listings show the starting model and a bounded preview of the first prompt. Managed files have mode 0600 and directories 0700. They may contain private code, prompts and tool results.
 
-The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `usage` (compaction requests) and `claude_session`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
+The first JSONL record is a `session` header with version, ID, working directory, creation time and model. Subsequent records include `system_prompt`, `message`, `tool_started`, `model_change`, `compaction`, `context_edit` (Freehand), `usage` (compaction requests) and `claude_session`. Assistant messages record model, token counts, turn timestamp and any reported Claude cost. An attached session holds a writer lease until the conversation closes or switches sessions. A second writer receives a busy error. Each complete newline commits a record. An incomplete final line is ignored on read and removed before append. Each tool result is synced individually and replayed in the original result batch. Recovery marks an unfinished, started call as having an unknown outcome and asks the assistant to inspect the current state before repeating it. Calls known to have never started are marked cancelled. Older transcripts without start records use the unknown-outcome diagnostic. Compaction replaces active context, not the original disk history. Do not use it to redact private data.
 
 ## JSON output
 

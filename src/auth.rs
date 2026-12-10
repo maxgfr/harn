@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -160,27 +160,8 @@ impl Accounts {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", random()?));
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        private_file(&f)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        File::open(
-            path.parent()
-                .ok_or_else(|| io::Error::other("missing parent"))?,
-        )?
-        .sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result.map_err(disk)
+    use io::Write;
+    crate::config::atomic_write(path, |w| w.write_all(bytes)).map_err(disk)
 }
 
 #[derive(Clone)]

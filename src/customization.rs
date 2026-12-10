@@ -17,6 +17,7 @@ use std::{
 const LIMIT: usize = 64 * 1024;
 const MAX_COMMANDS: usize = 1024;
 const BUILTINS: &[&str] = &[
+    "/mode",
     "/model",
     "/reasoning",
     "/models",

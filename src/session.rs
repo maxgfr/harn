@@ -50,6 +50,7 @@ enum Entry {
         summary: String,
         replaced: usize,
     },
+    ContextEdit(ContextEdit),
     ClaudeSession {
         id: String,
     },
@@ -130,7 +131,7 @@ fn write_entry(file: &mut File, entry: &Entry) -> io::Result<()> {
     file.sync_data()
 }
 
-fn open_regular(path: &Path, append: bool) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path, append: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .append(append)
@@ -209,29 +210,81 @@ pub(crate) fn replay_message(messages: &mut Vec<Message>, message: Message) {
     messages.push(message);
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", content = "data", rename_all = "snake_case")]
+pub(crate) enum ContextEdit {
+    Saved(usize, [u8; 32]),
+    Replace(Vec<Message>),
+    Restore,
+}
+
+#[derive(Default)]
+pub(crate) struct ContextHistory {
+    pub saved: Option<(usize, [u8; 32])>,
+    pub backup: Option<(Vec<Message>, usize)>,
+}
+
+impl ContextHistory {
+    pub fn record(
+        &mut self,
+        session: Option<&Session>,
+        history: &mut Vec<Message>,
+        change: ContextEdit,
+    ) -> io::Result<()> {
+        if let Some(s) = session {
+            s.append(Entry::ContextEdit(change.clone()))?;
+        }
+
+        if let ContextEdit::Saved(len, hash) = change {
+            self.saved = Some((len, hash));
+            return Ok(());
+        }
+        if let Some((original, length)) = self.backup.take() {
+            history.splice(..length, original);
+        }
+        if let ContextEdit::Replace(edited) = change {
+            let length = edited.len();
+            self.backup = Some((std::mem::replace(history, edited), length));
+        }
+        self.saved = None;
+        Ok(())
+    }
+}
+
 fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Result<Loaded> {
     let header = header(entries)?;
     let mut model = header.model.parse().map_err(io::Error::other)?;
     let mut messages = Vec::new();
     let mut claude = None;
+    let mut context = ContextHistory::default();
     for entry in &entries[1..] {
         if let Some(state) = accounting.as_deref_mut() {
             state.observe(entry, &model, &header.created);
         }
         match entry {
-            Entry::Message { message, .. } => replay_message(&mut messages, message.clone()),
+            Entry::Message { message, .. } => {
+                if message.role == Role::Assistant {
+                    context.backup = None;
+                }
+                replay_message(&mut messages, message.clone());
+            }
             Entry::ModelChange { model: next } => {
                 model = next.parse().map_err(io::Error::other)?;
                 claude = None;
             }
             Entry::Compaction { summary, .. } => {
+                context = ContextHistory::default();
                 messages = vec![summary_message(summary)];
                 claude = None;
             }
+            Entry::ContextEdit(change) => context.record(None, &mut messages, change.clone())?,
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
             Entry::ToolStarted { .. } | Entry::SystemPrompt { .. } | Entry::Usage { .. } => {}
             Entry::Session(_) => return Err(invalid("duplicate session header")),
         }
+    }
+    if let Some(state) = accounting {
+        state.context = context;
     }
     Ok((header, messages, model, claude))
 }

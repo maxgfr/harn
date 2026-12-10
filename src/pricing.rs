@@ -62,6 +62,8 @@ impl Rates {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Price {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<u64>,
     rates: Rates,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tiers: BTreeMap<u64, Rates>,
@@ -100,6 +102,10 @@ pub struct Prices {
 }
 
 impl Prices {
+    pub fn configured(&self) -> bool {
+        self.home.is_some()
+    }
+
     pub fn new(config: &Config, home: PathBuf) -> Self {
         let local = config
             .providers
@@ -120,6 +126,7 @@ impl Prices {
             .map(|(name, _)| name.clone())
             .collect();
         Self {
+            catalog: catalog::load(&home),
             config: config.pricing.clone(),
             local,
             home: Some(home),
@@ -156,7 +163,6 @@ impl Prices {
         }
         let home = home.clone();
         let source = self.config.source;
-        self.catalog = catalog::load(&home);
         if self.config.fetch == Some(false) || std::env::var("HARN_OFFLINE").as_deref() == Ok("1") {
             self.next_check = u64::MAX;
             return;
@@ -198,6 +204,26 @@ impl Prices {
         std::mem::take(&mut self.failed)
     }
 
+    pub(crate) fn window(&self, model: &ModelRef) -> Option<u64> {
+        self.price(model)?.window.filter(|n| *n > 0)
+    }
+
+    fn price(&self, model: &ModelRef) -> Option<&Price> {
+        let id = if model.provider == "chatgpt" {
+            format!("openai/{}", model.model)
+        } else {
+            model.to_string()
+        };
+        self.catalog
+            .models
+            .get(&id)
+            .or_else(|| {
+                id.strip_prefix("openrouter/")
+                    .and_then(|k| self.catalog.models.get(k))
+            })
+            .or_else(|| self.catalog.models.get(&format!("openrouter/{id}")))
+    }
+
     pub fn estimate(&self, turn: &TurnUsage) -> Option<(f64, &str)> {
         let model = &turn.model;
         if model.provider == "claude-code" {
@@ -209,20 +235,7 @@ impl Prices {
         if self.local(model) {
             return Some((0.0, "local"));
         }
-        let id = if model.provider == "chatgpt" {
-            format!("openai/{}", model.model)
-        } else {
-            model.to_string()
-        };
-        let price = self
-            .catalog
-            .models
-            .get(&id)
-            .or_else(|| {
-                id.strip_prefix("openrouter/")
-                    .and_then(|k| self.catalog.models.get(k))
-            })
-            .or_else(|| self.catalog.models.get(&format!("openrouter/{id}")))?;
+        let price = self.price(model)?;
         let u = turn.usage?;
         let rate = price
             .tiers

@@ -19,6 +19,24 @@ pub(crate) fn private_file(file: &fs::File) -> io::Result<()> {
     file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
+pub(crate) fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<&fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
+    use io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    private_file(tmp.as_file())?;
+    {
+        let mut out = io::BufWriter::new(tmp.as_file());
+        write(&mut out)?;
+        out.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    fs::File::open(parent)?.sync_all()
+}
+
 #[derive(Debug)]
 pub(crate) struct LockedFile(pub(crate) fs::File);
 
@@ -50,6 +68,7 @@ pub(crate) fn locked(path: &Path, write: bool) -> io::Result<LockedFile> {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub mode: Option<String>,
     pub history: Option<bool>,
     pub pricing: crate::pricing::PricingConfig,
     pub max_cost_usd: Option<f64>,

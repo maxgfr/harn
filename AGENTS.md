@@ -15,6 +15,7 @@ Modules:
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.
 - `src/agent.rs` owns the agent loop. `src/agent/meter.rs` tracks turn and session costs and closes pending calls on budget stops. `src/agent/hooks.rs` gates native lifecycle events and tool-result publication.
+- `src/agent/freehand.rs` synchronizes editable context, validates history and appends the native Freehand meter. `src/prompt_freehand.md` describes its runtime. Window overflow uses `src/agent/compaction.rs`.
 - `src/hooks/` owns command discovery, dialect projections, decisions, subprocess supervision and the project trust manifest. `src/cli/hooks.rs` handles trust review and hook listings.
 - `src/permissions.rs` evaluates native permission rules on original and effective calls. Bind file operations to the checked target in the tool process, including sandbox helpers.
 - `src/customization.rs` loads prompt files and slash templates from user sources and verified project bytes. Expand templates once before submission hooks.

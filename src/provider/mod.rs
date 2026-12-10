@@ -91,6 +91,8 @@ pub enum Event {
 }
 
 pub trait Provider {
+    /// Use a request-level cache breakpoint to keep serialized message prefixes stable.
+    fn automatic_cache(&mut self, _enabled: bool) {}
     fn long_cache_write(&self) -> bool {
         false
     }
@@ -126,6 +128,10 @@ pub struct ProviderError {
     no_retry: bool,
 }
 
+pub(crate) fn context_overflow(reason: &str) -> bool {
+    regex_lite::Regex::new(r"context[_ ](?:length|window)[_ ]exceeded|maximum context length|(?:context|prompt|input) (?:is )?too long|exceed(?:s|ed)? (?:the |your )?(?:model.s )?context window").unwrap().is_match(reason)
+}
+
 impl ProviderError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -151,6 +157,13 @@ impl ProviderError {
             .as_str()
             .or(value["type"].as_str())
             .unwrap_or("");
+        if kind == "context_length_exceeded"
+            || value["message"]
+                .as_str()
+                .is_some_and(|s| context_overflow(&s.to_ascii_lowercase()))
+        {
+            e.body = Some("context_length_exceeded".into());
+        }
         e.transient = matches!(
             kind,
             "overloaded_error" | "rate_limit_error" | "server_error" | "rate_limit_exceeded"
@@ -370,6 +383,9 @@ struct Configured {
     vars: Vec<String>,
 }
 impl Provider for Configured {
+    fn automatic_cache(&mut self, enabled: bool) {
+        self.inner.automatic_cache(enabled);
+    }
     fn long_cache_write(&self) -> bool {
         self.inner.long_cache_write()
     }

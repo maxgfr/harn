@@ -281,7 +281,7 @@ impl Call {
                 if s.ends_with(status) {
                     s.truncate(s.len() - status.len());
                 }
-                crate::tools::bash::limit_screened_preview(&mut s);
+                crate::tools::bash::limit_preview(&mut s, 20_000);
                 s.push_str(status);
                 Ok(s)
             }

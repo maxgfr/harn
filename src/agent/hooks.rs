@@ -115,11 +115,12 @@ impl Agent {
     pub(super) fn precompact(
         &self,
         focus: &str,
+        fallback: bool,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<String, ProviderError> {
         let vote = self.hook(
             HookEvent::PreCompact,
-            json!({"trigger":"manual","custom_instructions":(!focus.is_empty()).then_some(focus)}),
+            json!({"trigger":if fallback {"auto"} else {"manual"},"custom_instructions":(!focus.is_empty()).then_some(focus)}),
             None,
             on,
         )?;

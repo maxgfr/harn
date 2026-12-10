@@ -64,6 +64,7 @@ pub struct ToolCtx {
     pub cwd: PathBuf,
     pub cancel: Arc<AtomicBool>,
     pub spool_dir: PathBuf,
+    pub(crate) freehand: bool,
     pub filter_env: bool,
     pub sandbox: Option<crate::sandbox::Policy>,
     pub credential_vars: Vec<String>,
@@ -81,6 +82,7 @@ impl ToolCtx {
             spool_dir: config::harn_home()
                 .map(|p| p.join("tmp").join(session))
                 .unwrap_or_default(),
+            freehand: false,
             filter_env: true,
             sandbox: None,
             credential_vars: vec![],

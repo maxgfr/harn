@@ -1,0 +1,649 @@
+use harn::{
+    agent::Agent,
+    config::Config,
+    message::{Block, Message, Role, StopReason, Usage},
+    pricing::Prices,
+    provider::{Event, Provider, ProviderError, Request, openai_chat::OpenAiChat},
+    session::Session,
+    tools::default_tools,
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::AtomicBool,
+};
+#[path = "support/sse.rs"]
+mod mock;
+
+struct Fake<F>(RefCell<F>);
+impl<F: FnMut(&Request) -> Result<Message, ProviderError>> Provider for Fake<F> {
+    fn stream(
+        &self,
+        req: &Request,
+        _: &mut dyn FnMut(&Event),
+        _: &AtomicBool,
+    ) -> Result<Message, ProviderError> {
+        (self.0.borrow_mut())(req)
+    }
+}
+fn reply(block: Block) -> Message {
+    let stop = if matches!(block, Block::ToolCall { .. }) {
+        StopReason::ToolUse
+    } else {
+        StopReason::Stop
+    };
+    let mut m = Message::new(Role::Assistant, vec![block]);
+    m.stop_reason = Some(stop);
+    m.usage = Some(Usage {
+        input: 80,
+        cache_read: 20,
+        output: 10,
+        cache_write: 0,
+    });
+    m
+}
+fn done() -> Message {
+    reply(Block::Text {
+        text: "done".into(),
+    })
+}
+fn bash(id: &str, cmd: &str) -> Message {
+    reply(Block::ToolCall {
+        id: id.into(),
+        name: "bash".into(),
+        arguments: json!({"command":cmd,"description":"Run test command","timeout_s":10}),
+    })
+}
+fn context(req: &Request) -> PathBuf {
+    let path = req
+        .system
+        .split_once("Your editable context file is at ")
+        .unwrap()
+        .1
+        .split_once(". It contains")
+        .unwrap()
+        .0;
+    path.into()
+}
+fn snapshot(path: &Path) -> Vec<Message> {
+    let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    serde_json::from_value(doc["messages"].clone()).unwrap()
+}
+fn agent(dir: &Path, f: impl FnMut(&Request) -> Result<Message, ProviderError> + 'static) -> Agent {
+    let mut a = Agent::new(
+        Box::new(Fake(RefCell::new(f))),
+        "test/model".parse().unwrap(),
+        default_tools(),
+        dir.into(),
+    );
+    a.tool_ctx.spool_dir = dir.join("spool");
+    a
+}
+fn history(req: &Request) -> String {
+    serde_json::to_string(&req.messages).unwrap()
+}
+fn error(msg: &str) -> ProviderError {
+    let mut e = ProviderError::new("request rejected");
+    e.status = Some(400);
+    e.body = Some(msg.into());
+    e
+}
+#[test]
+fn edit_keeps_current_tool_exchange_and_survives_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let mut turn = 0;
+    let mut a = agent(dir.path(), move |req| {
+        turn += 1;
+        let p = context(req);
+        assert!(p.ends_with("abcd.context.json"));
+        assert_eq!(snapshot(&p), req.messages);
+        match turn {
+            1 => Ok(bash("a", "printf first")),
+            2 => {
+                assert!(history(req).contains("[harn] turn 1"));
+                Ok(bash(
+                    "b",
+                    &format!(
+                        "printf '%s' '{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"summary\"}}]}}]}}' > '{}'",
+                        p.display()
+                    ),
+                ))
+            }
+            3 => {
+                let text = history(req);
+                assert!(text.contains("loaded your edited context (4 -> 1 messages)"));
+                assert!(!text.contains("old goal"));
+                assert!(text.contains("summary"));
+                assert!(text.contains(
+                    "[harn] turn 2 | context 110 tokens | total in 200 (cached 40) out 20"
+                ));
+                assert!(
+                    matches!(&req.messages[2].content[0],Block::ToolResult{call_id,..} if call_id=="b")
+                );
+                Ok(done())
+            }
+            _ => panic!(),
+        }
+    });
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    a.set_freehand(true).unwrap();
+    a.prompt("old goal", &mut |_| {}).unwrap();
+    let expected = a.messages.clone();
+    assert_eq!(
+        snapshot(&path.with_file_name("abcd.context.json")),
+        expected
+    );
+    drop(a);
+    let s = Session::open(path).unwrap();
+    assert_eq!(s.load().unwrap().1, expected);
+    assert_eq!(s.usage().unwrap().len(), 3);
+}
+
+#[test]
+fn invalid_edit_reports_reason_and_preserves_history() {
+    for (edit, reason) in [
+        ("!", "expected value"),
+        (
+            r#"{"messages":[{"role":"user","content":[{"type":"unknown"}]}]}"#,
+            "unknown variant",
+        ),
+        (
+            r#"{"messages":[{"role":"user","content":[{"type":"tool_result","call_id":"x","content":"","is_error":false}]}]}"#,
+            "tool",
+        ),
+        (
+            r#"{"messages":[{"role":"assistant","content":[{"type":"tool_call","id":"x","name":"bash","arguments":{}}]}]}"#,
+            "tool",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = agent(dir.path(), move |req| {
+            let path = context(req);
+            if req.messages.len() == 1 {
+                fs::write(path, edit).unwrap();
+                return Ok(bash("a", "true"));
+            }
+            let h = history(req);
+            assert!(
+                h.contains("original goal")
+                    && h.contains("ignored invalid context edit")
+                    && h.contains(reason),
+                "{h}"
+            );
+            Ok(done())
+        });
+        a.set_freehand(true).unwrap();
+        a.prompt("original goal", &mut |_| {}).unwrap();
+    }
+}
+
+#[test]
+fn history_rejection_retries_once_and_unrelated_400_is_propagated() {
+    for diagnostic in ["invalid messages[0].content", "invalid reasoning effort"] {
+        let dir = tempfile::tempdir().unwrap();
+        let count = Rc::new(RefCell::new(0));
+        let calls = count.clone();
+        let mut a = agent(dir.path(), move |req| {
+            let mut n = calls.borrow_mut();
+            *n += 1;
+            match *n {
+                1 => {
+                    fs::write(context(req), r#"{"messages":[]}"#).unwrap();
+                    Ok(bash("a", "echo kept"))
+                }
+                2 => {
+                    assert!(!history(req).contains("original goal"));
+                    Err(error(diagnostic))
+                }
+                3 => {
+                    let h = history(req);
+                    assert!(
+                        h.contains("original goal")
+                            && h.contains("restored the previous history")
+                            && h.contains("kept")
+                    );
+                    Err(error(diagnostic))
+                }
+                _ => panic!("retried more than once"),
+            }
+        });
+        a.set_freehand(true).unwrap();
+        assert!(a.prompt("original goal", &mut |_| {}).is_err());
+        assert_eq!(
+            *count.borrow(),
+            if diagnostic.starts_with("invalid messages") {
+                3
+            } else {
+                2
+            }
+        );
+    }
+}
+
+#[test]
+fn compacts_once_above_catalog_window_or_on_provider_overflow() {
+    for (window, overflow, compacts) in [
+        (Some(100_000), false, false),
+        (Some(2000), false, true),
+        (None, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = json!({"source":"catalogs","fetched_at":0,"models":{"test/model":{"window":window,"rates":{"input":1,"output":1},"source":"fixture"}}});
+        fs::write(dir.path().join("prices.json"), cache.to_string()).unwrap();
+        let counts = Rc::new(RefCell::new((0, 0)));
+        let called = counts.clone();
+        let mut a = agent(dir.path(), move |req| {
+            let mut n = called.borrow_mut();
+            if req.tools.is_empty() {
+                n.1 += 1;
+                assert!(history(req).contains("handoff"));
+                return Ok(done());
+            }
+            n.0 += 1;
+            if overflow && n.0 == 1 {
+                return Err(error("context_length_exceeded"));
+            }
+            if compacts {
+                assert!(history(req).contains("compacted context at the model window limit"));
+            }
+            Ok(done())
+        });
+        let mut config = Config::default();
+        config.pricing.fetch = Some(false);
+        a.meter.prices = Prices::new(&config, dir.path().into());
+        a.set_freehand(true).unwrap();
+        a.prompt("sample ".repeat(2000), &mut |_| {}).unwrap();
+        assert_eq!(
+            *counts.borrow(),
+            (if overflow { 2 } else { 1 }, usize::from(compacts))
+        );
+    }
+}
+
+#[test]
+fn wire_prefix_and_default_mode_roundtrip() {
+    let tool = |id| {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":"{\"command\":\"shopt -q login_shell\",\"description\":\"Check login shell\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":125,"completion_tokens":12}}),
+            json!("[DONE]"),
+        ]
+    };
+    let end = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let (url, server) = mock::server(vec![tool("a"), tool("b"), end.clone(), end]);
+    let dir = tempfile::tempdir().unwrap();
+    let m = "test/model".parse().unwrap();
+    let mut a = Agent::new(
+        Box::new(OpenAiChat::new(m, url, None)),
+        "test/model".parse().unwrap(),
+        default_tools(),
+        dir.path().into(),
+    );
+    a.tool_ctx.spool_dir = dir.path().join("spool");
+    a.set_freehand(true).unwrap();
+    a.prompt("hello", &mut |_| {}).unwrap();
+    a.set_freehand(false).unwrap();
+    a.prompt("default again", &mut |_| {}).unwrap();
+    let requests = server.join().unwrap();
+    let first = &requests[0];
+    assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+    let t = &first["tools"][0]["function"];
+    assert_eq!(t["name"], "bash");
+    for term in [
+        "bash -lc",
+        "stdout+stderr",
+        "timeout_s",
+        "process group",
+        "nohup CMD > LOG 2>&1 &",
+    ] {
+        assert!(t["description"].as_str().unwrap().contains(term));
+    }
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    let path = system
+        .split_once("Your editable context file is at ")
+        .unwrap()
+        .1
+        .split_once(". It contains")
+        .unwrap()
+        .0;
+    assert!(!Path::new(path).parent().unwrap().exists());
+    for pair in requests[..3].windows(2) {
+        let before = serde_json::to_string(&pair[0]["messages"]).unwrap();
+        let after = serde_json::to_string(&pair[1]["messages"]).unwrap();
+        assert!(after.starts_with(before.strip_suffix(']').unwrap()));
+        assert!(
+            pair[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[harn] turn ")
+        );
+        assert!(after.contains("[exit 0"));
+    }
+    assert_eq!(requests[3]["tools"].as_array().unwrap().len(), 4);
+    assert!(
+        requests[3]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(harn::context::PROMPT)
+    );
+}
+
+#[test]
+fn no_session_private_directory_and_detached_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = agent(dir.path(), |req| {
+        let p = context(req);
+        assert_eq!(
+            p.parent().unwrap().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+        if req.messages.len() == 1 {
+            Ok(bash(
+                "a",
+                "nohup sh -c 'sleep 0.1; echo finished' > detached.log 2>&1 &",
+            ))
+        } else {
+            Ok(done())
+        }
+    });
+    a.set_freehand(true).unwrap();
+    a.prompt("run", &mut |_| {}).unwrap();
+    for _ in 0..50 {
+        if fs::read_to_string(dir.path().join("detached.log")).unwrap_or_default() == "finished\n" {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("detached job did not finish");
+}
+
+fn cli(home: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_harn"));
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("HARN_HOME", home)
+        .env_remove("HARN_MODE")
+        .env("HARN_HISTORY", "0")
+        .env("HARN_OFFLINE", "1")
+        .env_remove("HARN_FORCE_REPL")
+        .env_remove("HARN_SANDBOX");
+    cmd
+}
+
+#[test]
+fn cli_mode_precedence_and_repl_switch() {
+    use std::{io::Write, process::Stdio};
+    for (flag, env, expected) in [
+        (false, None, 1),
+        (false, Some("default"), 4),
+        (true, Some("default"), 1),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let reply = vec![
+            json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+            json!("[DONE]"),
+        ];
+        let (url, server) = mock::server(vec![reply.clone(), reply.clone(), reply]);
+        let config = json!({"mode":"freehand","default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+        fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let mut cmd = cli(home.path());
+        if let Some(mode) = env {
+            cmd.env("HARN_MODE", mode);
+        }
+        if flag {
+            cmd.arg("--freehand");
+        }
+        let mut child = cmd
+            .args(["--repl", "--no-session"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"first\n/mode default\nsecond\n/mode freehand\nthird\n/quit\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let req = server.join().unwrap();
+        for (r, tools) in req.iter().zip([expected, 4, 1]) {
+            assert_eq!(r["tools"].as_array().unwrap().len(), tools);
+            assert_eq!(
+                r["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("editable context file"),
+                tools == 1
+            );
+        }
+    }
+}
+
+#[test]
+fn delegated_route_notes_mode_once() {
+    use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let mut child = cli(home.path())
+        .env("HARN_CLAUDE_BIN", bin)
+        .args([
+            "--freehand",
+            "--repl",
+            "--no-session",
+            "-m",
+            "claude-code/sonnet",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"first\nsecond\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.matches("Ignoring freehand mode").count(), 1);
+    assert_eq!(
+        fs::read_to_string(home.path().join("prompt.txt")).unwrap(),
+        "second"
+    );
+}
+
+#[test]
+fn resumed_pending_edit_can_revert_and_keep_new_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let mut a = agent(dir.path(), |req| {
+        if req.messages.len() == 1 {
+            fs::write(context(req), r#"{"messages":[]}"#).unwrap();
+            Ok(bash("a", "true"))
+        } else {
+            Err(error("invalid reasoning effort"))
+        }
+    });
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    a.set_freehand(true).unwrap();
+    assert!(a.prompt("original", &mut |_| {}).is_err());
+    drop(a);
+    let mut calls = 0;
+    let mut b = agent(dir.path(), move |req| {
+        calls += 1;
+        if calls == 1 {
+            assert!(!history(req).contains("original"));
+            return Err(error("invalid messages[0]"));
+        }
+        let h = history(req);
+        assert!(
+            h.contains("original")
+                && h.contains("new prompt")
+                && h.contains("restored the previous history")
+        );
+        Ok(done())
+    });
+    b.resume(Session::open(&path).unwrap()).unwrap();
+    b.set_freehand(true).unwrap();
+    b.prompt("new prompt", &mut |_| {}).unwrap();
+    assert_eq!(b.session.as_ref().unwrap().load().unwrap().1, b.messages);
+}
+
+#[test]
+fn edited_persistent_file_is_loaded_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let mut a = agent(dir.path(), |_| Ok(done()));
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    a.set_freehand(true).unwrap();
+    a.prompt("old contents", &mut |_| {}).unwrap();
+    drop(a);
+    fs::write(
+        path.with_file_name("abcd.context.json"),
+        r#"{"messages":[]}"#,
+    )
+    .unwrap();
+    let mut b = agent(dir.path(), |req| {
+        assert!(!history(req).contains("old contents"));
+        assert!(
+            history(req).contains("new prompt")
+                && history(req).contains("loaded your edited context (3 -> 0 messages)")
+        );
+        Ok(done())
+    });
+    b.resume(Session::open(path).unwrap()).unwrap();
+    b.set_freehand(true).unwrap();
+    b.prompt("new prompt", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn sandbox_edits_working_copy_and_updates_persistent_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let mut a = agent(dir.path(), |req| {
+        let p = context(req);
+        if req.messages.len() == 1 {
+            assert_ne!(
+                p.parent().unwrap(),
+                Path::new(
+                    req.system
+                        .split_once("cwd: ")
+                        .unwrap()
+                        .1
+                        .lines()
+                        .next()
+                        .unwrap()
+                )
+            );
+            Ok(bash(
+                "a",
+                &format!("printf '%s' '{{\"messages\":[]}}' > '{}'", p.display()),
+            ))
+        } else {
+            assert!(history(req).contains("loaded your edited context (1 -> 0 messages)"));
+            Ok(done())
+        }
+    });
+    a.tool_ctx.sandbox = Some(
+        harn::sandbox::Policy::workspace(
+            dir.path(),
+            &a.tool_ctx.spool_dir,
+            false,
+            env!("CARGO_BIN_EXE_harn").into(),
+        )
+        .unwrap(),
+    );
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    a.set_freehand(true).unwrap();
+    a.prompt("old task", &mut |_| {}).unwrap();
+    assert_eq!(
+        snapshot(&path.with_file_name("abcd.context.json")),
+        a.messages
+    );
+}
+
+#[test]
+fn anthropic_wire_prefix_in_freehand() {
+    use harn::provider::anthropic::Anthropic;
+    let (url, server) = mock::server(vec![
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":100}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"bash","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"true\",\"description\":\"Check shell\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ],
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":100}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"done"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ],
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let m = "anthropic/test"
+        .parse::<harn::provider::ModelRef>()
+        .unwrap();
+    let mut a = Agent::new(
+        Box::new(Anthropic::new(m.clone(), url, "test")),
+        m,
+        default_tools(),
+        dir.path().into(),
+    );
+    a.tool_ctx.spool_dir = dir.path().join("spool");
+    a.set_freehand(true).unwrap();
+    a.prompt("test cache", &mut |_| {}).unwrap();
+    let req = server.join().unwrap();
+    assert_eq!(req[0]["cache_control"]["type"], "ephemeral");
+    let prefix = req[0]["messages"].to_string();
+    assert!(
+        req[1]["messages"]
+            .to_string()
+            .starts_with(prefix.strip_suffix(']').unwrap())
+    );
+    assert_eq!(req[0]["system"], req[1]["system"]);
+}
+
+#[test]
+fn repeated_overflow_stops_after_one_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let counts = Rc::new(RefCell::new((0, 0)));
+    let seen = counts.clone();
+    let mut a = agent(dir.path(), move |req| {
+        let mut n = seen.borrow_mut();
+        if req.tools.is_empty() {
+            n.1 += 1;
+            Ok(done())
+        } else {
+            n.0 += 1;
+            Err(error("prompt is too long"))
+        }
+    });
+    a.set_freehand(true).unwrap();
+    assert!(a.prompt("test", &mut |_| {}).is_err());
+    assert_eq!(*counts.borrow(), (2, 1));
+}

@@ -15,6 +15,7 @@ pub struct OpenAiChat {
     http: StreamingClient,
     fallback_key: std::sync::OnceLock<String>,
     api_key: Option<String>,
+    automatic_cache: bool,
     monitor: std::cell::RefCell<super::ollama::Monitor>,
 }
 
@@ -26,6 +27,7 @@ impl OpenAiChat {
             fallback_key: Default::default(),
             http: StreamingClient::new(false),
             api_key,
+            automatic_cache: false,
             monitor: Default::default(),
         }
     }
@@ -67,8 +69,12 @@ impl OpenAiChat {
             }
             messages.extend(results);
         }
+        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}});
         if self.model.provider == "openrouter" && self.model.model.starts_with("anthropic/") {
-            let last = messages.len().checked_sub(1);
+            if self.automatic_cache {
+                body["cache_control"] = json!({"type":"ephemeral"});
+            }
+            let last = (!self.automatic_cache).then(|| messages.len().saturating_sub(1));
             for (i, message) in messages.iter_mut().enumerate() {
                 if (message["role"] == "system" || Some(i) == last)
                     && let Some(text) = message["content"].as_str().filter(|s| !s.is_empty())
@@ -78,7 +84,7 @@ impl OpenAiChat {
                 }
             }
         }
-        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true,"stream_options":{"include_usage":true}});
+
         body["messages"] = Value::Array(messages);
         if matches!(self.model.provider.as_str(), "openai" | "openrouter") {
             body["prompt_cache_key"] = json!(req.cache_key(&self.fallback_key));
@@ -139,6 +145,9 @@ fn merge_details(
 }
 
 impl Provider for OpenAiChat {
+    fn automatic_cache(&mut self, enabled: bool) {
+        self.automatic_cache = enabled;
+    }
     fn default_max_tokens(&self) -> u32 {
         if self.model.provider == "openai" {
             super::openai_max_tokens(&self.model.model)

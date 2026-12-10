@@ -8,12 +8,22 @@ impl Agent {
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), ProviderError> {
         self.begin_meter()?;
+        self.sync_context().map_err(storage_error)?;
+        self.compact_inner(focus, false, on)
+    }
+
+    pub(super) fn compact_inner(
+        &mut self,
+        focus: &str,
+        fallback: bool,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), ProviderError> {
         if self.messages.is_empty() {
             return Ok(());
         }
         let focus = if matches!(self.backend, Backend::Native(_)) {
             self.begin_native(on)?;
-            self.precompact(focus, on)?
+            self.precompact(focus, fallback, on)?
         } else {
             focus.into()
         };
@@ -31,8 +41,18 @@ impl Agent {
                 .content
                 .retain(|block| !matches!(block, Block::Thinking { .. }));
         }
-        let history = serde_json::to_string(&history)
+        let mut history = serde_json::to_string(&history)
             .map_err(|_| ProviderError::new("could not encode conversation"))?;
+        // Leave room for the summary itself. When the server alone knows the
+        // limit, bound the summary by the size of the rejected input. Keep both the task and recent work.
+        let mut max_tokens = self.max_tokens;
+        if fallback {
+            let window = self.meter.prices.window(&self.model);
+            let limit = window.unwrap_or(history.len() as u64 / 8 + 256).max(1);
+            max_tokens = max_tokens.min((limit / 4).clamp(1, u32::MAX as u64) as u32);
+            let half = limit.saturating_sub(u64::from(max_tokens) + 128).max(1);
+            crate::tools::bash::limit_preview(&mut history, half as usize);
+        }
         let text = format!("{instruction}\n\nConversation:\n{history}");
         let mut status_only = |event| {
             if matches!(event, AgentEvent::Retry(_) | AgentEvent::Error(_)) {
@@ -46,7 +66,7 @@ impl Agent {
                     session_id: self.session_id.clone(),
                     messages: vec![Message::text(Role::User, text)],
                     tools: vec![],
-                    max_tokens: self.max_tokens,
+                    max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
                 (
@@ -103,6 +123,12 @@ impl Agent {
         }
         let messages = self.messages.len();
         self.messages = vec![summary_message(&summary)];
+        self.context_history = Default::default();
+        if let Some(f) = &mut self.freehand {
+            f.estimate = None;
+            f.status = Some(usage.total_input().saturating_add(usage.output));
+            self.sync_context().map_err(storage_error)?;
+        }
         if let Backend::ClaudeCode(backend) = &mut self.backend {
             backend.session_id = None;
             self.meter.claude_total = 0.0;

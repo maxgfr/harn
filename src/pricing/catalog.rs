@@ -64,6 +64,7 @@ pub(super) fn models_dev(data: &Value, models: &mut BTreeMap<String, Price>, sou
                 format!("{provider}/{id}"),
                 Price {
                     rates: base,
+                    window: model["limit"]["context"].as_u64(),
                     tiers,
                     source: source.into(),
                 },
@@ -95,17 +96,18 @@ pub(super) fn merge_router(data: &[Value], models: &mut BTreeMap<String, Price>,
             cache_write: million("input_cache_write"),
         };
         if rates.valid() {
-            let key = format!("openrouter/{id}");
-            if !models.contains_key(&key) && !models.contains_key(id) {
-                models.insert(
-                    key,
-                    Price {
-                        rates,
-                        tiers: BTreeMap::new(),
-                        source: source.into(),
-                    },
-                );
-            }
+            let key = if models.contains_key(id) {
+                id.to_owned()
+            } else {
+                format!("openrouter/{id}")
+            };
+            let price = models.entry(key).or_insert_with(|| Price {
+                rates,
+                window: None,
+                tiers: BTreeMap::new(),
+                source: source.into(),
+            });
+            price.window = price.window.or(model["context_length"].as_u64());
         }
     }
 }
@@ -204,14 +206,8 @@ pub(super) fn refresh(home: &Path, source: Source) -> io::Result<(Catalog, bool)
     } else {
         catalog.models = models;
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
-    {
-        use io::Write;
-        let mut writer = io::BufWriter::new(tmp.as_file_mut());
-        serde_json::to_writer(&mut writer, &catalog)?;
-        writer.flush()?;
-    }
-    tmp.as_file().sync_all()?;
-    tmp.persist(home.join("prices.json"))?;
+    crate::config::atomic_write(&home.join("prices.json"), |w| {
+        Ok(serde_json::to_writer(w, &catalog)?)
+    })?;
     Ok((catalog, failed))
 }

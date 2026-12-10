@@ -194,6 +194,7 @@ struct App {
     model: ModelRef,
     reasoning: Option<String>,
     warned_claude_reasoning: bool,
+    warned_claude_freehand: bool,
     warned_claude_sandbox: bool,
     sandbox: SandboxMode,
     network: bool,
@@ -207,6 +208,14 @@ struct App {
     hook_notes: Vec<String>,
     user_hooks_only: bool,
     interactive: bool,
+}
+
+fn freehand(mode: &str) -> Result<bool> {
+    match mode {
+        "freehand" => Ok(true),
+        "default" => Ok(false),
+        _ => Err("mode must be freehand or default".into()),
+    }
 }
 
 impl App {
@@ -260,10 +269,7 @@ impl App {
         }
         if self.agent.is_none() {
             let backend = make_backend(&self.model, &self.config, &self.opts)?;
-            let tools = match &self.opts.tools {
-                Some(s) => tools::select(s)?,
-                None => tools::default_tools(),
-            };
+            let tools = tools::select(self.opts.tool_list())?;
             let cwd = self.opts.cwd.clone();
             let mut agent = if self.pending_session.is_some() {
                 Agent::with_system(backend, self.model.clone(), tools, cwd, String::new())
@@ -274,11 +280,6 @@ impl App {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
             }
             agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
-            if self.opts.json || !self.opts.quiet || agent.meter.max_cost_usd.is_some() {
-                agent.meter.prices =
-                    harn::pricing::Prices::new(&self.config, harn::config::harn_home()?);
-                agent.meter.prices.prepare(&self.model);
-            }
             agent.history = self.history.clone();
             agent.max_turns = self.opts.max_turns;
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
@@ -302,6 +303,15 @@ impl App {
         if let Some(set) = self.pending_hooks.take() {
             agent.hooks = set;
         }
+        let priced = self.opts.freehand
+            || !self.opts.quiet
+            || self.opts.json
+            || agent.meter.max_cost_usd.is_some();
+        if priced && !agent.meter.prices.configured() {
+            agent.meter.prices =
+                harn::pricing::Prices::new(&self.config, harn::config::harn_home()?);
+        }
+        agent.set_freehand(self.opts.freehand)?;
         Ok(agent)
     }
 
@@ -370,23 +380,25 @@ impl App {
     }
 
     fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
-        if self.model.provider == "claude-code"
-            && self.reasoning.is_some()
-            && !self.warned_claude_reasoning
-        {
-            eprintln!(
-                "Note: Claude Code manages its own thinking; ignoring harn's reasoning setting."
-            );
-            self.warned_claude_reasoning = true;
-        }
-        if self.model.provider == "claude-code"
-            && self.sandbox != SandboxMode::Off
-            && !self.warned_claude_sandbox
-        {
-            output::status(
-                "[harn] Claude Code manages its own sandbox. harn's sandbox and network flags apply only to native tools.",
-            )?;
-            self.warned_claude_sandbox = true;
+        if self.model.provider == "claude-code" {
+            if self.reasoning.is_some() && !self.warned_claude_reasoning {
+                eprintln!(
+                    "Note: Claude Code manages its own thinking; ignoring harn's reasoning setting."
+                );
+                self.warned_claude_reasoning = true;
+            }
+            if self.sandbox != SandboxMode::Off && !self.warned_claude_sandbox {
+                output::status(
+                    "[harn] Claude Code manages its own sandbox. harn's sandbox and network flags apply only to native tools.",
+                )?;
+                self.warned_claude_sandbox = true;
+            }
+            if self.opts.freehand && !self.warned_claude_freehand {
+                output::status(
+                    "[harn] Claude Code manages its own runtime. Ignoring freehand mode.",
+                )?;
+                self.warned_claude_freehand = true;
+            }
         }
         let json = self.opts.json;
         let quiet = self.opts.quiet;
@@ -573,6 +585,10 @@ pub fn run() -> Result<ExitCode> {
     if let Some(names) = &opts.tools {
         tools::select(names)?;
     }
+    if !opts.freehand {
+        let mode = std::env::var("HARN_MODE").ok().or(config.mode.clone());
+        opts.freehand = freehand(mode.as_deref().unwrap_or("default"))?;
+    }
     let reasoning = config.resolve_reasoning(opts.reasoning.as_deref())?;
     let sandbox = SandboxMode::resolve(&opts, &config)?;
     let network = !opts.no_network && config.network.unwrap_or(true);
@@ -599,6 +615,7 @@ pub fn run() -> Result<ExitCode> {
         model,
         reasoning,
         warned_claude_reasoning: false,
+        warned_claude_freehand: false,
         warned_claude_sandbox: false,
         sandbox,
         network,

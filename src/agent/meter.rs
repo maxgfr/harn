@@ -107,6 +107,7 @@ impl Agent {
         if let Some(n) = total_cost_usd {
             self.meter.claude_total = n;
         }
+        self.context_history.backup = None;
         self.messages.push(message);
         self.meter.turns.push(turn);
         Ok(())

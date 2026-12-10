@@ -1,0 +1,233 @@
+use super::*;
+use crate::session::ContextEdit;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Instant;
+
+type Result<T> = std::result::Result<T, ProviderError>;
+
+pub(super) struct Freehand {
+    pub(super) paths: Vec<PathBuf>, // Editable file first, persistent copy second when sandboxed.
+    _temp: Option<tempfile::TempDir>,
+    pub(super) estimate: Option<(usize, u64)>,
+    started: Instant,
+    pub(super) status: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Document<T> {
+    messages: T,
+}
+
+fn parse(bytes: &[u8]) -> io::Result<Vec<Message>> {
+    let doc: Document<Vec<Message>> = serde_json::from_slice(bytes)?;
+    let mut pending = HashSet::new();
+    for m in &doc.messages {
+        let assistant = m.role == Role::Assistant;
+        if assistant && !pending.is_empty() {
+            break;
+        }
+        for b in &m.content {
+            let valid = match b {
+                Block::ToolCall { id, .. } => assistant && !id.is_empty() && pending.insert(id),
+                Block::ToolResult { call_id, .. } => !assistant && pending.remove(call_id),
+                _ => assistant || pending.is_empty(),
+            };
+            if !valid {
+                return Err(io::Error::other("unmatched tool call or result"));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(io::Error::other("missing tool result"));
+    }
+    Ok(doc.messages)
+}
+
+impl Freehand {
+    fn open(agent: &Agent) -> io::Result<Self> {
+        let id = &agent.session_id;
+        if Path::new(id).file_name() != Some(id.as_ref()) {
+            return Err(io::Error::other("invalid session ID"));
+        }
+        let name = format!("{id}.context.json");
+        let mut paths = Vec::new();
+        let mut temp = None;
+        if agent.session.is_none() || agent.tool_ctx.sandbox.is_some() {
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            paths.push(dir.path().join(&name));
+            temp = Some(dir);
+        }
+        if let Some(s) = &agent.session {
+            paths.push(std::path::absolute(&s.path)?.with_file_name(name));
+        }
+        Ok(Self {
+            paths,
+            _temp: temp,
+            estimate: None,
+            started: Instant::now(),
+            status: None,
+        })
+    }
+
+    fn save(&self, messages: &[Message]) -> io::Result<ContextEdit> {
+        let bytes = serde_json::to_vec_pretty(&Document { messages })?;
+        let hash = Sha256::digest(&bytes).into();
+        for path in &self.paths {
+            crate::config::atomic_write(path, |w| w.write_all(&bytes))?;
+        }
+        Ok(ContextEdit::Saved(messages.len(), hash))
+    }
+
+    fn edited(&self, hash: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+        for path in &self.paths {
+            let mut bytes = vec![];
+            match crate::session::open_regular(path, false) {
+                Ok(mut file) => file.read_to_end(&mut bytes)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if <[u8; 32]>::from(Sha256::digest(&bytes)) != hash {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Agent {
+    /// Select the bash-only native runtime and its editable context.
+    pub fn set_freehand(&mut self, enabled: bool) -> Result<()> {
+        let enabled = enabled && matches!(self.backend, Backend::Native(_));
+        if let Backend::Native(p) = &mut self.backend {
+            p.automatic_cache(enabled);
+        }
+        if enabled != self.freehand.is_some() {
+            self.freehand = enabled
+                .then(|| Freehand::open(self))
+                .transpose()
+                .map_err(storage_error)?;
+            self.tool_ctx.freehand = enabled;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_context(&mut self) -> io::Result<()> {
+        let Some(f) = &mut self.freehand else {
+            return Ok(());
+        };
+        let (messages, session) = (&mut self.messages, &self.session);
+        let state = &mut self.context_history;
+        let mut dirty = f.status.is_some() || state.saved.is_none() || !f.paths[0].try_exists()?;
+        if let Some((length, hash)) = state.saved
+            && let Some(tail) = messages.get(length..)
+            && let Some(bytes) = f.edited(hash)?
+        {
+            match parse(&bytes) {
+                Ok(mut edited) => {
+                    let count = edited.len();
+                    edited.extend_from_slice(tail);
+                    let note =
+                        format!("[harn] loaded your edited context ({length} -> {count} messages)");
+                    edited.push(Message::text(Role::User, note));
+                    let change = ContextEdit::Replace(edited);
+                    state.record(session.as_ref(), messages, change)?;
+                    f.estimate = None;
+                }
+                Err(reason) => {
+                    let note = format!("[harn] ignored invalid context edit ({reason:.200})");
+                    append_user(messages, session, note)?;
+                }
+            }
+            dirty = true;
+        }
+        if let Some(tokens) = f.status.take() {
+            let mut total = Usage::default();
+            for turn in &self.meter.turns {
+                total += turn.usage.unwrap_or_default();
+            }
+            let window = self.meter.prices.window(&self.model);
+            let window = window.map_or(String::new(), |n| format!(" / {n}"));
+            let cost = self.meter.session_cost();
+            let cost = cost.map_or(String::new(), |n| format!(" | ≈${n:.4}"));
+            let turn = self.meter.turns.len();
+            let elapsed = f.started.elapsed().as_secs_f64() / 60.0;
+            let (input, cached, output) = (total.total_input(), total.cache_read, total.output);
+            let line = format!(
+                "[harn] turn {turn} | context {tokens}{window} tokens | total in {input} (cached {cached}) out {output}{cost} | {elapsed:.1} min elapsed"
+            );
+            append_user(messages, session, line)?;
+        }
+        if dirty {
+            state.record(session.as_ref(), messages, f.save(messages)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn next_response(
+        &mut self,
+        req: &mut Request,
+        on: &mut dyn FnMut(AgentEvent),
+    ) -> Result<Message> {
+        self.sync_context().map_err(storage_error)?;
+        let Some(f) = &self.freehand else {
+            return self.stream_request(req, on);
+        };
+        let window = self.meter.prices.window(&self.model);
+        let mut overflow = window.is_some_and(|w| {
+            let prefix = req.system.len().div_ceil(4) as u64 + tokens(&req.tools);
+            let (start, base) = f
+                .estimate
+                .filter(|(i, _)| *i <= self.messages.len())
+                .unwrap_or((0, prefix));
+            base.saturating_add(tokens(&self.messages[start..])) > w
+        });
+        let mut compacted = false;
+        loop {
+            if overflow {
+                self.compact_inner("Retain the task and progress.", true, on)?;
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(ProviderError::new("cancelled"));
+                }
+                self.append_user("[harn] compacted context at the model window limit")?;
+                compacted = true;
+            }
+            let e = match self.stream_request(req, on) {
+                Ok(message) => return Ok(message),
+                Err(e) => e,
+            };
+            let reason = format!("{e} {}", e.body.as_deref().unwrap_or("")).to_ascii_lowercase();
+            overflow = crate::provider::context_overflow(&reason);
+            if overflow && !compacted {
+                continue;
+            }
+            let history = regex_lite::Regex::new(
+                r#"\b(?:messages\b|history\b|function.call|tool[ _](?:calls?|use|results?)|input[.\[]|invalid (?:input|message)|thinking block|content block)"#,
+            )
+            .unwrap();
+            if overflow
+                || !matches!(e.status, Some(400 | 409 | 413 | 422))
+                || !history.is_match(&reason)
+                || self.context_history.backup.is_none()
+            {
+                return Err(e);
+            }
+            let session = self.session.as_ref();
+            self.context_history
+                .record(session, &mut self.messages, ContextEdit::Restore)
+                .map_err(storage_error)?;
+            self.append_user("[harn] Edit rejected. Harn restored the previous history.")?;
+            self.freehand.as_mut().unwrap().estimate = None;
+            self.sync_context().map_err(storage_error)?;
+        }
+    }
+}
+fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
+    serde_json::to_vec(value).unwrap().len().div_ceil(4) as u64
+}

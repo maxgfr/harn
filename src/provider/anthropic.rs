@@ -14,6 +14,7 @@ pub struct Anthropic {
     base_url: String,
     http: StreamingClient,
     api_key: String,
+    automatic_cache: bool,
     pub cache_ttl: crate::config::CacheTtl,
 }
 
@@ -61,6 +62,7 @@ impl Anthropic {
             base_url: base_url.into(),
             http: StreamingClient::new(false),
             api_key: api_key.into(),
+            automatic_cache: false,
             cache_ttl: Default::default(),
         }
     }
@@ -88,7 +90,10 @@ impl Anthropic {
             })).collect();
             json!({"role":if m.role == Role::Assistant {"assistant"} else {"user"}, "content":blocks})
         }).filter(|m| m["content"].as_array().is_some_and(|a| !a.is_empty())).collect();
-        if let Some(last) = messages
+        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true});
+        if self.automatic_cache {
+            body["cache_control"] = cache.clone();
+        } else if let Some(last) = messages
             .iter_mut()
             .rev()
             .filter_map(|m| m["content"].as_array_mut())
@@ -100,7 +105,6 @@ impl Anthropic {
         {
             last["cache_control"] = cache.clone();
         }
-        let mut body = json!({"model":self.model.model,"max_tokens":req.max_tokens,"stream":true});
         body["messages"] = Value::Array(messages);
         if !req.system.is_empty() {
             body["system"] = json!([{"type":"text","text":req.system,"cache_control":cache}]);
@@ -178,6 +182,9 @@ fn update_usage(usage: &mut Usage, value: &Value) {
 }
 
 impl Provider for Anthropic {
+    fn automatic_cache(&mut self, enabled: bool) {
+        self.automatic_cache = enabled;
+    }
     fn long_cache_write(&self) -> bool {
         self.cache_ttl == crate::config::CacheTtl::OneHour
     }

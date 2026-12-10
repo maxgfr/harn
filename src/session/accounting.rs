@@ -15,6 +15,7 @@ pub(crate) struct TurnMeta {
 #[derive(Default)]
 pub(crate) struct Accounting {
     pub turns: Vec<TurnUsage>,
+    pub context: ContextHistory,
     pub system: Option<String>,
     pub claude_total: f64,
 }
@@ -38,7 +39,7 @@ impl Accounting {
             }
             Entry::SystemPrompt { text } => self.system = Some(text.clone()),
             Entry::Usage { turn } => self.turns.push(turn.clone()),
-            Entry::ClaudeSession { .. } | Entry::Compaction { .. } | Entry::ModelChange { .. } => {
+            Entry::Compaction { .. } | Entry::ClaudeSession { .. } | Entry::ModelChange { .. } => {
                 self.claude_total = 0.0
             }
             _ => {}

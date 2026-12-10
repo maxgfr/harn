@@ -187,19 +187,13 @@ fn preview(file: &mut File, path: &Path) -> io::Result<String> {
     Ok(first)
 }
 
-/// Keep the usual head/tail display budget after hooks have seen the whole capture.
-pub(crate) fn limit_screened_preview(content: &mut String) {
-    if content.len() <= 40_000 {
-        return;
-    }
-    let mut chars = content.char_indices();
-    let Some((head, _)) = chars.nth(20_000) else {
-        return;
-    };
-    let Some((tail, _)) = chars.nth_back(19_999) else {
-        return;
-    };
-    if tail > head {
+/// Keep the first and last `half` characters, including after hook screening.
+pub(crate) fn limit_preview(content: &mut String, half: usize) {
+    if content.len() > half.saturating_mul(2)
+        && let Some((head, _)) = content.char_indices().nth(half)
+        && let Some((tail, _)) = content.char_indices().nth_back(half - 1)
+        && tail > head
+    {
         content.replace_range(head..tail, "\n…[truncated]…\n");
     }
 }
@@ -338,7 +332,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         Some(policy) => policy.command("bash").map_err(|e| e.to_string())?,
         None => Command::new("bash"),
     };
-    cmd.args(["-c", command])
+    cmd.args([if ctx.freehand { "-lc" } else { "-c" }, command])
         .current_dir(&ctx.cwd)
         .process_group(0)
         .stdin(Stdio::null())
@@ -388,7 +382,9 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             }
         }
     };
-    kill_group(child.id());
+    if !ctx.freehand {
+        kill_group(child.id());
+    }
     // Drain bytes already in the pipe. An escaped descendant cannot prolong capture.
     for _ in 0..128 {
         if capture(&mut reader, sink, &mut left, &mut truncated).map_err(|e| e.to_string())? == 0 {
@@ -413,7 +409,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     let suffix = format!("\n[exit {code} · {:.1}s]", elapsed.as_secs_f64());
     let metadata = if ctx.screen_output {
         let mut combined = content.clone();
-        limit_screened_preview(&mut content);
+        limit_preview(&mut content, 20_000);
         combined.push_str(&suffix);
         Some(
             json!({"stdout":combined,"interrupted":interrupted.is_some(),"incomplete":truncated,"status":suffix}),
