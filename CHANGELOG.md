@@ -1,3 +1,10 @@
+# [1.1.0](https://github.com/maxgfr/harn/compare/v1.0.1...v1.1.0) (2026-12-10)
+
+
+### Features
+
+* estimate costs, add harn usage, keep prompts cache-stable and invoke skills ([95506ee](https://github.com/maxgfr/harn/commit/95506ee619fb728331e8dea24fa4efaccb72efa6))
+
 ## [1.0.1](https://github.com/maxgfr/harn/compare/v1.0.0...v1.0.1) (2026-12-10)
 
 
