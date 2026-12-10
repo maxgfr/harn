@@ -95,6 +95,7 @@ impl OpenAiResponses {
                         input.push(item);
                     }
                     Block::Thinking { .. } => {}
+                    Block::Image { media_type, data } => input.push(json!({"type":"message","role":"user","content":[{"type":"input_image","image_url":crate::message::data_url(media_type, data)}]})),
                     Block::ToolCall {
                         id,
                         name,

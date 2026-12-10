@@ -169,6 +169,9 @@ pub(super) fn markdown(session: &Session, title: &str) -> Result<String> {
                     });
                     out.push_str(&fence(content, ""));
                 }
+                Block::Image { media_type, .. } => {
+                    out.push_str(&format!("*[image {media_type}]*\n\n"))
+                }
                 Block::Thinking { .. } => {}
             }
         }

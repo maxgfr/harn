@@ -42,6 +42,7 @@ impl OpenAiChat {
             let mut thinking = String::new();
             let mut calls = Vec::new();
             let mut results = Vec::new();
+            let mut images = Vec::new();
             let mut details = None;
             for block in &m.content {
                 match block {
@@ -53,10 +54,22 @@ impl OpenAiChat {
                     Block::Thinking {..} => {}
                     Block::ToolCall { id, name, arguments } => calls.push(json!({"id":id,"type":"function","function":{"name":name,"arguments":crate::message::wire_arguments(m,id,arguments)}})),
                     Block::ToolResult { call_id, content, .. } => results.push(json!({"role":"tool","tool_call_id":call_id,"content":content})),
+                    Block::Image { media_type, data } => images.push(json!({"type":"image_url","image_url":{"url":crate::message::data_url(media_type,data)}})),
                 }
             }
-            if !text.is_empty() || !thinking.is_empty() || details.is_some() || !calls.is_empty() {
-                let mut msg = json!({"role":if m.role == Role::Assistant {"assistant"} else {"user"},"content":text});
+            if !text.is_empty()
+                || !thinking.is_empty()
+                || details.is_some()
+                || !calls.is_empty()
+                || !images.is_empty()
+            {
+                let content = if images.is_empty() {
+                    json!(text)
+                } else {
+                    images.insert(0, json!({"type":"text","text":text}));
+                    Value::Array(images)
+                };
+                let mut msg = json!({"role":if m.role == Role::Assistant {"assistant"} else {"user"},"content":content});
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);
                 }
@@ -369,6 +382,33 @@ mod tests {
                 assert!(first.get("parallel_tool_calls").is_none());
             }
         }
+    }
+
+    #[test]
+    fn user_images_become_content_parts() {
+        let adapter = OpenAiChat::new("openai/test".parse().unwrap(), "http://localhost", None);
+        let body = adapter.payload(&Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![Message::new(
+                Role::User,
+                vec![
+                    Block::Text {
+                        text: "see @a.png".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                ],
+            )],
+            tools: vec![],
+            max_tokens: 100,
+            reasoning: None,
+        });
+        let content = &body["messages"][0]["content"];
+        assert_eq!(content[0], json!({"type":"text","text":"see @a.png"}));
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 
     #[test]

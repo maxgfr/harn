@@ -404,7 +404,16 @@ impl Agent {
             }
             context::expand_skill(&self.cwd, &text).unwrap_or(text)
         };
-        self.append_user(&text)?;
+        let mut content = vec![Block::Text { text: text.clone() }];
+        if matches!(self.backend, Backend::Native(_)) {
+            let images = context::prompt_images(&self.cwd, &text);
+            content.extend(images.map_err(|e| ProviderError::new(e.to_string()))?);
+        }
+        let message = Message::new(Role::User, content);
+        if let Some(session) = &self.session {
+            session.append_message(&message).map_err(storage_error)?;
+        }
+        self.messages.push(message);
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -420,6 +429,7 @@ impl Agent {
                             replay.raw_arguments.clear();
                         }
                     }
+                    crate::message::strip_images(&mut history);
                     format!(
                         "Previous conversation (for context):\n{}\n\nCurrent user request:\n{text}",
                         serde_json::to_string(&history)

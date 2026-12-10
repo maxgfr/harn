@@ -33,7 +33,21 @@ fn run(bytes: &[u8]) -> (Input, String) {
     let history = ["new test", "older test", "another prompt"]
         .map(String::from)
         .into();
-    (edit(&mut term, history).unwrap(), term.output)
+    let commands = ["/model", "/models", "/mode", "/review"]
+        .map(String::from)
+        .into();
+    (edit(&mut term, history, commands).unwrap(), term.output)
+}
+
+#[test]
+fn tab_completes_and_cycles_slash_commands() {
+    assert_eq!(run(b"/rev\t\r").0, Input::Submit("/review ".into()));
+    assert_eq!(run(b"/mod\t\r").0, Input::Submit("/model".into()));
+    assert_eq!(run(b"/mod\t\t\t\r").0, Input::Submit("/mode".into()));
+    assert_eq!(run(b"/mod\t\t\t\t\r").0, Input::Submit("/model".into()));
+    assert_eq!(run(b"/mod\tx\r").0, Input::Submit("/modelx".into()));
+    assert_eq!(run(b"hi /mo\t\r").0, Input::Submit("hi /mo".into()));
+    assert_eq!(run(b"/zz\t\r").0, Input::Submit("/zz".into()));
 }
 
 #[test]

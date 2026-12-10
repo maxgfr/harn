@@ -41,6 +41,7 @@ impl Agent {
                 .content
                 .retain(|block| !matches!(block, Block::Thinking { .. }));
         }
+        crate::message::strip_images(&mut history);
         let mut history = serde_json::to_string(&history)
             .map_err(|_| ProviderError::new("could not encode conversation"))?;
         // Leave room for the summary itself. When the server alone knows the

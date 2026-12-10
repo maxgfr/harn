@@ -15,7 +15,7 @@ use std::{
 
 const LIMIT: usize = 64 * 1024;
 const MAX_COMMANDS: usize = 1024;
-const BUILTINS: &[&str] = &[
+pub const BUILTINS: &[&str] = &[
     "/mode",
     "/model",
     "/reasoning",
@@ -29,6 +29,7 @@ const BUILTINS: &[&str] = &[
     "/skills",
     "/history",
     "/compact",
+    "/undo",
     "/tools",
     "/help",
     "/quit",
@@ -305,6 +306,10 @@ impl Customization {
 
     pub fn contains(&self, name: &str) -> bool {
         self.commands.contains_key(name)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.commands.keys().map(String::as_str)
     }
 
     pub fn help(&self) -> Vec<String> {

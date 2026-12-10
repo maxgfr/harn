@@ -23,9 +23,9 @@ Modules:
 - `src/pricing.rs` resolves rates and context tiers. `src/pricing/catalog.rs` refreshes the private daily price cache from models.dev and OpenRouter or the llm-models CLI.
 - `src/session/accounting.rs` recovers per-turn usage, reported costs and the saved prompt. `src/cli/usage.rs` groups session usage by UTC day, month, model or session.
 - `src/session.rs` owns conversation transcripts, titles and mode records. `src/session/discovery.rs` resolves saved conversations by ID or path and lists them. `src/history.rs` stores accepted CLI prompts, rotates the JSONL file and ranks entries for editor recall.
-- `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard and terminal I/O.
+- `src/cli/history.rs` lists and clears prompt history. `src/cli/editor.rs` handles key decoding, editing and reverse search. `src/cli/editor/tty.rs` owns the termios guard, terminal I/O and the Esc watcher that runs during turns.
 - `src/cli/{mod,args,output,repl,doctor}.rs` implement CLI dispatch, arguments, output, interactive commands and setup diagnostics.
-- `src/cli/sessions.rs` lists, picks, exports and removes conversations. `src/cli/ui.rs` holds terminal-only styling: Markdown lines, the spinner and tool previews. Keep piped, `--json` and `-q` output byte-identical.
+- `src/cli/sessions.rs` lists, picks, exports and removes conversations. `src/cli/undo.rs` snapshots the work tree in a private git index before each interactive turn for `/undo`. `src/cli/ui.rs` holds terminal-only styling: Markdown lines, the spinner and tool previews. Keep piped, `--json` and `-q` output byte-identical.
 - `src/lib.rs` exposes the library; `src/main.rs` is the binary entry point.
 
 The static website lives in `site/` and deploys through GitHub Pages. `BENCHMARKS.md` explains the measured results. The reproducible fixtures, checkers, runner and published data live in `bench/`. Both directories are outside the crate package.

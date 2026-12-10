@@ -123,6 +123,29 @@ pub enum Block {
         content: String,
         is_error: bool,
     },
+    /// A base64 image attached to a user prompt.
+    Image {
+        media_type: String,
+        data: String,
+    },
+}
+
+/// Approximate prompt tokens for an image, independent of its encoded size.
+pub(crate) const IMAGE_TOKENS: u64 = 1600;
+
+pub(crate) fn data_url(media_type: &str, data: &str) -> String {
+    format!("data:{media_type};base64,{data}")
+}
+
+/// Replace image data with a placeholder where history is rendered as text.
+pub(crate) fn strip_images(messages: &mut [Message]) {
+    for block in messages.iter_mut().flat_map(|m| &mut m.content) {
+        if let Block::Image { media_type, .. } = block {
+            *block = Block::Text {
+                text: format!("[image {media_type}]"),
+            };
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

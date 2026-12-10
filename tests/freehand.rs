@@ -720,3 +720,25 @@ fn freehand_keeps_user_prompt_customization() {
     assert!(system(0).contains("editable context file") && system(0).contains("Appendix marker."));
     assert!(system(1).starts_with("Replacement base.\n\nAppendix marker.\n<skills>"));
 }
+
+#[test]
+fn prompt_attaches_images_and_rejects_oversized_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("shot.png"), b"png").unwrap();
+    fs::write(dir.path().join("huge.jpg"), vec![0; 4 << 20]).unwrap();
+    let mut a = agent(dir.path(), |req| {
+        assert_eq!(
+            req.messages[0].content[1..],
+            [Block::Image {
+                media_type: "image/png".into(),
+                data: "cG5n".into(),
+            }]
+        );
+        Ok(done())
+    });
+    a.set_freehand(true).unwrap();
+    a.prompt("look at @shot.png, not @missing.png", &mut |_| {})
+        .unwrap();
+    let err = a.prompt("and @huge.jpg", &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("larger than 3.75 MiB"), "{err}");
+}

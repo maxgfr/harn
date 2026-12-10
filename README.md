@@ -96,6 +96,8 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 | Ctrl-W | Erase the previous word. |
 | Up / Down | Recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
 | Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
+| Tab | Complete a slash command (built-ins, custom commands and skills). Press Tab again to cycle through matches. |
+| Esc | Cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
 | Ctrl-C | Clear the line or cancel a running turn. At an empty prompt, a second Ctrl-C within two seconds exits. |
 | Ctrl-D | Exit on an empty line. |
 
@@ -129,9 +131,12 @@ A resumed session uses its original working directory, model and mode unless you
 | `/export [PATH]` | Write the active conversation as Markdown, without reasoning. The default `harn-ID.md` is never overwritten; an explicit PATH is replaced. After compaction or a context edit the export shows the active history; the JSONL transcript keeps the original record. |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
 | `/compact [focus]` | Summarize active context without tools. A count goes to stderr and the summary stays in the transcript. |
+| `/undo` | In a Git repository, restore the files the last turn changed and remove the files it created, then tell the model on the next prompt. |
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
+
+Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`.
 
 Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line (headings, bold, inline code, fenced blocks, lists, quotes), shows a spinner with elapsed time while it waits, and previews each tool result in one line. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
@@ -537,9 +542,8 @@ Weighting each cache read at one tenth of an uncached token, freehand used 27% l
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - No native MCP support.
 - Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
-- No undo of a turn. Commit or stash before risky work and use Git to roll back.
-- No image or screenshot input. Describe the screen or attach text output.
-- Esc does not interrupt a running turn. Press Ctrl-C.
+- `/undo` needs a Git repository and reverts only the last turn. It restores files (ignored files excepted) and removes files the turn created, but it does not revert commits, the index or effects outside the repository.
+- Images attach from `@path` in a prompt (png, jpeg, gif or webp, up to 3.75 MiB) on native routes. With `claude-code/...`, Claude Code reads the path itself.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.
 - Windows is not supported. macOS and Linux only.
 

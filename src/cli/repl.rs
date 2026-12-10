@@ -24,6 +24,7 @@ const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
 /export [PATH]         Write the conversation as Markdown (default harn-ID.md)
 /history [QUERY]       List recent prompts in this directory
 /compact [focus]       Summarize earlier context without tools
+/undo                  Restore files changed by the last turn (git repositories)
 /tools                 Show selected tools
 /help                  Show commands
 /quit                  Exit (or Ctrl-D)
@@ -31,7 +32,8 @@ End a line with \\ to continue onto the next line.
 Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
 Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
 Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
-Ctrl-C clears input or cancels a running turn. Twice within two seconds at the prompt exits.";
+Tab completes slash commands. @path.png (or .jpg, .gif, .webp) attaches an image.
+Esc or Ctrl-C cancels a running turn. Ctrl-C clears input; twice within two seconds at the prompt exits.";
 
 pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
     let (name, arg) = text
@@ -161,6 +163,20 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             false,
             io::stderr().lock(),
         )?,
+        "/undo" => {
+            let snap = app
+                .undo
+                .take()
+                .ok_or("nothing to undo (needs a git repository)")?;
+            for path in super::undo::restore(&snap)? {
+                eprintln!("removed {}", harn::terminal::stderr(&path));
+            }
+            eprintln!("Restored files from before the last turn");
+            app.note = Some(
+                "[harn] The user ran /undo: harn restored the files changed in the previous turn."
+                    .into(),
+            );
+        }
         "/compact" => {
             *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;
         }
@@ -265,6 +281,26 @@ fn welcome(app: &App) {
     eprintln!("\x1b[2m/help commands · /resume past conversations · ctrl-d exits\x1b[0m\n");
 }
 
+/// Slash commands for Tab: built-ins, loaded custom commands and skills.
+fn completions(app: &App) -> Vec<String> {
+    let mut names: Vec<String> = harn::customization::BUILTINS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let hooks = app.agent.as_ref().map(|a| &a.hooks);
+    if let Some(set) = hooks.or(app.pending_hooks.as_ref()) {
+        names.extend(set.customization.names().map(String::from));
+    }
+    names.extend(
+        harn::context::skills(&app.opts.cwd)
+            .into_iter()
+            .map(|s| format!("/{}", s.name)),
+    );
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn run(app: &mut App) -> Result<ExitCode> {
     let mut tty = use_editor()
         .then(|| Tty::new(app.signals.clone()))
@@ -283,7 +319,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 Some(store) => store.recall(&app.opts.cwd)?,
                 None => Vec::new(),
             };
-            match tty.prompt(history)? {
+            match tty.prompt(history, completions(app))? {
                 Input::Submit(text) => text,
                 Input::Eof => break,
                 Input::Interrupted => return Ok(ExitCode::from(130)),
@@ -306,7 +342,11 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 }
             }
         } else {
-            match app.turn(&text, false) {
+            let turn = match &mut tty {
+                Some(tty) => tty.watch(|| app.turn(&text, false)),
+                None => app.turn(&text, false),
+            };
+            match turn {
                 Ok(code) => failed |= code != ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));

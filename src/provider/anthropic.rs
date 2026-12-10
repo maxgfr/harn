@@ -87,6 +87,7 @@ impl Anthropic {
                 Block::Thinking { .. } => return None,
                 Block::ToolCall { id, name, arguments } => json!({"type":"tool_use","id":id,"name":name,"input":if arguments.is_object() { arguments.clone() } else { json!({}) }}),
                 Block::ToolResult { call_id, content, is_error } => json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error}),
+                Block::Image { media_type, data } => json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}}),
             })).collect();
             json!({"role":if m.role == Role::Assistant {"assistant"} else {"user"}, "content":blocks})
         }).filter(|m| m["content"].as_array().is_some_and(|a| !a.is_empty())).collect();
@@ -578,5 +579,33 @@ mod tests {
             reasoning: None,
         };
         assert!(provider.payload(&request).is_object());
+    }
+
+    #[test]
+    fn user_images_are_base64_sources() {
+        let provider = Anthropic::new("anthropic/test".parse().unwrap(), "", "");
+        let body = provider.payload(&Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![Message::new(
+                Role::User,
+                vec![
+                    Block::Text {
+                        text: "see @a.png".into(),
+                    },
+                    Block::Image {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                    },
+                ],
+            )],
+            tools: vec![],
+            max_tokens: 100,
+            reasoning: None,
+        });
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"],
+            json!({"type":"base64","media_type":"image/png","data":"AAAA"})
+        );
     }
 }

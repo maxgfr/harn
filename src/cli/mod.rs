@@ -7,6 +7,7 @@ mod output;
 mod repl;
 mod sessions;
 mod ui;
+mod undo;
 mod usage;
 
 use args::{Options, Result};
@@ -194,6 +195,8 @@ struct App {
     hook_notes: Vec<String>,
     user_hooks_only: bool,
     interactive: bool,
+    undo: Option<undo::Snapshot>,
+    note: Option<String>,
 }
 
 /// A transcript's runtime mode. Conversations from before mode records used tools.
@@ -434,6 +437,17 @@ impl App {
                 )?;
                 self.warned_claude_freehand = true;
             }
+        }
+        let noted;
+        let text = match self.note.take().filter(|_| !compact) {
+            Some(note) => {
+                noted = format!("{note}\n\n{text}");
+                &noted
+            }
+            None => text,
+        };
+        if self.interactive && !compact {
+            self.undo = undo::snapshot(&self.opts.cwd);
         }
         let json = self.opts.json;
         let quiet = self.opts.quiet;
@@ -708,6 +722,8 @@ pub fn run() -> Result<ExitCode> {
         pending_hooks: None,
         agent: None,
         signals,
+        undo: None,
+        note: None,
     };
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;

@@ -260,6 +260,49 @@ pub fn system_prompt(cwd: &Path) -> String {
     prompt
 }
 
+/// Largest image file attached from a prompt; its base64 form stays under 5 MiB.
+const IMAGE_BYTES: u64 = 3 * 1024 * 1024 + 768 * 1024;
+
+/// Image blocks for each `@path` in the prompt that names a png, jpeg, gif or webp file.
+pub fn prompt_images(cwd: &Path, text: &str) -> std::io::Result<Vec<crate::message::Block>> {
+    use base64::Engine;
+    let mut blocks = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(path) = word.strip_prefix('@') else {
+            continue;
+        };
+        let path = path.trim_end_matches([',', ';', ':', '.', ')', '!', '?']);
+        let Some((_, ext)) = path.rsplit_once('.') else {
+            continue;
+        };
+        let media_type = match ext.to_ascii_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => continue,
+        };
+        let path = match (path.strip_prefix("~/"), home_dir()) {
+            (Some(rest), Ok(home)) => home.join(rest),
+            _ => cwd.join(path),
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > IMAGE_BYTES {
+            return Err(std::io::Error::other(format!(
+                "{} is larger than 3.75 MiB",
+                path.display()
+            )));
+        }
+        blocks.push(crate::message::Block::Image {
+            media_type: media_type.into(),
+            data: base64::engine::general_purpose::STANDARD.encode(fs::read(&path)?),
+        });
+    }
+    Ok(blocks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

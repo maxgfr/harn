@@ -4,7 +4,7 @@ use std::{
     io,
     time::{Duration, Instant},
 };
-pub(super) use tty::{Tty, terminal_width};
+pub(super) use tty::{Tty, line_mode, terminal_width};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Input {
@@ -132,12 +132,43 @@ struct Editor {
     draft: (Vec<char>, usize),
     search: Option<Search>,
     interrupt: Option<Instant>,
+    commands: Vec<String>,
+    /// Typed prefix and index of the command Tab last inserted.
+    completion: Option<(String, usize)>,
 }
 
 impl Editor {
     fn replace(&mut self, index: usize) {
         self.buffer = self.history[index].chars().collect();
         self.cursor = self.buffer.len();
+    }
+
+    /// Complete a slash command; repeated Tab cycles through the matches.
+    fn complete(&mut self) {
+        let (prefix, next) = match self.completion.take() {
+            Some((prefix, i)) => (prefix, i + 1),
+            None if self.buffer.first() == Some(&'/')
+                && !self.buffer.iter().any(|c| c.is_whitespace()) =>
+            {
+                (self.buffer.iter().collect(), 0)
+            }
+            None => return,
+        };
+        let matches: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|c| c.starts_with(&prefix))
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        let index = next % matches.len();
+        self.buffer = matches[index].chars().collect();
+        if matches.len() == 1 {
+            self.buffer.push(' ');
+        }
+        self.cursor = self.buffer.len();
+        self.completion = (matches.len() > 1).then_some((prefix, index));
     }
 
     fn navigate(&mut self, older: bool) {
@@ -214,6 +245,11 @@ impl Editor {
             return None;
         }
         self.interrupt = None;
+        if matches!(key, Key::Control(9)) && self.search.is_none() {
+            self.complete();
+            return None;
+        }
+        self.completion = None;
         if self.search.is_some() {
             self.search_key(key);
             return None;
@@ -312,9 +348,14 @@ impl Editor {
     }
 }
 
-fn edit(term: &mut impl Terminal, history: Vec<String>) -> io::Result<Input> {
+fn edit(
+    term: &mut impl Terminal,
+    history: Vec<String>,
+    commands: Vec<String>,
+) -> io::Result<Input> {
     let mut editor = Editor {
         history,
+        commands,
         ..Editor::default()
     };
     let mut decoder = Decoder::default();

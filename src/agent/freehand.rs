@@ -192,7 +192,7 @@ impl Agent {
                 .estimate
                 .filter(|(i, _)| *i <= self.messages.len())
                 .unwrap_or((0, prefix));
-            base.saturating_add(tokens(&self.messages[start..])) > w
+            base.saturating_add(history_tokens(&self.messages[start..])) > w
         });
         let mut compacted = false;
         loop {
@@ -236,4 +236,18 @@ impl Agent {
 }
 fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
     serde_json::to_vec(value).unwrap().len().div_ceil(4) as u64
+}
+
+/// Serialized size of the history, counting each image as a fixed token cost.
+fn history_tokens(messages: &[Message]) -> u64 {
+    let mut images = 0;
+    let mut bytes = 0;
+    for block in messages.iter().flat_map(|m| &m.content) {
+        if let Block::Image { data, .. } = block {
+            images += 1;
+            bytes += data.len() as u64;
+        }
+    }
+    let total = serde_json::to_vec(messages).unwrap().len() as u64;
+    (total - bytes).div_ceil(4) + images * crate::message::IMAGE_TOKENS
 }

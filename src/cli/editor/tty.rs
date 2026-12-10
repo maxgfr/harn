@@ -3,14 +3,44 @@ use crate::cli::Signals;
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
-    sys::termios::{SetArg::TCSANOW, Termios, cfmakeraw, tcgetattr, tcsetattr},
+    sys::termios::{
+        LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr,
+        tcsetattr,
+    },
 };
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
     os::fd::{AsFd, AsRawFd},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// Line settings to restore while a running turn watches the keyboard.
+static WATCHING: Mutex<Option<Termios>> = Mutex::new(None);
+
+fn ready(fd: &impl AsFd, millis: u16) -> bool {
+    let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+    matches!(poll(&mut fds, millis), Ok(n) if n > 0)
+}
+
+/// Give the terminal back to line input, for an approval prompt during a turn.
+pub(in crate::cli) fn line_mode<T>(f: impl FnOnce() -> T) -> T {
+    let watching = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(saved) = watching.as_ref() else {
+        drop(watching);
+        return f();
+    };
+    let keys = tcgetattr(io::stdin());
+    let _ = tcsetattr(io::stdin(), TCSANOW, saved);
+    let result = f();
+    if let Ok(keys) = keys {
+        let _ = tcsetattr(io::stdin(), TCSANOW, &keys);
+    }
+    result
+}
 
 pub(in crate::cli) fn terminal_width(fd: &impl AsFd) -> usize {
     let mut size = nix::libc::winsize {
@@ -52,7 +82,57 @@ impl Tty {
         })
     }
 
-    pub(in crate::cli) fn prompt(&mut self, history: Vec<String>) -> io::Result<Input> {
+    /// Run a turn where a lone Esc cancels it; other keys wait for the next prompt.
+    pub(in crate::cli) fn watch<T>(&mut self, turn: impl FnOnce() -> T) -> T {
+        let stdin = io::stdin();
+        let Ok(saved) = tcgetattr(&stdin) else {
+            return turn();
+        };
+        let mut keys = saved.clone();
+        keys.local_flags
+            .remove(LocalFlags::ICANON | LocalFlags::ECHO);
+        keys.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+        keys.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+        if tcsetattr(&stdin, TCSANOW, &keys).is_err() {
+            return turn();
+        }
+        *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved.clone());
+        let (stop, cancel) = (AtomicBool::new(false), &self.signals.cancel);
+        let (result, typed) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut typed = Vec::new();
+                let mut buf = [0; 1024];
+                while !stop.load(Ordering::Acquire) {
+                    let _held = WATCHING.lock().unwrap_or_else(|e| e.into_inner());
+                    if !ready(&stdin, 50) {
+                        continue;
+                    }
+                    match nix::unistd::read(&stdin, &mut buf) {
+                        Ok(0) | Err(Errno::EAGAIN | Errno::EBADF | Errno::EIO) => break,
+                        Ok(1) if buf[0] == 27 && !ready(&stdin, 30) => {
+                            cancel.store(true, Ordering::SeqCst)
+                        }
+                        Ok(n) => typed.extend_from_slice(&buf[..n]),
+                        Err(_) => {}
+                    }
+                }
+                typed
+            });
+            let result = turn();
+            stop.store(true, Ordering::Release);
+            (result, reader.join().unwrap_or_default())
+        });
+        *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        while tcsetattr(&stdin, TCSANOW, &saved) == Err(Errno::EINTR) {}
+        self.pending.extend(typed);
+        result
+    }
+
+    pub(in crate::cli) fn prompt(
+        &mut self,
+        history: Vec<String>,
+        commands: Vec<String>,
+    ) -> io::Result<Input> {
         let stdin = io::stdin();
         let saved = tcgetattr(&stdin)?;
         let mut raw = saved.clone();
@@ -60,7 +140,7 @@ impl Tty {
         tcsetattr(&stdin, TCSANOW, &raw)?;
         let mut term = Raw { tty: self, saved };
         term.write("\x1b[?2004h")?;
-        edit(&mut term, history)
+        edit(&mut term, history, commands)
     }
 }
 
