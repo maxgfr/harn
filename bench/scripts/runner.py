@@ -13,7 +13,7 @@ import time
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIGS = ("harn-sol", "harn-claude", "harn-local", "codex-sol", "claude-sonnet")
+CONFIGS = ("harn-sol", "harn-sol-freehand", "harn-claude", "harn-local", "codex-sol", "claude-sonnet")
 TASKS = (
     "py-bugfix", "py-feature", "js-refactor", "rust-fix", "repo-qa", "multi-step",
     "misdirected-bug", "config-precedence", "thread-race", "rust-trait-feature", "big-file-edit",
@@ -38,11 +38,13 @@ def command(config, work, prompt):
     if config.startswith("harn-"):
         model = {
             "harn-sol": "chatgpt/gpt-6.2-sol",
+            "harn-sol-freehand": "chatgpt/gpt-6.2-sol",
             "harn-claude": "claude-code/sonnet",
             "harn-local": "ollama/hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M",
         }[config]
         flags = {"harn-claude": ["--claude-permission-mode", "bypassPermissions"],
-                 "harn-sol": ["--reasoning", "high"]}.get(config, [])
+                 "harn-sol": ["--reasoning", "high", "--mode", "tools"],
+                 "harn-sol-freehand": ["--reasoning", "high", "--freehand"]}.get(config, [])
         return [os.environ.get("BENCH_HARN", str(ROOT.parent / "target/release/harn")), "-m", model, *flags, "--json", "--no-session", prompt]
     if config == "codex-sol":
         return ["codex", "exec", "-m", "gpt-6.2-sol", "--json",

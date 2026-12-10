@@ -30,7 +30,7 @@ IFS=, read -r -a config_list <<< "$configs"
 IFS=, read -r -a task_list <<< "$tasks"
 # Validate everything before consuming any subscriptions.
 for config in "${config_list[@]}"; do
-  case "$config" in harn-sol|harn-claude|harn-local|codex-sol|claude-sonnet) ;; *) echo "Unknown config: $config" >&2; exit 2;; esac
+  case "$config" in harn-sol|harn-sol-freehand|harn-claude|harn-local|codex-sol|claude-sonnet) ;; *) echo "Unknown config: $config" >&2; exit 2;; esac
 done
 for task in "${task_list[@]}"; do
   case "$task" in

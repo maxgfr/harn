@@ -50,8 +50,8 @@ but excluded from the default benchmark batch. Select them explicitly with
 | rust-trait-feature | Add generic shape aggregation and exact Display formatting |
 | big-file-edit | Make a precise change and export in a 3,006-line JavaScript catalog |
 
-Configs: `harn-sol`, `harn-claude`, `harn-local`, `codex-sol`,
-`claude-sonnet`. See `scripts/runner.py` for the exact command arguments.
+Configs: `harn-sol` (four-tool mode), `harn-sol-freehand`, `harn-claude`, `harn-local`,
+`codex-sol`, `claude-sonnet`. See `scripts/runner.py` for the exact command arguments.
 Claude resolves to an actual executable on PATH, not a shell alias.
 
 ### Reproducibility and outputs

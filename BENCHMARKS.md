@@ -1,6 +1,24 @@
 # harn benchmarks
 
-On December 9, 2026, harn and Codex CLI each passed 30/30 scored runs with `gpt-6.2-sol` at high reasoning effort. harn sent 589,769 input tokens. Codex sent 2,542,821 and received more cache hits. Sonnet passed the same checks both through harn and through Claude Code directly. [Main run records](bench/results-v3.jsonl)
+On December 10, 2026, harn's freehand mode, harn's four-tool mode and Codex CLI each passed 30/30 scored runs with `gpt-6.2-sol` at high reasoning effort. Freehand sent 268,049 input tokens, the four-tool mode 459,568 and Codex 2,899,751. Freehand also had the lowest median wall time and the fewest tool calls. harn 2.0 makes freehand the default. [Mode comparison](#freehand-four-tools-and-codex) · [Run records](bench/results-v4.jsonl)
+
+The December 9 run below compares the four-tool mode with Codex and with Sonnet through harn and through Claude Code directly. [Main run records](bench/results-v3.jsonl)
+
+## Freehand, four tools and Codex
+
+The December 10 run repeated the 11 fixtures three times for three configurations, using the method described below. All three ran concurrently on the same Apple Silicon Mac with `gpt-6.2-sol` and high reasoning effort. The harn rows used the same 1.2.0 build: `harn-sol-freehand` added `--freehand`, and `harn-sol` used the four-tool mode, which was then the default (`--mode tools` in harn 2.0).
+
+| Config | Passes | Median wall | Total input | Uncached | Cache reads | Weighted input | Output | Tool calls |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| harn-sol-freehand | 30/30 | 24.9 s | 268,049 | 186,897 | 81,152 | 195,012 | 32,945 | 99 |
+| harn-sol (four tools) | 30/30 | 36.2 s | 459,568 | 245,808 | 213,760 | 267,184 | 32,998 | 204 |
+| codex-sol | 30/30 | 31.7 s | 2,899,751 | 215,847 | 2,683,904 | 484,237 | 32,346 | 144 |
+
+Totals cover the ten scored tasks, three attempts each. `repo-qa` stayed ambiguous and failed 0/3 for every configuration. Weighted input counts each uncached token as one unit and each cache read as 0.1. On that weighting freehand used 27% less input than the four-tool mode and 60% less than Codex. Output was nearly identical across the three. Per-task medians: freehand 7,621 input tokens, 4 turns and 3 tool calls; four tools 16,271, 6.5 and 7; Codex 94,185 input tokens and 5 calls in one top-level turn.
+
+Every task passed 3/3 in all three configurations except `repo-qa`. Three attempts per task is a small sample. Timings share the machine and the service with the other configurations. ChatGPT plan usage is reported as tokens; any dollar figure would be an API-equivalent estimate, not a bill. [Runner](bench/scripts/runner.py) · [Per-run results](bench/results-v4.jsonl)
+
+## The December 9 run
 
 We measured three things separately. Launching a CLI measures its local footprint. A one-line prompt measures how much input reaches the model before it does any work. Repository tasks measure whether the work passes a checker and how much time and model usage it takes to get there.
 
@@ -16,7 +34,7 @@ We measured three things separately. Launching a CLI measures its local footprin
 
 Measurements used an Apple Silicon Mac running macOS. Installed size counts apparent file bytes after resolving symlinks. It includes Codex's companion executables and Pi's local npm dependency tree. Shared runtimes, model weights and caches are outside the measurement.
 
-Each launch ran `--version` in a new process with a warm filesystem. After three warmups, the script timed 20 launches with macOS `/usr/bin/time -l`. P90 uses nearest rank. Peak RSS is the largest maximum resident set size in those samples. It describes startup memory only. harn's row is a fresh measurement of the current release-mode binary (4,250,512 bytes). The other rows retain their original samples. The development build is identified as 1.0.0-pre in the experiment. Its CLI prints the crate's placeholder version, `harn 0.0.0`. [Raw footprint samples](bench/footprint.json) · [Measurement script](bench/scripts/footprint.py)
+Each launch ran `--version` in a new process with a warm filesystem. After three warmups, the script timed 20 launches with macOS `/usr/bin/time -l`. P90 uses nearest rank. Peak RSS is the largest maximum resident set size in those samples. It describes startup memory only. harn's row measured a December 9 development build (4,250,512 bytes). The released v1.2.0 macOS arm64 binary is 4,548,832 bytes (4.34 MiB). The other rows retain their original samples. The development build is identified as 1.0.0-pre in the experiment. Its CLI prints the crate's placeholder version, `harn 0.0.0`. [Raw footprint samples](bench/footprint.json) · [Measurement script](bench/scripts/footprint.py)
 
 ## Method
 
