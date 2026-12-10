@@ -1,3 +1,14 @@
+# [2.0.0](https://github.com/maxgfr/harn/compare/v1.2.0...v2.0.0) (2026-12-10)
+
+
+* feat!: make freehand the default mode and restore the recorded mode on resume ([2a5ff6e](https://github.com/maxgfr/harn/commit/2a5ff6e526f6d0dc9f2e09ca34518b950f9214fe))
+
+
+### BREAKING CHANGES
+
+* harn now starts in freehand mode with only the bash tool.
+Use --mode tools, HARN_MODE=tools or "mode": "tools" for the 1.x behavior.
+
 # [1.2.0](https://github.com/maxgfr/harn/compare/v1.1.0...v1.2.0) (2026-12-10)
 
 
