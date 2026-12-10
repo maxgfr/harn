@@ -447,22 +447,42 @@ fn build(
             ),
             "ollama" => ("openai-chat", ollama::DEFAULT_BASE.into(), None),
             "lmstudio" => ("openai-chat", "http://localhost:1234/v1".into(), None),
-            _ => return Err(ProviderError::new("unknown model provider")),
+            name => match crate::config::PRESETS.iter().find(|p| p.0 == name) {
+                Some((_, base, key)) => ("anthropic", base.to_string(), Some(*key)),
+                None => return Err(ProviderError::new("unknown model provider")),
+            },
         }
     };
+    // The environment wins over a key saved with `harn key set`.
     let key = key_env
         .map(|name| {
             env::var(name)
                 .ok()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ProviderError::new(format!("missing environment variable {name}")))
+                .or_else(|| {
+                    crate::config::stored_keys()
+                        .ok()?
+                        .remove(&model.provider)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    ProviderError::new(format!(
+                        "missing environment variable {name} (or run harn key set {})",
+                        model.provider
+                    ))
+                })
         })
-        .transpose()?;
+        .transpose()?
+        .or_else(|| {
+            // Custom endpoints without api_key_env can still use a saved key.
+            crate::config::stored_keys().ok()?.remove(&model.provider)
+        });
     match api {
         "anthropic" => {
             let mut provider =
                 anthropic::Anthropic::new(model.clone(), base, key.unwrap_or_default());
             provider.cache_ttl = config.anthropic.cache_ttl;
+            provider.bearer = model.provider != "anthropic";
             Ok(Box::new(provider))
         }
         "openai-responses" => Ok(Box::new(openai_responses::OpenAiResponses::new(

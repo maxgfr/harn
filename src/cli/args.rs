@@ -7,6 +7,7 @@ pub const HELP: &str = "Usage: harn [OPTIONS] [PROMPT...]
 Models:
   anthropic/MODEL, openai/MODEL, openrouter/MODEL
   chatgpt/MODEL (sign in), claude-code/MODEL (official CLI)
+  zai/MODEL, deepseek/MODEL, kimi/MODEL, qwen/MODEL, minimax/MODEL (Anthropic-compatible)
   ollama/MODEL, lmstudio/MODEL, configured providers and aliases
 
 Options:
@@ -55,6 +56,8 @@ Commands:
   config                      Show ~/.harn/config.json and the default model in use
   config set KEY VALUE        Save a setting (dotted keys; JSON values), e.g. default_model chatgpt/gpt-6.2-sol
   config unset KEY            Remove a setting
+  key set PROVIDER            Save an API key from a hidden prompt or stdin (e.g. key set zai)
+  key list | key rm PROVIDER  Show where each key comes from (never the key) or remove one
   login chatgpt [--account EMAIL] [--new-account] [--no-browser]
   logout chatgpt [--account EMAIL]
   models chatgpt [--account EMAIL]

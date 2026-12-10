@@ -3,6 +3,7 @@ mod doctor;
 mod editor;
 mod history;
 mod hooks;
+mod keys;
 mod output;
 mod repl;
 mod sessions;
@@ -62,7 +63,7 @@ fn make_backend(model: &ModelRef, config: &Config, opts: &Options) -> Result<Bac
     } else {
         let setup_error = |message: &str| {
             format!(
-                "{message}\nGet started with an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY), harn login chatgpt, or -m claude-code/sonnet (signed-in Claude CLI)."
+                "{message}\nGet started with an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY, or harn key set PROVIDER), harn login chatgpt, or -m claude-code/sonnet (signed-in Claude CLI)."
             )
         };
         if model.provider == "chatgpt" {
@@ -593,6 +594,14 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let config = Config::load()?;
+    if command == Some("key") {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        let custom: Vec<String> = config.providers.keys().cloned().collect();
+        keys::command(&opts.prompt[1..], &custom)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == Some("usage") {
         opts.usage
             .run(&config, &opts.cwd, &opts.prompt[1..], opts.json)?;

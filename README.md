@@ -299,11 +299,24 @@ harn discovers regular UTF-8 Markdown files in user and trusted project command 
 | `chatgpt` | Sign in with ChatGPT | Uses your ChatGPT plan. |
 | `claude-code` | Official Claude CLI login | Delegated execution. |
 | `openrouter` | `OPENROUTER_API_KEY` | Chat Completions API. |
+| `zai` | `ZAI_API_KEY` | Z.AI GLM models, Anthropic-compatible API. |
+| `deepseek` | `DEEPSEEK_API_KEY` | DeepSeek, Anthropic-compatible API. |
+| `kimi` | `MOONSHOT_API_KEY` | Moonshot Kimi, Anthropic-compatible API. |
+| `qwen` | `DASHSCOPE_API_KEY` | Alibaba Qwen (international DashScope), Anthropic-compatible API. |
+| `minimax` | `MINIMAX_API_KEY` | MiniMax, Anthropic-compatible API. |
 | `ollama` | None | Local Chat Completions, port 11434. |
 | `lmstudio` | None | Local Chat Completions, port 1234. |
-| Custom | Optional API key environment variable | Any configured compatible endpoint. |
+| Custom | Optional API key environment variable or saved key | Any configured compatible endpoint. |
 
 Select a model with `-m provider/model`. Override the built-in default (`anthropic/claude-sonnet-5-5`) with `HARN_MODEL` or a config default. The command line wins over both.
+
+Instead of exporting a variable, save a key once. `harn key set zai` reads it from a hidden prompt, or from stdin when piped, so it never appears on a command line. Keys live in `$HARN_HOME/keys.json` with mode 0600, and the environment variable wins when both are set. `harn key list` shows where each key comes from without printing it, and `harn key rm zai` removes it. A custom provider can use a saved key under its own name. Third-party Anthropic-compatible endpoints also receive the key as a bearer token.
+
+```sh
+harn key set zai                  # paste the key at the hidden prompt
+harn -m zai/glm-5.3 "Explain this project"
+harn config set default_model zai/glm-5.3
+```
 
 Example model selections:
 
@@ -314,6 +327,8 @@ harn -m anthropic/claude-sonnet-5-5
 harn -m anthropic/claude-opus-5-5
 harn -m openrouter/anthropic/claude-sonnet-5.5
 harn -m claude-code/sonnet
+harn -m zai/glm-5.3
+harn -m deepseek/deepseek-chat
 harn -m ollama/qwen3
 ```
 

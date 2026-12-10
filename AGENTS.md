@@ -10,7 +10,7 @@ Modules:
 - `src/provider/{sse,anthropic,openai_responses,openai_chat}.rs` handle streaming events and model provider protocols.
 - `src/backend/claude_code.rs` delegates Claude subscription requests to the official CLI.
 - `src/auth.rs` and `src/auth/{login,transport}.rs` handle ChatGPT sign-in, credential storage and HTTP authentication. `src/auth/oidc.rs` verifies ID tokens.
-- `src/config.rs` resolves the home directory, model aliases and provider configuration, and validates `harn config set` edits. `src/cli/doctor.rs` also picks the first usable route when no model is configured.
+- `src/config.rs` resolves the home directory, model aliases and provider configuration, validates `harn config set` edits, lists the Anthropic-compatible presets and stores keys saved with `harn key set` (`src/cli/keys.rs`). `src/cli/doctor.rs` also picks the first usable route when no model is configured.
 - `src/tools/{bash,read,write,edit}.rs` implement the tools. Freehand exposes only bash.
 - `src/sandbox.rs` and `src/sandbox/` own opt-in native tool confinement. Keep policy enforcement in child processes. Linux uses Landlock plus Bubblewrap read-only mounts and seccomp for offline commands. macOS uses the system Seatbelt launcher.
 - `src/provider/ollama.rs` checks loaded model context through the Ollama metadata API.

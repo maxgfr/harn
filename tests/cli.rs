@@ -405,3 +405,109 @@ fn skills_from_codex_home_and_project_claude_directory() {
         "{listing}"
     );
 }
+
+/// Serve one Anthropic-style reply and return the request head.
+fn anthropic_once() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut length) = (String::new(), 0);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        reader
+            .by_ref()
+            .take(length)
+            .read_to_end(&mut vec![])
+            .unwrap();
+        let events = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        head.to_ascii_lowercase()
+    });
+    (url, handle)
+}
+
+#[test]
+fn saved_keys_authenticate_compatible_endpoints_and_env_wins() {
+    use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let save = |provider: &str, key: &str| {
+        let mut child = isolated(&home)
+            .args(["key", "set", provider])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(key.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    save("proxy", "saved-secret\n");
+    let list = isolated(&home).args(["key", "list"]).output().unwrap();
+    let list = String::from_utf8_lossy(&list.stdout);
+    assert!(list.contains("proxy") && list.contains("saved") && !list.contains("saved-secret"));
+    let ask = |env: &[(&str, &str)]| {
+        let (url, server) = anthropic_once();
+        std::fs::write(
+            home.join(".harn/config.json"),
+            format!(r#"{{"providers":{{"proxy":{{"api":"anthropic","base_url":"{url}","api_key_env":"PROXY_API_KEY"}}}}}}"#),
+        )
+        .unwrap();
+        let out = isolated(&home)
+            .envs(env.iter().copied())
+            .args(["-q", "--no-session", "-m", "proxy/test", "ping"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "pong",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        server.join().unwrap()
+    };
+    let head = ask(&[]);
+    assert!(
+        head.contains("x-api-key: saved-secret")
+            && head.contains("authorization: bearer saved-secret"),
+        "{head}"
+    );
+    let head = ask(&[("PROXY_API_KEY", "env-secret")]);
+    assert!(
+        head.contains("x-api-key: env-secret") && !head.contains("saved-secret"),
+        "{head}"
+    );
+    let rm = isolated(&home)
+        .args(["key", "rm", "proxy"])
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+    let out = isolated(&home)
+        .args(["-q", "--no-session", "-m", "zai/glm", "ping"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("harn key set zai"));
+}

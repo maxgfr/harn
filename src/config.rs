@@ -227,6 +227,63 @@ impl Config {
     }
 }
 
+/// Built-in Anthropic-compatible providers: name, base URL and key variable.
+pub const PRESETS: &[(&str, &str, &str)] = &[
+    ("zai", "https://api.z.ai/api/anthropic", "ZAI_API_KEY"),
+    (
+        "deepseek",
+        "https://api.deepseek.com/anthropic",
+        "DEEPSEEK_API_KEY",
+    ),
+    (
+        "kimi",
+        "https://api.moonshot.ai/anthropic",
+        "MOONSHOT_API_KEY",
+    ),
+    (
+        "qwen",
+        "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+        "DASHSCOPE_API_KEY",
+    ),
+    (
+        "minimax",
+        "https://api.minimax.io/anthropic",
+        "MINIMAX_API_KEY",
+    ),
+];
+
+/// API keys saved with `harn key set`, by provider name, from `keys.json` (mode 0600).
+pub fn stored_keys() -> io::Result<BTreeMap<String, String>> {
+    match crate::hooks::read_config(&harn_home()?.join("keys.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Save (or with `None` remove) the API key of a provider.
+pub fn store_key(provider: &str, key: Option<&str>) -> io::Result<PathBuf> {
+    if provider.is_empty()
+        || !provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::other("invalid provider name"));
+    }
+    let mut keys = stored_keys()?;
+    match key {
+        Some(key) => keys.insert(provider.into(), key.into()),
+        None => keys.remove(provider),
+    };
+    let home = harn_home()?;
+    private_dir(&home)?;
+    let path = home.join("keys.json");
+    atomic_write(&path, |w| {
+        serde_json::to_writer_pretty(w, &keys).map_err(io::Error::other)
+    })?;
+    Ok(path)
+}
+
 pub fn validate_reasoning(level: &str) -> Result<(), crate::provider::ProviderError> {
     match level {
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(()),

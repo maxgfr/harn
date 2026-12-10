@@ -14,7 +14,7 @@ harn -q --no-session "Fix the failing test in tests/parser.rs and run cargo test
 ```
 
 - `-q` prints only the final answer. Use `--json` instead for JSONL events ending in a `result` record with `is_error`, cost and session ID.
-- `-m MODEL` picks the route: `chatgpt/gpt-6.2-sol` (ChatGPT plan), `claude-code/sonnet` (Claude plan), `anthropic/…`, `openai/…`, `openrouter/…` (API keys), `ollama/NAME` (local).
+- `-m MODEL` picks the route: `chatgpt/gpt-6.2-sol` (ChatGPT plan), `claude-code/sonnet` (Claude plan), `anthropic/…`, `openai/…`, `openrouter/…`, `zai/glm-5.3`, `deepseek/…`, `kimi/…`, `qwen/…`, `minimax/…` (API keys or `harn key set`), `ollama/NAME` (local).
 - `--cwd DIR` runs in another directory. `--max-cost USD` and `--max-turns N` bound the run.
 - `--sandbox` confines writes to the workspace; add `--no-network` to block shell networking.
 - Drop `--no-session` and use `harn -c -q "…"` to continue the same conversation later.

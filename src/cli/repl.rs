@@ -104,7 +104,7 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         "/reasoning" => eprintln!("Reasoning: {}", app.reasoning.as_deref().unwrap_or("unset")),
         "/models" => {
             eprintln!(
-                "Providers: anthropic, openai, openrouter, chatgpt, claude-code, ollama, lmstudio"
+                "Providers: anthropic, openai, openrouter, chatgpt, claude-code, zai, deepseek, kimi, qwen, minimax, ollama, lmstudio"
             );
             for name in app.config.providers.keys() {
                 eprintln!("{}", harn::terminal::stderr(name));

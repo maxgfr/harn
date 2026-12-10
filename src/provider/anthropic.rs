@@ -16,6 +16,8 @@ pub struct Anthropic {
     api_key: String,
     automatic_cache: bool,
     pub cache_ttl: crate::config::CacheTtl,
+    /// Also send the key as a bearer token, as compatible third-party endpoints expect.
+    pub bearer: bool,
 }
 
 fn adaptive(model: &str) -> bool {
@@ -64,6 +66,7 @@ impl Anthropic {
             api_key: api_key.into(),
             automatic_cache: false,
             cache_ttl: Default::default(),
+            bearer: false,
         }
     }
 
@@ -239,15 +242,15 @@ impl Provider for Anthropic {
             } else {
                 format!("{base}/v1/messages")
             };
-            let body = http_post(
-                agent,
-                &url,
-                &[
-                    ("x-api-key", &self.api_key),
-                    ("anthropic-version", "2023-06-01"),
-                ],
-                &self.payload(req).to_string(),
-            )?;
+            let bearer = format!("Bearer {}", self.api_key);
+            let mut headers = vec![
+                ("x-api-key", self.api_key.as_str()),
+                ("anthropic-version", "2023-06-01"),
+            ];
+            if self.bearer {
+                headers.push(("authorization", &bearer));
+            }
+            let body = http_post(agent, &url, &headers, &self.payload(req).to_string())?;
             let mut sse = Sse::new(BufReader::new(body.into_reader()));
             message.replay = Some(Replay {
                 api: "anthropic".into(),
