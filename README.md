@@ -646,7 +646,7 @@ With the repository checked out, build this example with `cargo build --examples
 
 **Can Claude Code or Codex use harn?** Yes. They call `harn -q` through their shell tool, and the bundled skill tells them when. harn also reuses their skills, hooks, commands and project instructions. [Use from Claude Code or Codex](#use-from-claude-code-or-codex)
 
-**Can I run it in GitHub Actions?** Use [`maxgfr/harness-action@v2`](https://github.com/maxgfr/harness-action) with `harness: harn` and a native API route. The adapter returns the final reply and supports loops with `loop_until`.
+**Can I run it in GitHub Actions?** Yes. Install it in a step with `cargo install harn --locked` or a release binary, pass the provider key from a secret, and run `harn -q` or `harn --json` like any other CLI.
 
 [Read the full website FAQ](https://maxgfr.github.io/harn/#faq).
 
