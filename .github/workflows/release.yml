@@ -47,7 +47,9 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name=="harn") | .version')
           test "$RELEASE_TAG" = "v$version"
           if [[ "$(cat .github/release/registry-policy 2>/dev/null || true)" != binary-only ]]; then
-            curl -fsS --retry 5 --retry-all-errors "https://crates.io/api/v1/crates/harn/$version" |
+            # crates.io refuses API requests without an identifying user agent.
+            curl -fsS --retry 5 --retry-all-errors -A "harn-release (github.com/maxgfr/harn)" \
+              "https://crates.io/api/v1/crates/harn/$version" |
               jq -e --arg v "$version" '.version.crate=="harn" and .version.num==$v'
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
