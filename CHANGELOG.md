@@ -1,3 +1,10 @@
+# [2.5.0](https://github.com/maxgfr/harn/compare/v2.4.0...v2.5.0) (2026-12-11)
+
+
+### Features
+
+* clear display and /clear, budget-aware freehand notes, helpers and mid-turn steering ([56aa094](https://github.com/maxgfr/harn/commit/56aa0949bc10330f5f7dd5d982e8cacbb21ed667))
+
 # [2.4.0](https://github.com/maxgfr/harn/compare/v2.3.0...v2.4.0) (2026-12-11)
 
 
