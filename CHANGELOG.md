@@ -1,3 +1,10 @@
+# [2.4.0](https://github.com/maxgfr/harn/compare/v2.3.0...v2.4.0) (2026-12-11)
+
+
+### Features
+
+* render tables, links and code blocks cleanly, add a model picker, status lines and ask mode ([ad13e4c](https://github.com/maxgfr/harn/commit/ad13e4c9aeb824ce852d4652d040cd18a5c9cc3e))
+
 # [2.3.0](https://github.com/maxgfr/harn/compare/v2.2.0...v2.3.0) (2026-12-10)
 
 
