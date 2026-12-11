@@ -344,6 +344,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
                 && !ctx.credential_vars.iter().any(|v| name.eq(v.as_str()))
         }));
     }
+    cmd.envs(ctx.extra_env.iter().map(|(name, value)| (name, value)));
     if ctx.cancel.load(Ordering::Relaxed) {
         return Ok(ToolOutput::error("command cancelled"));
     }

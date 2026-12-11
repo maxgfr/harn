@@ -3,7 +3,10 @@
 //! JSON output stay byte-identical.
 use std::{
     io::{self, IsTerminal, Write},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -45,12 +48,26 @@ pub(super) fn preview(output: &str, is_error: bool, width: usize) -> String {
     format!("  {color}⎿ {shown}{RESET}")
 }
 
+/// One red line for a failed tool call in the clear display.
+pub(super) fn failure(name: &str, label: &str, output: &str, width: usize) -> String {
+    let first = output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("failed");
+    let line = format!("✗ {name}: {label} — {}", first.replace('\t', " "));
+    let shown: String = line.chars().take(width.saturating_sub(1).max(20)).collect();
+    format!("{RED}{shown}{RESET}")
+}
+
 #[derive(Default)]
 struct SpinState {
     active: bool,
     shown: bool,
     stop: bool,
     label: String,
+    // Text typed during the turn, shown until it is sent to the model.
+    typing: Option<String>,
 }
 
 type Shared = Arc<(Mutex<SpinState>, Condvar)>;
@@ -63,10 +80,24 @@ pub(super) struct Spinner {
 
 // The running spinner, so prompts outside the event stream can hide it.
 static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
+// Set while the REPL watches the keyboard: typed lines steer the running turn.
+static STEERING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn steering(on: bool) {
+    STEERING.store(on, Ordering::Relaxed);
+}
 
 pub(super) fn pause_current() {
     if let Some(state) = CURRENT.lock().unwrap().as_ref() {
         pause(state);
+    }
+}
+
+/// Replace the spinner's hint with steering feedback; `None` restores it.
+pub(super) fn set_typing(text: Option<String>) {
+    if let Some(state) = CURRENT.lock().unwrap().as_ref() {
+        state.0.lock().unwrap().typing = text;
+        state.1.notify_all();
     }
 }
 
@@ -103,12 +134,18 @@ impl Spinner {
                 if state.active {
                     let secs = started.elapsed().as_secs();
                     let frame = FRAMES[tick % FRAMES.len()];
+                    let tail = match &state.typing {
+                        Some(text) if !text.is_empty() => text.clone(),
+                        _ if STEERING.load(Ordering::Relaxed) => {
+                            "esc to interrupt · type to steer".into()
+                        }
+                        _ => "ctrl-c to interrupt".into(),
+                    };
+                    let line = format!("{frame} {}… {secs}s · {tail}", state.label);
+                    let width = super::editor::terminal_width(&io::stderr());
+                    let line: String = line.chars().take(width.saturating_sub(1)).collect();
                     let mut err = io::stderr().lock();
-                    let _ = write!(
-                        err,
-                        "\r\x1b[2K{DIM}{frame} {}… {secs}s · ctrl-c to interrupt{RESET}",
-                        state.label
-                    );
+                    let _ = write!(err, "\r\x1b[2K{DIM}{line}{RESET}");
                     let _ = err.flush();
                     state.shown = true;
                 }
@@ -159,5 +196,17 @@ mod tests {
             "  \x1b[2m⎿ a (+2 lines)\x1b[0m"
         );
         assert_eq!(preview("", true, 80), "  \x1b[31m⎿ (no output)\x1b[0m");
+    }
+
+    #[test]
+    fn failures_name_the_action_and_first_error_line() {
+        assert_eq!(
+            failure("bash", "Run tests", "\n\terror: no such file\nmore", 80),
+            "\x1b[31m✗ bash: Run tests — error: no such file\x1b[0m"
+        );
+        assert_eq!(
+            failure("bash", "x", &"y".repeat(100), 30).chars().count(),
+            "\x1b[31m".len() + 29 + "\x1b[0m".len()
+        );
     }
 }

@@ -126,7 +126,7 @@ fn legacy_slug(cwd: &Path) -> String {
         .collect()
 }
 
-fn slug(cwd: &Path) -> String {
+pub(crate) fn slug(cwd: &Path) -> String {
     use sha2::{Digest, Sha256};
     let prefix: String = legacy_slug(cwd).chars().take(64).collect();
     let digest = Sha256::digest(cwd.as_os_str().as_encoded_bytes());

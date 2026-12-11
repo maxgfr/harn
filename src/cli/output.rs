@@ -69,6 +69,14 @@ pub struct TurnOutput {
     // Present only when both streams are terminals and styling is allowed.
     markdown: Option<Markdown>,
     spinner: Option<ui::Spinner>,
+    // Styled terminals only: show every tool call and meter line (verbose)
+    // or only failures and a closing summary (clear).
+    verbose: bool,
+    // The running tool's name and label, the number of calls and the start.
+    tool: (String, String),
+    calls: usize,
+    bash_only: bool,
+    started: std::time::Instant,
 }
 
 impl TurnOutput {
@@ -90,8 +98,19 @@ impl TurnOutput {
             write_error: None,
             markdown: None,
             spinner: None,
+            verbose: true,
+            tool: Default::default(),
+            calls: 0,
+            bash_only: true,
+            started: std::time::Instant::now(),
         }
         .styled(!json && !quiet && ui::rich())
+    }
+
+    /// Clear display: hide successful tool calls and per-turn meters.
+    pub fn clear(mut self, clear: bool) -> Self {
+        self.verbose = !clear;
+        self
     }
 
     fn styled(mut self, rich: bool) -> Self {
@@ -217,12 +236,30 @@ impl TurnOutput {
                         .next()
                         .unwrap_or("");
                         if let Some(spinner) = &self.spinner {
-                            let line = ui::tool_line(
-                                &harn::terminal::stderr(&name),
-                                &harn::terminal::stderr(detail),
-                            );
-                            eprintln!("{line}");
-                            spinner.resume(&format!("Running {name}"));
+                            self.calls += 1;
+                            self.bash_only &= bash;
+                            if self.verbose {
+                                let line = ui::tool_line(
+                                    &harn::terminal::stderr(&name),
+                                    &harn::terminal::stderr(detail),
+                                );
+                                eprintln!("{line}");
+                                spinner.resume(&format!("Running {name}"));
+                            } else {
+                                // Clear display: the spinner names the action.
+                                let label = match detail {
+                                    "" if bash => args["command"]
+                                        .as_str()
+                                        .and_then(|c| c.lines().next())
+                                        .unwrap_or("bash"),
+                                    "" => name.as_str(),
+                                    detail => detail,
+                                };
+                                let label: String = label.chars().take(60).collect();
+                                let label = harn::terminal::stderr(&label);
+                                spinner.resume(&label);
+                                self.tool = (harn::terminal::stderr(&name), label);
+                            }
                         } else {
                             let separator = if bash { ": " } else { " " };
                             self.write_error =
@@ -234,11 +271,19 @@ impl TurnOutput {
                     } if self.spinner.is_some() => {
                         let width = super::editor::terminal_width(&io::stderr());
                         let text = harn::terminal::stderr(&output);
-                        eprintln!("{}", ui::preview(&text, is_error, width));
+                        if self.verbose {
+                            eprintln!("{}", ui::preview(&text, is_error, width));
+                        } else if is_error {
+                            let (name, label) = &self.tool;
+                            eprintln!("{}", ui::failure(name, label, &text, width));
+                        }
                         self.spinner.as_ref().unwrap().resume("Thinking");
                     }
                     AgentEvent::TurnEnd { status: line, .. } => {
-                        self.write_error = status(&line).err();
+                        // Clear display: the status lines under the prompt show usage.
+                        if self.verbose || self.spinner.is_none() {
+                            self.write_error = status(&line).err();
+                        }
                         if let Some(spinner) = &self.spinner {
                             spinner.resume("Thinking");
                         }
@@ -254,10 +299,25 @@ impl TurnOutput {
     }
 
     pub fn finish(mut self, agent: &Agent, error: bool) -> Result<()> {
-        self.spinner = None;
+        let styled = self.spinner.take().is_some();
         self.end_text();
         if let Some(e) = self.write_error {
             return Err(e);
+        }
+        if styled && !self.verbose && self.calls > 0 {
+            let what = match (self.bash_only, self.calls) {
+                (true, 1) => "command",
+                (true, _) => "commands",
+                (false, 1) => "tool call",
+                (false, _) => "tool calls",
+            };
+            let secs = self.started.elapsed().as_secs();
+            let time = if secs >= 60 {
+                format!("{}m{:02}s", secs / 60, secs % 60)
+            } else {
+                format!("{secs}s")
+            };
+            eprintln!("\x1b[2m· {} {what} · {time}\x1b[0m", self.calls);
         }
         let text = self.done_text;
         if self.json {

@@ -68,6 +68,8 @@ pub struct ToolCtx {
     pub filter_env: bool,
     pub sandbox: Option<crate::sandbox::Policy>,
     pub credential_vars: Vec<String>,
+    /// Variables added to every bash command after the environment filter.
+    pub extra_env: Vec<(String, String)>,
     pub(crate) permission_target: Option<PathBuf>,
     pub(crate) screen_output: bool,
     counter: AtomicU64,
@@ -86,6 +88,7 @@ impl ToolCtx {
             filter_env: true,
             sandbox: None,
             credential_vars: vec![],
+            extra_env: vec![],
             screen_output: false,
             permission_target: None,
             counter: AtomicU64::new(0),

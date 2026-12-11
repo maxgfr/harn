@@ -239,6 +239,56 @@ pub fn expand_skill(cwd: &Path, text: &str) -> Option<String> {
     Some(instruction)
 }
 
+/// Largest project-notes file loaded into the freehand prompt, in bytes.
+pub const NOTES_LIMIT: u64 = 8 * 1024;
+
+/// Where the model keeps notes for the project that contains `cwd` (the Git
+/// root, else `cwd`). They live under harn's home, never in the repository, so
+/// a checkout cannot plant them.
+pub fn notes_path(cwd: &Path) -> std::io::Result<PathBuf> {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let root = command(&cwd, "git", &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or(cwd);
+    let name = format!("{}.md", crate::session::slug(&root));
+    Ok(harn_home()?.join("notes").join(name))
+}
+
+/// The project notes as a prompt block, or nothing when the file is missing or
+/// empty. Notes past `NOTES_LIMIT` bytes are cut with a note to shorten them.
+pub fn notes_block(path: &Path) -> String {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return String::new();
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.take(NOTES_LIMIT + 1).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let truncated = bytes.len() as u64 > NOTES_LIMIT;
+    bytes.truncate(NOTES_LIMIT as usize);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        // Drop a character split by the cut.
+        text = text.trim_end_matches('\u{fffd}').to_owned();
+        text.push_str("\n[harn] truncated at 8 KiB; shorten this file.");
+    }
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n<project-notes path=\"{}\">\n{}\n</project-notes>",
+        path.display(),
+        text.trim_end()
+    )
+}
+
 pub fn system_prompt(cwd: &Path) -> String {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
     let root = command(&cwd, "git", &["rev-parse", "--show-toplevel"]).map(PathBuf::from);

@@ -16,6 +16,8 @@ pub(super) struct Freehand {
     pub(super) estimate: Option<(usize, u64)>,
     started: Instant,
     pub(super) status: Option<u64>,
+    // The turn of the current prompt that produced `status`.
+    pub(super) turn: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,6 +75,7 @@ impl Freehand {
             estimate: None,
             started: Instant::now(),
             status: None,
+            turn: 0,
         })
     }
 
@@ -164,16 +167,33 @@ impl Agent {
             for turn in &self.meter.turns {
                 total += turn.usage.unwrap_or_default();
             }
-            let window = self.meter.prices.window(&self.model);
-            let window = window.map_or(String::new(), |n| format!(" / {n}"));
-            let cost = self.meter.session_cost();
-            let cost = cost.map_or(String::new(), |n| format!(" | ≈${n:.4}"));
+            let window = self.meter.prices.window(&self.model).filter(|n| *n > 0);
+            let window = window.map_or(String::new(), |n| {
+                let percent = 100.0 * tokens as f64 / n as f64;
+                format!(" / {n} tokens ({percent:.0}%)")
+            });
+            let window = if window.is_empty() {
+                " tokens".into()
+            } else {
+                window
+            };
+            let spent = self.meter.session_cost();
+            let cost = spent.map_or(String::new(), |n| format!(" | ≈${n:.4}"));
             let turn = self.meter.turns.len();
             let elapsed = f.started.elapsed().as_secs_f64() / 60.0;
             let (input, cached, output) = (total.total_input(), total.cache_read, total.output);
-            let line = format!(
-                "[harn] turn {turn} | context {tokens}{window} tokens | total in {input} (cached {cached}) out {output}{cost} | {elapsed:.1} min elapsed"
+            let mut line = format!(
+                "[harn] turn {turn} | context {tokens}{window} | total in {input} (cached {cached}) out {output}{cost} | {elapsed:.1} min elapsed"
             );
+            // Limits the model can plan around: what remains, never a cut-off.
+            if let (Some(limit), Some(spent)) = (self.meter.max_cost_usd, spent) {
+                let left = (limit - spent).max(0.0);
+                line.push_str(&format!(" | budget ≈${left:.2} of ${limit:.2} left"));
+            }
+            if self.turn_limit_set {
+                let left = self.max_turns.saturating_sub(f.turn);
+                line.push_str(&format!(" | {left} of {} turns left", self.max_turns));
+            }
             append_user(messages, session, line)?;
         }
         if dirty {
@@ -187,6 +207,7 @@ impl Agent {
         req: &mut Request,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<Message> {
+        self.take_steering()?;
         self.sync_context().map_err(storage_error)?;
         let Some(f) = &self.freehand else {
             return self.stream_request(req, on);

@@ -55,6 +55,7 @@ Commands:
   doctor                      Check local setup without model calls
   model [PROVIDER/MODEL]      Save the default model; without a name, pick from usable models
                               (a list when output is not a terminal)
+  notes [rm]                  Show (or delete) the notes the model keeps for this project
   config                      Show ~/.harn/config.json and the default model in use
   config set KEY VALUE        Save a setting (dotted keys; JSON values), e.g. default_model chatgpt/gpt-6.2-sol
   config unset KEY            Remove a setting
@@ -67,6 +68,7 @@ Commands:
 Native customization:
   /SKILL [args]               Invoke a discovered skill in the REPL or as a quoted prompt.
                               harn skills lists SKILL.md paths. /help explains name collisions.
+  display                     clear (default): tool calls run behind the spinner; verbose: every call
   anthropic.cache_ttl         Cache breakpoint lifetime: 5m (default) or 1h
   pricing.models              Override input, output and cache rates in USD per million tokens
   pricing.source              catalogs (default) or llm-models. pricing.fetch=false uses disk only.
@@ -99,6 +101,8 @@ Environment:
   HARN_REASONING              Default reasoning (CLI > env > config)
   HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
   HARN_SANDBOX                off, workspace or best-effort (CLI > env > config)
+  HARN, HARN_DEPTH, HARN_MAX_COST, HARN_COST_FILE
+                              Set for bash so the model can run helper harn runs (two levels at most)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN
   NO_COLOR, HARN_PLAIN           Disable terminal styling (Markdown, spinner, dim lines)
@@ -123,6 +127,7 @@ pub struct Options {
     pub reasoning: Option<String>,
     pub tools: Option<String>,
     pub max_turns: usize,
+    pub max_turns_set: bool,
     pub max_tokens: Option<std::num::NonZeroU32>,
     pub sandbox: Option<String>,
     pub no_network: bool,
@@ -160,6 +165,7 @@ impl Options {
             reasoning: None,
             tools: None,
             max_turns: 100,
+            max_turns_set: false,
             max_tokens: None,
             sandbox: None,
             no_network: false,
@@ -202,7 +208,10 @@ impl Options {
                     )
                 }
                 Long("max-cost") => opts.max_cost = Some(parser.value()?.parse()?),
-                Long("max-turns") => opts.max_turns = parser.value()?.parse()?,
+                Long("max-turns") => {
+                    opts.max_turns = parser.value()?.parse()?;
+                    opts.max_turns_set = true;
+                }
                 Long("cwd") => opts.cwd = PathBuf::from(parser.value()?),
                 Long("quiet") | Short('q') => opts.quiet = true,
                 Long("json") => opts.json = true,

@@ -25,6 +25,9 @@ use std::{
     },
 };
 
+/// The freehand prompt's helper paragraph, shown when `HARN` is exported to bash.
+const HELPERS: &str = "\n\nFor a self-contained subtask, run \"$HARN\" -q --no-session \"TASK\": a helper harn with a fresh context and your model. Its stdout is its answer and its cost counts toward yours. Run several in the background for independent work, and give each one everything it needs to know.";
+
 pub struct Agent {
     pub backend: Backend,
     pub session_id: String,
@@ -41,6 +44,8 @@ pub struct Agent {
     pub messages: Vec<Message>,
     pub cwd: PathBuf,
     pub max_turns: usize,
+    /// The user chose `max_turns`, so the freehand note shows the turns left.
+    pub turn_limit_set: bool,
     pub cancel: Arc<AtomicBool>,
     pub max_tokens: u32,
     pub reasoning: Option<String>,
@@ -51,10 +56,15 @@ pub struct Agent {
     /// Ask before every native tool call, as if each matched an `ask` rule.
     pub ask_all: bool,
     pub hook_source: String,
+    /// Lines the user typed while a turn runs; the model reads them before its
+    /// next request (see `steerable`).
+    pub steer: Arc<std::sync::Mutex<Vec<String>>>,
     hook_started: bool,
     hook_turn: String,
     start_context: String,
     pending_results: Option<Message>,
+    // The project-notes block, read once so the prompt prefix stays cached.
+    notes: Option<String>,
 }
 
 fn compact(n: u64) -> String {
@@ -310,6 +320,7 @@ impl Agent {
             tool_ctx,
             cwd,
             max_turns: 100,
+            turn_limit_set: false,
             cancel,
             max_tokens,
             reasoning: None,
@@ -318,10 +329,12 @@ impl Agent {
             approval: None,
             ask_all: false,
             hook_source: "startup".into(),
+            steer: Default::default(),
             hook_started: false,
             hook_turn: String::new(),
             start_context: String::new(),
             pending_results: None,
+            notes: None,
         }
     }
 
@@ -386,6 +399,24 @@ impl Agent {
 
     fn append_user(&mut self, text: impl Into<String>) -> Result<(), ProviderError> {
         append_user(&mut self.messages, &self.session, text).map_err(storage_error)
+    }
+
+    /// Whether typed lines reach the model mid-turn: only on native routes and
+    /// never past a `UserPromptSubmit` hook, which screens every submission.
+    pub fn steerable(&self) -> bool {
+        matches!(self.backend, Backend::Native(_)) && !self.hooks.has(HookEvent::UserPromptSubmit)
+    }
+
+    /// Move the lines queued in `steer` into the conversation.
+    pub(super) fn take_steering(&mut self) -> Result<(), ProviderError> {
+        if !self.steerable() {
+            return Ok(());
+        }
+        let lines = std::mem::take(&mut *self.steer.lock().unwrap_or_else(|e| e.into_inner()));
+        for line in lines {
+            self.append_user(format!("[user, while you work] {line}"))?;
+        }
+        Ok(())
     }
 
     /// Add a harn note for the model to read with the next prompt.
@@ -529,14 +560,35 @@ impl Agent {
             }
             // The runtime prompt replaces the default base; SYSTEM.md still replaces
             // it and APPEND_SYSTEM.md parts still follow it.
+            let notes_path = context::notes_path(&self.cwd).ok();
+            let notes = self
+                .notes
+                .get_or_insert_with(|| {
+                    notes_path
+                        .as_deref()
+                        .map(context::notes_block)
+                        .unwrap_or_default()
+                })
+                .clone();
+            let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
+                p.to_string_lossy().into_owned()
+            });
+            // Helpers are offered only when the embedder exports `HARN`.
+            let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
+                HELPERS
+            } else {
+                ""
+            };
             let custom = &self.hooks.customization;
             let base = match &custom.system {
                 Some(text) => text.clone(),
                 None => include_str!("prompt_freehand.md")
-                    .replace("{context_path}", &f.paths[0].to_string_lossy()),
+                    .replace("{context_path}", &f.paths[0].to_string_lossy())
+                    .replace("{notes_path}", &notes_path)
+                    .replace("{helpers}", helpers),
             };
             let end = system.find("\n<skills>\n").unwrap_or(system.len());
-            system.replace_range(..end, &format!("{base}{}", custom.append));
+            system.replace_range(..end, &format!("{base}{}{notes}", custom.append));
         }
         let mut req = Request {
             system,
@@ -550,6 +602,7 @@ impl Agent {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            self.meter.collect_helpers();
             self.hooks
                 .check_trust()
                 .map_err(|e| ProviderError::new(e.to_string()))?;
@@ -607,6 +660,7 @@ impl Agent {
             self.save_assistant(assistant, None)?;
             if let Some(f) = &mut self.freehand {
                 f.status = Some(context_tokens);
+                f.turn = turn;
                 f.estimate = (context_tokens > 0).then_some((self.messages.len(), context_tokens));
             }
             self.end_turn(turn, cumulative, Some(context_tokens), status, on)?;

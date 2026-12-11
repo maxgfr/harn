@@ -94,7 +94,13 @@ impl Tty {
     }
 
     /// Run a turn where a lone Esc cancels it; other keys wait for the next prompt.
-    pub(in crate::cli) fn watch<T>(&mut self, turn: impl FnOnce() -> T) -> T {
+    /// Run `turn` while reading keys: a lone Esc cancels it. With `steer`, typed
+    /// lines go to the queue on Enter; otherwise keys wait for the next prompt.
+    pub(in crate::cli) fn watch<T>(
+        &mut self,
+        steer: Option<&std::sync::Mutex<Vec<String>>>,
+        turn: impl FnOnce() -> T,
+    ) -> T {
         let stdin = io::stdin();
         let Ok(saved) = tcgetattr(&stdin) else {
             return turn();
@@ -108,10 +114,14 @@ impl Tty {
             return turn();
         }
         *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved.clone());
+        if steer.is_some() {
+            super::super::ui::steering(true);
+        }
         let (stop, cancel) = (AtomicBool::new(false), &self.signals.cancel);
         let (result, typed) = std::thread::scope(|scope| {
             let reader = scope.spawn(|| {
                 let mut typed = Vec::new();
+                let mut line = Steer::default();
                 let mut buf = [0; 1024];
                 while !stop.load(Ordering::Acquire) {
                     if PAUSED.load(Ordering::SeqCst) {
@@ -127,16 +137,25 @@ impl Tty {
                         Ok(1) if buf[0] == 27 && !ready(&stdin, 30) => {
                             cancel.store(true, Ordering::SeqCst)
                         }
-                        Ok(n) => typed.extend_from_slice(&buf[..n]),
+                        Ok(n) => match steer {
+                            Some(queue) => line.keys(&buf[..n], queue),
+                            None => typed.extend_from_slice(&buf[..n]),
+                        },
                         Err(_) => {}
                     }
                 }
+                // An unsent line becomes the start of the next prompt.
+                typed.extend_from_slice(line.text.as_bytes());
                 typed
             });
             let result = turn();
             stop.store(true, Ordering::Release);
             (result, reader.join().unwrap_or_default())
         });
+        if steer.is_some() {
+            super::super::ui::steering(false);
+            super::super::ui::set_typing(None);
+        }
         *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         while tcsetattr(&stdin, TCSANOW, &saved) == Err(Errno::EINTR) {}
         self.pending.extend(typed);
@@ -168,6 +187,59 @@ impl Tty {
         tcsetattr(&stdin, TCSANOW, &raw)?;
         let mut term = Raw { tty: self, saved };
         select(&mut term, title, items, current)
+    }
+}
+
+/// The line typed during a turn.
+#[derive(Default)]
+pub(super) struct Steer {
+    pub(super) text: String,
+    partial: Vec<u8>,
+}
+
+impl Steer {
+    /// Edit the line with one read's bytes; Enter queues it for the model.
+    pub(super) fn keys(&mut self, bytes: &[u8], queue: &std::sync::Mutex<Vec<String>>) {
+        // Escape sequences (arrows, function keys) have no meaning here.
+        if bytes.first() == Some(&27) {
+            return;
+        }
+        for &b in bytes {
+            match b {
+                b'\r' | b'\n' => {
+                    let line = std::mem::take(&mut self.text);
+                    if !line.trim().is_empty() {
+                        queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(line.trim().to_owned());
+                        super::super::ui::set_typing(Some(
+                            "↳ sent; the model reads it next".into(),
+                        ));
+                    }
+                    continue;
+                }
+                0x7f | 0x08 => {
+                    self.partial.clear();
+                    self.text.pop();
+                }
+                0x15 => self.text.clear(),
+                0..0x20 => {}
+                _ => {
+                    self.partial.push(b);
+                    match std::str::from_utf8(&self.partial) {
+                        Ok(s) => {
+                            self.text.push_str(s);
+                            self.partial.clear();
+                        }
+                        Err(e) if e.error_len().is_some() => self.partial.clear(),
+                        Err(_) => {}
+                    }
+                }
+            }
+            let shown = (!self.text.is_empty()).then(|| format!("› {}", self.text));
+            super::super::ui::set_typing(shown);
+        }
     }
 }
 
@@ -224,5 +296,31 @@ impl Terminal for Raw<'_> {
     fn write(&mut self, text: &str) -> io::Result<()> {
         self.tty.output.write_all(text.as_bytes())?;
         self.tty.output.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Steer;
+    use std::sync::Mutex;
+
+    #[test]
+    fn steering_lines_edit_and_queue_on_enter() {
+        let queue = Mutex::new(Vec::new());
+        let mut line = Steer::default();
+        line.keys(b"chekc", &queue);
+        line.keys(b"\x7f\x7fck", &queue);
+        // Arrow keys and other escape sequences are ignored.
+        line.keys(b"\x1b[A", &queue);
+        line.keys(b" tests\r", &queue);
+        assert_eq!(*queue.lock().unwrap(), ["check tests"]);
+        // UTF-8 split across reads; Ctrl-U clears; blank lines are not sent.
+        line.keys(b"drop\x15", &queue);
+        line.keys(b"  \r", &queue);
+        assert_eq!(line.text, "");
+        line.keys(b"caf\xc3", &queue);
+        line.keys(b"\xa9", &queue);
+        assert_eq!(line.text, "café");
+        assert_eq!(queue.lock().unwrap().len(), 1);
     }
 }

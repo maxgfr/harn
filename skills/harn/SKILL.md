@@ -25,3 +25,5 @@ harn -q --no-session "Fix the failing test in tests/parser.rs and run cargo test
 - harn edits files in place. Review `git diff` after it finishes, and run the tests yourself before reporting success.
 - Exit status 0 means the run finished; read the answer to know whether the task succeeded.
 - For independent tasks, run several `harn` commands in parallel in separate directories or worktrees.
+- harn may split a task itself: its model can start helper runs through `$HARN`, two levels deep at most. `--max-cost` covers them too, so set it for a large task.
+- In freehand mode harn keeps notes for each project and loads them in later runs. `harn notes` shows them and `harn notes rm` deletes them.

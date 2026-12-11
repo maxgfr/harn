@@ -14,7 +14,7 @@ hello harn
 turn 2 · ctx 846 · in 839 (cache 0) · out 7 · plan · cache 0.0% · ≈$0.0017 api-equiv · session ≈$0.0035 api-equiv
 ```
 
-Recorded December 10, 2026 with output piped. The answer streams to stdout; tool lines and meters go to stderr. On a terminal harn renders Markdown, shows a spinner and previews each tool result.
+Recorded December 10, 2026 with output piped. The answer streams to stdout; tool lines and meters go to stderr. On a terminal harn renders Markdown and runs tool calls behind a spinner that names each action.
 
 ## Why harn
 
@@ -126,6 +126,9 @@ A resumed session uses its original working directory, model and mode unless you
 | `/models` | List the models usable on this machine: the ChatGPT plan, the Claude CLI, saved or exported keys, local Ollama models and aliases. |
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
+| `/clear` | Clear the screen and its scrollback, then start a fresh conversation. Off a terminal it is `/new`. |
+| `/verbose` | Toggle between the clear display and one line per tool call with the turn meters. |
+| `/notes [rm]` | Show, or delete, the notes the model keeps for this project. |
 | `/skills`, `/<skill-name> [args]` | List skills or ask the model to read and apply one. |
 | `/sessions [QUERY]` | List conversations in this directory, filtered by title or first prompt. |
 | `/resume [ID]` | Pick a recent conversation, or open ID, and continue it. |
@@ -144,7 +147,9 @@ Pickers (`/model`, `/resume`, `harn model`, `harn resume`) take the whole screen
 
 Under the prompt, dim status lines show the model, reasoning, mode, directory and Git branch with its diff size, then context use, tokens, cache and session cost, then the approval mode. Shift+Tab switches between **auto**, the default, where tools run as the permission rules allow, and **ask**, where every native tool call waits for your approval.
 
-Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. It shows a spinner with elapsed time while it waits, and previews each tool result in one line. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
+While a turn runs, type a line and press Enter to steer it: the spinner echoes what you type, and the model reads the line, marked `[user, while you work]`, before its next request. Esc cancels the turn. With a `UserPromptSubmit` hook, or on the `claude-code` route, nothing is injected mid-turn: lines the model did not read come back at the next prompt, so hooks still screen every submission.
+
+Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. The default **clear** display keeps the scrollback to prompts and answers: tool calls run behind a spinner that names the current action, a failed call prints one red line, and a dim `· 3 commands · 42s` closes the turn. The status lines replace the per-turn meter. `/verbose`, or `harn config set display verbose`, shows one line and a preview per tool call and the meters instead. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
 `harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
@@ -180,7 +185,11 @@ The command line (`--mode`, `--freehand`, `--tools`) wins, then the mode recorde
 
 harn saves `<session-id>.context.json` beside the session transcript. Bash can edit its JSON messages. harn validates the edit, keeps the current turn's new messages, and tells the model what it loaded. Resuming a session replays the adopted history. With `--no-session`, the editable file lives in a private temporary directory until exit. If a provider rejects the edited history with a 4xx error about the messages, harn restores the previous history and retries once.
 
-The meter is appended after each turn so ordinary turns share a cacheable prefix. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Freehand compacts automatically only as a last resort, once, when the estimated next input exceeds a known window or the provider reports overflow.
+The meter is appended after each turn so ordinary turns share a cacheable prefix. It gives the context size and, when the window is known, its share of it, then tokens, cost and time. When you set `--max-cost` (or `max_cost_usd`) it adds the budget left, and with `--max-turns` the turns left, so the model can trim its context, delegate or wrap up before a limit stops it. harn still stops at the limit. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Freehand compacts automatically only as a last resort, once, when the estimated next input exceeds a known window or the provider reports overflow.
+
+**Project notes.** The model keeps durable notes for each project, such as how to build and test, conventions and pitfalls, in `$HARN_HOME/notes/<project>.md`, where the project is the Git root or else the working directory. A freehand session loads them into its prompt once, capped at 8 KiB, so the prompt prefix stays cacheable. They live under harn's home, never in the repository, so a checkout cannot plant them, and `--sandbox` keeps that directory writable. `harn notes` prints them and `harn notes rm` deletes them.
+
+**Helpers.** Bash receives `$HARN`, the path of the running harn, with `HARN_MODEL`, `HARN_DEPTH`, `HARN_HOME` and the budget. For a self-contained subtask the model can run `"$HARN" -q --no-session "TASK"`: a helper with a fresh context and the same model, whose stdout is the answer. Several can run in the background. Each helper inherits `--max-cost` and adds its cost to the parent's session cost, budget included. A helper may start helpers of its own; past that depth harn refuses to start. The shell filters API-key variables, so helpers authenticate with keys saved by `harn key set`, a ChatGPT sign-in or the Claude CLI.
 
 Bash runs as a login shell (`bash -lc`) in freehand mode. A redirected background job such as `nohup CMD > LOG 2>&1 &` outlives the call and can be polled later. Both modes use the same full-auto native execution and permission rules. Use `--sandbox` or run harn in a container to confine shell commands. With a persistent sandboxed session, the shell edits a private temp copy that harn synchronizes with the session file. Linux's per-command PID sandbox ends detached jobs when the command exits.
 
@@ -390,6 +399,7 @@ Use `~/.harn/config.json` for aliases, custom providers and defaults. Set `HARN_
 harn config set default_model chatgpt/gpt-6.2-sol
 harn config set reasoning high
 harn config set mode tools
+harn config set display verbose
 ```
 
 Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-5` when `ANTHROPIC_API_KEY` is set. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, then a Claude CLI on `PATH`. `harn doctor` shows the result.
@@ -436,6 +446,7 @@ Supported custom API formats: `anthropic`, `openai-chat`, `openai-responses`.
 | `HARN_DEBUG_REQUESTS` | Directory for redacted native request bodies and header names. Dumps can still contain private prompts, code and tool results. |
 | `CODEX_HOME` | Locate imported Codex hooks when that import is enabled. |
 | `NO_COLOR`, `HARN_PLAIN` | Disable terminal styling: Markdown rendering, spinner, tool previews and dim status lines. |
+| `HARN`, `HARN_DEPTH`, `HARN_MAX_COST`, `HARN_COST_FILE` | Set by harn for Bash so the model can start helper runs. A run reads its depth, takes `HARN_MAX_COST` as its default `--max-cost` and appends its cost to `HARN_COST_FILE`. |
 
 ## How it works
 
@@ -462,7 +473,7 @@ The child environment allows `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
 
 ### Prompt and context
 
-The [tools-mode prompt](src/prompt.md) is about 210 words and the [freehand prompt](src/prompt_freehand.md) about 180. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
+The [tools-mode prompt](src/prompt.md) is about 210 words and the [freehand prompt](src/prompt_freehand.md) about 290, with its notes and helper paragraphs. harn adds the working directory, OS, date and whether the directory is inside a Git repository. It loads global `$HARN_HOME/AGENTS.md`, then project instructions from the Git root down to the current directory. `AGENTS.md` takes precedence over `CLAUDE.md` in each directory. Outside Git, it reads only the current directory's instructions.
 
 Automatic discovery accepts regular files through symlink-free paths beneath each scan root. Instruction files and skill frontmatter are limited to 64 KiB each.
 

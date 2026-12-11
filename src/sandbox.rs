@@ -56,7 +56,13 @@ impl Policy {
             helper,
             spool_identity: None,
         };
-        for path in [cwd, &std::env::temp_dir(), Path::new("/tmp"), spool] {
+        // The model may rewrite its project notes, kept under harn's home.
+        let notes = crate::config::harn_home()
+            .map(|home| home.join("notes"))
+            .ok()
+            .filter(|dir| crate::config::private_dir(dir).is_ok());
+        let fixed = [cwd, &std::env::temp_dir(), Path::new("/tmp"), spool];
+        for path in fixed.into_iter().chain(notes.as_deref()) {
             let path = path.canonicalize()?;
             if !policy.roots.iter().any(|r| r.path == path) {
                 let identity = directory_identity(&path.metadata()?);

@@ -69,6 +69,8 @@ pub(crate) fn locked(path: &Path, write: bool) -> io::Result<LockedFile> {
 #[serde(default)]
 pub struct Config {
     pub mode: Option<String>,
+    /// Terminal display: `clear` (default) or `verbose`.
+    pub display: Option<String>,
     pub history: Option<bool>,
     pub pricing: crate::pricing::PricingConfig,
     pub max_cost_usd: Option<f64>,
@@ -216,6 +218,13 @@ impl Config {
             .is_some_and(|m| !matches!(m, "freehand" | "tools" | "default"))
         {
             return Err(io::Error::other("mode must be freehand or tools"));
+        }
+        if config
+            .display
+            .as_deref()
+            .is_some_and(|d| !matches!(d, "clear" | "verbose"))
+        {
+            return Err(io::Error::other("display must be clear or verbose"));
         }
         private_dir(&home)?;
         atomic_write(&path, |w| {

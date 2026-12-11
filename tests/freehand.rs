@@ -785,3 +785,249 @@ fn chat_tool_calls_with_stop_finish_reason_still_run() {
     let requests = server.join().unwrap();
     assert!(requests[1].to_string().contains("ran"));
 }
+
+#[test]
+fn note_shows_window_share_budget_and_turns_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = json!({"source":"catalogs","fetched_at":0,"models":{"test/model":{"window":100_000,"rates":{"input":1,"output":1},"source":"fixture"}}});
+    fs::write(dir.path().join("prices.json"), cache.to_string()).unwrap();
+    let mut turn = 0;
+    let mut a = agent(dir.path(), move |req| {
+        turn += 1;
+        if turn == 1 {
+            return Ok(bash("a", "true"));
+        }
+        let text = history(req);
+        assert!(text.contains("context 110 / 100000 tokens (0%)"), "{text}");
+        assert!(text.contains("| budget ≈$1.00 of $1.00 left"), "{text}");
+        assert!(text.contains("| 4 of 5 turns left"), "{text}");
+        Ok(done())
+    });
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    a.meter.prices = Prices::new(&config, dir.path().into());
+    a.meter.max_cost_usd = Some(1.0);
+    a.max_turns = 5;
+    a.turn_limit_set = true;
+    a.set_freehand(true).unwrap();
+    a.prompt("go", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn typed_lines_reach_the_next_request_unless_a_prompt_hook_screens_them() {
+    use std::sync::{Arc, Mutex};
+    for screened in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let steer: Arc<Mutex<Vec<String>>> = Default::default();
+        let queue = steer.clone();
+        let seen = Rc::new(RefCell::new(String::new()));
+        let last = seen.clone();
+        let mut turn = 0;
+        let mut a = agent(dir.path(), move |req| {
+            turn += 1;
+            if turn == 1 {
+                queue.lock().unwrap().push("also check y".into());
+                return Ok(bash("a", "true"));
+            }
+            *last.borrow_mut() = history(req);
+            Ok(done())
+        });
+        a.steer = steer.clone();
+        if screened {
+            let hooks =
+                json!({"UserPromptSubmit":[{"hooks":[{"type":"command","command":"true"}]}]});
+            a.hooks = harn::hooks::Hooks::from_config(
+                dir.path(),
+                &serde_json::from_value(hooks).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(a.steerable(), !screened);
+        a.set_freehand(true).unwrap();
+        a.prompt("go", &mut |_| {}).unwrap();
+        assert_eq!(
+            seen.borrow()
+                .contains("[user, while you work] also check y"),
+            !screened
+        );
+        // Screened lines stay queued: the REPL returns them to the prompt.
+        assert_eq!(steer.lock().unwrap().len(), usize::from(screened));
+    }
+}
+
+#[test]
+fn helper_costs_join_the_session_cost_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = agent(dir.path(), |_| Ok(done()));
+    let file = dir.path().join("helpers.cost");
+    a.meter.helpers_file = Some(file.clone());
+    fs::write(&file, "0.5\nnot a cost\n-1\n0.25\n").unwrap();
+    a.meter.collect_helpers();
+    a.meter.collect_helpers();
+    assert!(!file.exists());
+    assert_eq!(a.meter.helpers_usd, 0.75);
+    assert_eq!(a.meter.session_cost(), Some(0.75));
+}
+
+fn chat_reply(text: &str) -> Vec<Value> {
+    vec![
+        json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10}}),
+        json!("[DONE]"),
+    ]
+}
+
+fn chat_bash(command: &str) -> Vec<Value> {
+    let args = json!({"command":command,"description":"Probe"}).to_string();
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"bash","arguments":args}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10}}),
+        json!("[DONE]"),
+    ]
+}
+
+fn mock_config(home: &Path, url: &str) {
+    let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+    fs::write(home.join("config.json"), config.to_string()).unwrap();
+}
+
+fn system(request: &Value) -> String {
+    request["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn project_notes_load_from_harn_home_and_are_capped() {
+    let home = tempfile::tempdir().unwrap();
+    let out = cli(home.path()).arg("notes").output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let path = PathBuf::from(stderr.trim().rsplit_once(" at ").unwrap().1);
+    assert!(path.starts_with(home.path().join("notes")));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let long = format!("build with make\n{}\nTAIL_MARKER\n", "x".repeat(9000));
+    fs::write(&path, long).unwrap();
+    // A file in the repository never becomes notes.
+    fs::write(home.path().join("NOTES.md"), "planted").unwrap();
+    let (url, server) = mock::server(vec![chat_reply("done")]);
+    mock_config(home.path(), &url);
+    let out = cli(home.path())
+        .args(["--no-session", "-q", "hi"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prompt = system(&server.join().unwrap()[0]);
+    assert!(prompt.contains(&format!("Your project notes live at {}", path.display())));
+    assert!(prompt.contains(&format!(
+        "<project-notes path=\"{}\">\nbuild with make",
+        path.display()
+    )));
+    assert!(prompt.contains("[harn] truncated at 8 KiB; shorten this file."));
+    assert!(!prompt.contains("TAIL_MARKER"));
+    assert!(!prompt.contains("planted"));
+    let out = cli(home.path()).args(["notes", "rm"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(!path.exists());
+}
+
+#[test]
+fn bash_can_start_helpers_up_to_two_levels_and_they_report_cost() {
+    let home = tempfile::tempdir().unwrap();
+    let probe = r#"printf 'depth=%s harn=%s model=%s file=%s' "$HARN_DEPTH" "${HARN:+set}" "$HARN_MODEL" "${HARN_COST_FILE:+set}"; printf ' home=%s' "${HARN_HOME:+set}""#;
+    for (depth, helpers) in [(None, true), (Some("2"), false)] {
+        let (url, server) = mock::server(vec![chat_bash(probe), chat_reply("done")]);
+        // A loopback provider counts as local and free; price it explicitly.
+        let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}},"pricing":{"models":{"mock/test":{"input":1,"output":1}}}});
+        fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let cost = home.path().join("parent.cost");
+        let mut cmd = cli(home.path());
+        cmd.env_remove("HARN").env_remove("HARN_MODEL");
+        if let Some(depth) = depth {
+            cmd.env("HARN_DEPTH", depth)
+                .env("HARN_COST_FILE", &cost)
+                .env("HARN_MAX_COST", "5");
+        } else {
+            cmd.env_remove("HARN_DEPTH")
+                .env_remove("HARN_COST_FILE")
+                .env_remove("HARN_MAX_COST");
+        }
+        let out = cmd.args(["--no-session", "-q", "probe"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            system(&requests[0]).contains("\"$HARN\" -q --no-session"),
+            helpers
+        );
+        let result = requests[1].to_string();
+        let want = if helpers {
+            "depth=1 harn=set model=mock/test file=set home=set"
+        } else {
+            // No helper variables past the depth limit.
+            "depth=3 harn= model= file= home="
+        };
+        assert!(result.contains(want), "{result}");
+        if depth.is_some() {
+            // The helper appended its own cost for its parent.
+            let reported: f64 = fs::read_to_string(&cost).unwrap().trim().parse().unwrap();
+            assert!(reported > 0.0);
+        }
+    }
+    let out = cli(home.path())
+        .env("HARN_DEPTH", "3")
+        .args(["--no-session", "-q", "x"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("helper depth limit reached"));
+}
+
+#[test]
+fn clear_starts_a_new_conversation_off_a_terminal() {
+    use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
+    let (url, server) = mock::server(vec![chat_reply("one"), chat_reply("two")]);
+    mock_config(home.path(), &url);
+    let mut child = cli(home.path())
+        .args(["--repl", "--no-session"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"first prompt\n/clear\nsecond prompt\n/verbose\n/quit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("New conversation"));
+    assert!(stderr.contains("Display: verbose"));
+    assert!(!stderr.contains("\x1b["));
+    let requests = server.join().unwrap();
+    assert!(!requests[1].to_string().contains("first prompt"));
+    let bad = cli(home.path())
+        .args(["config", "set", "display", "fancy"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("display must be clear or verbose"));
+    let good = cli(home.path())
+        .args(["config", "set", "display", "verbose"])
+        .output()
+        .unwrap();
+    assert!(good.status.success());
+}

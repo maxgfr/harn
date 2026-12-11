@@ -11,30 +11,39 @@ use std::{
     sync::atomic::Ordering,
 };
 
-const HELP: &str = "/model [PROVIDER/MODEL] Switch models; without a name, pick from usable models
-/reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
-/mode freehand|tools   Select the native runtime mode (freehand: one bash tool)
-/models                List models usable on this machine
-/login chatgpt         Sign in to ChatGPT
-/new                   Start a fresh conversation
-/skills                List skills, scopes and paths (invoke with /name [args])
-/sessions [QUERY]      List conversations for this directory
-/resume [ID]           Pick a recent conversation (or open ID) and continue it
-/rename TITLE          Name the current conversation
-/export [PATH]         Write the conversation as Markdown (default harn-ID.md)
-/history [QUERY]       List recent prompts in this directory
-/compact [focus]       Summarize earlier context without tools
-/undo                  Restore files changed by the last turn (git repositories)
-/tools                 Show selected tools
-/help                  Show commands
-/quit                  Exit (or Ctrl-D)
-End a line with \\ to continue onto the next line.
-Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
-Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
-Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
-Tab completes slash commands. Shift+Tab switches approvals between auto (the model decides) and ask.
-@path.png (or .jpg, .gif, .webp) attaches an image.
-Esc or Ctrl-C cancels a running turn. Ctrl-C clears input; twice within two seconds at the prompt exits.";
+const HELP: &str = "Conversation
+  /new                   Start a fresh conversation
+  /clear                 Clear the screen and start a fresh conversation
+  /sessions [QUERY]      List conversations for this directory
+  /resume [ID]           Pick a recent conversation (or open ID) and continue it
+  /rename TITLE          Name the current conversation
+  /export [PATH]         Write the conversation as Markdown (default harn-ID.md)
+  /compact [focus]       Summarize earlier context without tools
+  /history [QUERY]       List recent prompts in this directory
+Model
+  /model [PROVIDER/MODEL] Switch models; without a name, pick from usable models
+  /models                List models usable on this machine
+  /reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
+  /mode freehand|tools   Select the native runtime mode (freehand: one bash tool)
+  /login chatgpt         Sign in to ChatGPT
+Project
+  /notes [rm]            Show (or delete) the notes the model keeps for this project
+  /undo                  Restore files changed by the last turn (git repositories)
+  /skills                List skills, scopes and paths (invoke with /name [args])
+  /tools                 Show selected tools
+Display
+  /verbose               Toggle between the clear display and every tool call
+  /help                  Show commands
+  /quit                  Exit (or Ctrl-D)
+Keys
+  End a line with \\ to continue onto the next line.
+  Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
+  Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
+  Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
+  Tab completes slash commands. Shift+Tab switches approvals between auto (the model decides) and ask.
+  @path.png (or .jpg, .gif, .webp) attaches an image.
+  During a turn, type and press Enter to steer the model; Esc or Ctrl-C cancels the turn.
+  Ctrl-C clears input; twice within two seconds at the prompt exits.";
 
 pub(super) fn command(
     app: &mut App,
@@ -149,6 +158,28 @@ pub(super) fn command(
             }
         }
         "/new" => app.new_session()?,
+        "/clear" => {
+            // Off a terminal there is nothing to clear: same as /new.
+            if picker.is_some() {
+                eprint!("\x1b[H\x1b[2J\x1b[3J");
+            }
+            app.new_session()?;
+            if super::ui::rich() && use_editor() {
+                welcome(app);
+            }
+        }
+        "/verbose" => {
+            app.clear = !app.clear;
+            eprintln!(
+                "Display: {}",
+                if app.clear {
+                    "clear (tool calls run behind the spinner)"
+                } else {
+                    "verbose (every tool call and turn meter)"
+                }
+            );
+        }
+        "/notes" => super::notes(&app.opts.cwd, arg)?,
         "/skills" => super::list_skills(&app.opts.cwd, io::stderr().lock())?,
         "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
         "/resume" => {
@@ -367,27 +398,21 @@ fn status_lines(app: &App) -> Vec<String> {
         } else {
             "⏵⏵ auto: the model decides (shift+tab to switch)"
         }
-        .into(),
+        .to_string()
+            + if app.clear { "" } else { " · verbose" },
     );
     lines.iter().map(|l| harn::terminal::stderr(l)).collect()
 }
 
 fn welcome(app: &App) {
-    let cwd = short_cwd(app);
-    let reasoning = app
-        .reasoning
-        .as_deref()
-        .map(|r| format!(" · {r}"))
-        .unwrap_or_default();
+    // The status lines under the prompt show the model and the directory.
     let resumed = match app.session_id() {
-        Some(id) => format!(" · resumed {id}"),
+        Some(id) => format!(" · resumed {}", harn::terminal::stderr(id)),
         None => String::new(),
     };
-    let line = format!("{}{reasoning} · {cwd}{resumed}", app.model);
     eprintln!(
-        "\x1b[1mharn\x1b[0m {} \x1b[2m{}\x1b[0m",
-        harn::VERSION,
-        harn::terminal::stderr(&line)
+        "\x1b[1mharn\x1b[0m {}\x1b[2m{resumed}\x1b[0m",
+        harn::VERSION
     );
     eprintln!("\x1b[2m/help commands · /resume past conversations · ctrl-d exits\x1b[0m\n");
 }
@@ -468,10 +493,20 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 }
             }
         } else {
+            let steer = app.steer.clone();
+            let steerable = app
+                .agent
+                .as_ref()
+                .map_or(app.model.provider != "claude-code", |a| a.steerable());
             let turn = match &mut tty {
-                Some(tty) => tty.watch(|| app.turn(&text, false)),
+                Some(tty) => tty.watch(steerable.then_some(&*steer), || app.turn(&text, false)),
                 None => app.turn(&text, false),
             };
+            // Lines the model never read return to the prompt.
+            let unread = std::mem::take(&mut *steer.lock().unwrap_or_else(|e| e.into_inner()));
+            if !unread.is_empty() {
+                draft = unread.join(" ");
+            }
             match turn {
                 Ok(code) => failed |= code != ExitCode::SUCCESS,
                 Err(e) => {

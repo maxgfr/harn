@@ -10,6 +10,10 @@ pub struct Meter {
     pub prices: Prices,
     pub max_cost_usd: Option<f64>,
     pub budget_stopped: bool,
+    /// File helper runs append their session cost to, one number per line.
+    pub helpers_file: Option<std::path::PathBuf>,
+    /// Cost reported by helper runs so far, part of the session cost.
+    pub helpers_usd: f64,
     pub(super) turns: Vec<TurnUsage>,
     pub(super) claude_total: f64,
     prompt_start: usize,
@@ -40,7 +44,26 @@ impl Meter {
     }
 
     pub fn session_cost(&self) -> Option<f64> {
-        self.total(&self.turns).0
+        self.total(&self.turns).0.map(|n| n + self.helpers_usd)
+    }
+
+    /// Add the costs helper runs reported since the last call.
+    pub fn collect_helpers(&mut self) {
+        let Some(path) = &self.helpers_file else {
+            return;
+        };
+        // Move the file first so a helper finishing now starts a new one.
+        let taken = path.with_extension(format!("taken-{}", std::process::id()));
+        if std::fs::rename(path, &taken).is_err() {
+            return;
+        }
+        let text = std::fs::read_to_string(&taken).unwrap_or_default();
+        let _ = std::fs::remove_file(&taken);
+        self.helpers_usd += text
+            .lines()
+            .filter_map(|line| line.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .sum::<f64>();
     }
 
     /// Session usage so far, the last request's prompt tokens and the model's
@@ -59,6 +82,7 @@ impl Meter {
     }
 
     pub(super) fn check(&mut self) -> Result<(), ProviderError> {
+        self.collect_helpers();
         if let Some(limit) = self.max_cost_usd {
             let error = match self.session_cost() {
                 Some(n) if n >= limit => Some(format!(

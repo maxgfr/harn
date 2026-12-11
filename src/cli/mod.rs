@@ -25,6 +25,7 @@ use harn::{
 };
 use std::{
     io::{self, IsTerminal, Read},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     process::ExitCode,
     sync::{
@@ -33,6 +34,36 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// Show (path on stderr, text on stdout) or with `rm` delete the notes the
+/// model keeps for the project that contains `cwd`.
+fn notes(cwd: &Path, arg: &str) -> Result<()> {
+    let path = harn::context::notes_path(cwd)?;
+    let shown = harn::terminal::stderr(&path.display().to_string());
+    match arg {
+        "" => match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                eprintln!("Notes: {shown}");
+                let text = harn::terminal::stdout(&text);
+                print!("{text}");
+                if !text.is_empty() && !text.ends_with('\n') {
+                    println!();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                eprintln!("No notes yet. In freehand mode the model keeps them at {shown}");
+            }
+            Err(e) => return Err(e.into()),
+        },
+        "rm" => match std::fs::remove_file(&path) {
+            Ok(()) => eprintln!("Removed {shown}"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => eprintln!("No notes to remove"),
+            Err(e) => return Err(e.into()),
+        },
+        _ => return Err("usage: notes [rm]".into()),
+    }
+    Ok(())
+}
 
 fn list_skills(cwd: &Path, mut out: impl io::Write) -> Result<()> {
     for s in harn::context::skills(cwd) {
@@ -213,7 +244,16 @@ struct App {
     undo: Option<undo::Undo>,
     /// Shift+Tab ask mode: approve every native tool call.
     ask_all: bool,
+    /// Clear display (default): hide successful tool calls and turn meters.
+    clear: bool,
+    /// How many harn runs started this one through `$HARN` (0 for the user's).
+    depth: usize,
+    /// Lines typed during a turn, shared with every agent of this session.
+    steer: Arc<Mutex<Vec<String>>>,
 }
+
+/// Deepest helper run: a helper may start helpers, theirs may not.
+const MAX_DEPTH: usize = 2;
 
 /// A transcript's runtime mode. Conversations from before mode records used tools.
 fn session_mode(session: &Session) -> Result<Option<bool>> {
@@ -293,8 +333,13 @@ impl App {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
             }
             agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
+            agent.steer = self.steer.clone();
+            if matches!(agent.backend, Backend::Native(_)) {
+                self.helper_env(&mut agent);
+            }
             agent.history = self.history.clone();
             agent.max_turns = self.opts.max_turns;
+            agent.turn_limit_set = self.opts.max_turns_set;
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
                 agent.max_tokens = n.get();
             }
@@ -378,6 +423,32 @@ impl App {
         Ok(())
     }
 
+    /// Let bash start helper runs: `$HARN` and the model, depth, budget and the
+    /// file their costs come back through. Past `MAX_DEPTH` only the depth is set.
+    fn helper_env(&self, agent: &mut Agent) {
+        let mut env = vec![("HARN_DEPTH".to_string(), (self.depth + 1).to_string())];
+        // The first helper to finish creates the spool directory.
+        let spool = &agent.tool_ctx.spool_dir;
+        let room = self.depth < MAX_DEPTH && spool.is_absolute();
+        if let (true, Ok(exe)) = (room, std::env::current_exe()) {
+            let file = spool.join("helpers.cost");
+            env.push(("HARN".into(), exe.to_string_lossy().into_owned()));
+            env.push(("HARN_MODEL".into(), self.model.to_string()));
+            env.push(("HARN_COST_FILE".into(), file.to_string_lossy().into_owned()));
+            if let Some(max) = agent.meter.max_cost_usd {
+                env.push(("HARN_MAX_COST".into(), max.to_string()));
+            }
+            // Helpers share this run's home (saved keys, config, prices).
+            for name in ["HARN_HOME", "HARN_OFFLINE"] {
+                if let Ok(value) = std::env::var(name) {
+                    env.push((name.into(), value));
+                }
+            }
+            agent.meter.helpers_file = Some(file);
+        }
+        agent.tool_ctx.extra_env = env;
+    }
+
     fn switch_model(&mut self, name: &str) -> Result<()> {
         let model = self.config.resolve_model(name)?;
         if let Some(agent) = &mut self.agent {
@@ -395,6 +466,11 @@ impl App {
             }
             agent.switch_model(model.clone(), backend)?;
             agent.tool_ctx.sandbox = policy;
+            for (name, value) in &mut agent.tool_ctx.extra_env {
+                if name == "HARN_MODEL" {
+                    *value = model.to_string();
+                }
+            }
             if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
                 agent.max_tokens = n.get();
             }
@@ -460,6 +536,7 @@ impl App {
             .flatten();
         let json = self.opts.json;
         let quiet = self.opts.quiet;
+        let clear = self.clear;
         let signals = self.signals.clone();
         signals.begin();
         let agent = match self.ensure_agent() {
@@ -470,7 +547,7 @@ impl App {
                 return Ok(ExitCode::FAILURE);
             }
         };
-        let mut output = output::TurnOutput::new(json, quiet, signals.cancel.clone());
+        let mut output = output::TurnOutput::new(json, quiet, signals.cancel.clone()).clear(clear);
         let result = if compact {
             agent.compact(text, &mut |event| output.event(event))
         } else {
@@ -487,6 +564,7 @@ impl App {
             eprintln!("harn: turn cancelled");
         }
         agent.meter.prices.poll(false);
+        agent.meter.collect_helpers();
         output.finish(agent, result.is_err() || cancelled)?;
         if agent.meter.prices.take_failure() {
             output::status(output::PRICE_NOTE)?;
@@ -528,6 +606,20 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     opts.validate()?;
+    // Runs started through `$HARN` know their depth and inherit the budget.
+    let depth = std::env::var("HARN_DEPTH")
+        .ok()
+        .and_then(|d| d.parse::<usize>().ok())
+        .unwrap_or(0);
+    if depth > MAX_DEPTH {
+        return Err("helper depth limit reached: a helper's helpers cannot start more".into());
+    }
+    if opts.max_cost.is_none() {
+        opts.max_cost = std::env::var("HARN_MAX_COST")
+            .ok()
+            .and_then(|n| n.parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0);
+    }
     let home = harn::config::harn_home()?;
     tools::bash::cleanup_spools(&home.join("tmp"));
     let command = opts.prompt.first().cloned();
@@ -617,6 +709,13 @@ pub fn run() -> Result<ExitCode> {
         }
         let custom: Vec<String> = config.providers.keys().cloned().collect();
         keys::command(&opts.prompt[1..], &custom)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == Some("notes") && opts.prompt.len() <= 2 {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        notes(&opts.cwd, opts.prompt.get(1).map_or("", String::as_str))?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == Some("model") && opts.prompt.len() <= 2 {
@@ -827,7 +926,11 @@ pub fn run() -> Result<ExitCode> {
         signals,
         undo: None,
         ask_all: false,
+        clear: true,
+        depth,
+        steer: Default::default(),
     };
+    app.clear = app.config.display.as_deref() != Some("verbose");
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;
     if text.starts_with('/')
@@ -856,6 +959,28 @@ pub fn run() -> Result<ExitCode> {
             if repl { "prompt_input_exit" } else { "other" },
             &mut hook_status,
         );
+        // A helper reports its cost, its own helpers' included, to its parent.
+        if let Some(path) = std::env::var_os("HARN_COST_FILE") {
+            agent.meter.collect_helpers();
+            if let Some(cost) = agent.meter.session_cost().filter(|n| *n > 0.0) {
+                use std::io::Write as _;
+                let path = std::path::PathBuf::from(path);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(dir);
+                }
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .open(path);
+                if let Ok(mut file) = file {
+                    let _ = writeln!(file, "{cost}");
+                }
+            }
+        }
     }
     Ok(code)
 }
