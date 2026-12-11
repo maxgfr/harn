@@ -71,6 +71,23 @@ impl Inspector {
         )
     }
 
+    /// Names of the models pulled on this server.
+    pub fn installed_models(&self) -> Option<Vec<String>> {
+        let mut req = self.agent.get(format!("{}/api/tags", self.base));
+        if let Some(auth) = &self.auth {
+            req = req.header("authorization", auth);
+        }
+        let v = body(req.call().ok()?.into_body())?;
+        Some(
+            v["models"]
+                .as_array()?
+                .iter()
+                .filter_map(|m| m["name"].as_str().or(m["model"].as_str()))
+                .map(String::from)
+                .collect(),
+        )
+    }
+
     pub fn maximum(&self, model: &str) -> Option<u64> {
         let mut req = self
             .agent

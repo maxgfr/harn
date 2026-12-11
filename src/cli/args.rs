@@ -53,6 +53,8 @@ Commands:
   sessions rm ID              Delete a conversation transcript
   resume [ID]                 Pick a recent conversation (or open ID) and continue it in the REPL
   doctor                      Check local setup without model calls
+  model [PROVIDER/MODEL]      Save the default model; without a name, pick from usable models
+                              (a list when output is not a terminal)
   config                      Show ~/.harn/config.json and the default model in use
   config set KEY VALUE        Save a setting (dotted keys; JSON values), e.g. default_model chatgpt/gpt-6.2-sol
   config unset KEY            Remove a setting
@@ -69,7 +71,8 @@ Native customization:
   pricing.models              Override input, output and cache rates in USD per million tokens
   pricing.source              catalogs (default) or llm-models. pricing.fetch=false uses disk only.
   permissions.allow/ask/deny  Combine user and trusted project rules (deny > ask > allow)
-                              By default tools run automatically. Only a terminal REPL can ask.
+                              By default tools run automatically. Only a terminal REPL can ask;
+                              Shift+Tab there makes every tool call ask.
                               --json emits permission_required and exits nonzero on an ask.
   SYSTEM.md, APPEND_SYSTEM.md Replace or extend the base prompt in ~/.harn or trusted .harn
   commands/**/*.md            Invoke with harn '/name args' or in the REPL. /help lists commands.

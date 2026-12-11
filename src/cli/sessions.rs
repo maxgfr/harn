@@ -50,9 +50,14 @@ pub(super) fn list(cwd: &Path, query: &str, json: bool, to_stderr: bool) -> Resu
     Ok(())
 }
 
-/// Show the most recent conversations for this directory and read a number.
-/// Empty conversations and the current one are not offered.
-pub(super) fn pick(cwd: &Path, current: Option<&str>) -> Result<Option<Session>> {
+/// Offer the most recent conversations for this directory, on the full-screen
+/// picker when given, else as a numbered list. Empty conversations and the
+/// current one are not offered.
+pub(super) fn pick(
+    cwd: &Path,
+    current: Option<&str>,
+    picker: Option<&mut super::editor::Tty>,
+) -> Result<Option<Session>> {
     let mut all: Vec<_> = Session::list(cwd)?
         .into_iter()
         .filter(|i| Some(i.session.header.id.as_str()) != current && !i.label().is_empty())
@@ -60,8 +65,9 @@ pub(super) fn pick(cwd: &Path, current: Option<&str>) -> Result<Option<Session>>
     if all.is_empty() {
         return Err("no other conversations in this directory".into());
     }
-    all.truncate(20);
-    for (i, info) in all.iter().enumerate() {
+    all.truncate(if picker.is_some() { 200 } else { 20 });
+    let mut rows = Vec::new();
+    for info in &all {
         let h = &info.session.header;
         // Header timestamps look like 20261210T105243 (UTC).
         let c = &h.created;
@@ -75,15 +81,18 @@ pub(super) fn pick(cwd: &Path, current: Option<&str>) -> Result<Option<Session>>
             (Some(y), Some(m), Some(d), Some(hh), Some(mm)) => format!("{y}-{m}-{d} {hh}:{mm}"),
             _ => c.clone(),
         };
-        eprintln!(
-            "{}",
-            harn::terminal::stderr(&format!(
-                "{:>3}. {date}  {}  {}",
-                i + 1,
-                info.label(),
-                info.model
-            ))
-        );
+        rows.push(harn::terminal::stderr(&format!(
+            "{date}  {}  {}",
+            info.label(),
+            info.model
+        )));
+    }
+    if let Some(tty) = picker {
+        let choice = tty.select("Resume a conversation", &rows, None)?;
+        return Ok(choice.map(|i| all.swap_remove(i).session));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        eprintln!("{:>3}. {row}", i + 1);
     }
     eprint!(
         "Resume which conversation? [1-{}, Enter cancels] ",

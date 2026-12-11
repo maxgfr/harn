@@ -1,4 +1,4 @@
-use super::{Input, ReadEvent, Terminal, edit};
+use super::{Input, Prompt, ReadEvent, Terminal, edit, select};
 use crate::cli::Signals;
 use nix::{
     errno::Errno,
@@ -50,6 +50,11 @@ pub(in crate::cli) fn line_mode<T>(f: impl FnOnce() -> T) -> T {
 }
 
 pub(in crate::cli) fn terminal_width(fd: &impl AsFd) -> usize {
+    terminal_size(fd).0
+}
+
+/// Columns and rows of the terminal, or 80x24 when unknown.
+fn terminal_size(fd: &impl AsFd) -> (usize, usize) {
     let mut size = nix::libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -58,10 +63,9 @@ pub(in crate::cli) fn terminal_width(fd: &impl AsFd) -> usize {
     };
     // SAFETY: TIOCGWINSZ writes a winsize to this valid pointer for the borrowed fd.
     let ok = unsafe { nix::libc::ioctl(fd.as_fd().as_raw_fd(), nix::libc::TIOCGWINSZ, &mut size) };
-    if ok == 0 && size.ws_col > 0 {
-        usize::from(size.ws_col)
-    } else {
-        80
+    match (ok == 0, usize::from(size.ws_col), usize::from(size.ws_row)) {
+        (true, cols, rows) if cols > 0 => (cols, if rows > 0 { rows } else { 24 }),
+        _ => (80, 24),
     }
 }
 
@@ -139,11 +143,7 @@ impl Tty {
         result
     }
 
-    pub(in crate::cli) fn prompt(
-        &mut self,
-        history: Vec<String>,
-        commands: Vec<String>,
-    ) -> io::Result<Input> {
+    pub(in crate::cli) fn prompt(&mut self, prompt: Prompt) -> io::Result<Input> {
         let stdin = io::stdin();
         let saved = tcgetattr(&stdin)?;
         let mut raw = saved.clone();
@@ -151,7 +151,23 @@ impl Tty {
         tcsetattr(&stdin, TCSANOW, &raw)?;
         let mut term = Raw { tty: self, saved };
         term.write("\x1b[?2004h")?;
-        edit(&mut term, history, commands)
+        edit(&mut term, prompt)
+    }
+
+    /// Pick one of `items` on a full-screen list; `None` when cancelled.
+    pub(in crate::cli) fn select(
+        &mut self,
+        title: &str,
+        items: &[String],
+        current: Option<usize>,
+    ) -> io::Result<Option<usize>> {
+        let stdin = io::stdin();
+        let saved = tcgetattr(&stdin)?;
+        let mut raw = saved.clone();
+        cfmakeraw(&mut raw);
+        tcsetattr(&stdin, TCSANOW, &raw)?;
+        let mut term = Raw { tty: self, saved };
+        select(&mut term, title, items, current)
     }
 }
 
@@ -199,6 +215,10 @@ impl Terminal for Raw<'_> {
 
     fn width(&self) -> usize {
         terminal_width(&io::stdout())
+    }
+
+    fn height(&self) -> usize {
+        terminal_size(&io::stdout()).1
     }
 
     fn write(&mut self, text: &str) -> io::Result<()> {

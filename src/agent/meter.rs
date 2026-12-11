@@ -43,6 +43,21 @@ impl Meter {
         self.total(&self.turns).0
     }
 
+    /// Session usage so far, the last request's prompt tokens and the model's
+    /// context window when known.
+    pub fn context(&self, model: &ModelRef) -> (Usage, u64, Option<u64>) {
+        let mut total = Usage::default();
+        for turn in &self.turns {
+            total += turn.usage.unwrap_or_default();
+        }
+        let last = self.turns.last().and_then(|t| t.usage);
+        (
+            total,
+            last.map_or(0, Usage::total_input),
+            self.prices.window(model),
+        )
+    }
+
     pub(super) fn check(&mut self) -> Result<(), ProviderError> {
         if let Some(limit) = self.max_cost_usd {
             let error = match self.session_cost() {

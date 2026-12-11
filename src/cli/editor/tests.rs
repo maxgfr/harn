@@ -36,7 +36,12 @@ fn run(bytes: &[u8]) -> (Input, String) {
     let commands = ["/model", "/models", "/mode", "/review"]
         .map(String::from)
         .into();
-    (edit(&mut term, history, commands).unwrap(), term.output)
+    let prompt = Prompt {
+        history,
+        commands,
+        ..Prompt::default()
+    };
+    (edit(&mut term, prompt).unwrap(), term.output)
 }
 
 #[test]
@@ -127,4 +132,68 @@ fn an_expired_interrupt_starts_a_new_exit_window() {
         run(b"abc\\\x01\rcontinued\r").0,
         Input::Submit("abc\ncontinued".into())
     );
+}
+
+#[test]
+fn footer_lines_sit_under_the_input_and_shift_tab_keeps_the_text() {
+    let mut term = MockTerminal {
+        bytes: b"x\x1b[Z".iter().copied().collect(),
+        output: String::new(),
+    };
+    let prompt = Prompt {
+        footer: vec!["model · tools".into(), "a".repeat(40)],
+        text: "draft ".into(),
+        ..Prompt::default()
+    };
+    assert_eq!(
+        edit(&mut term, prompt).unwrap(),
+        Input::Cycle("draft x".into())
+    );
+    assert!(term.output.starts_with(&format!(
+        "\r\n\x1b[2K\x1b[2mmodel · tools\x1b[0m\r\n\x1b[2K\x1b[2m{}\x1b[0m\x1b[2A",
+        "a".repeat(23)
+    )));
+    assert!(term.output.ends_with("\r\x1b[J"));
+    let mut term = MockTerminal {
+        bytes: b"go\r".iter().copied().collect(),
+        output: String::new(),
+    };
+    let prompt = Prompt {
+        footer: vec!["status".into()],
+        ..Prompt::default()
+    };
+    assert_eq!(edit(&mut term, prompt).unwrap(), Input::Submit("go".into()));
+    assert!(term.output.ends_with("\r\n\x1b[J"));
+}
+
+fn pick(bytes: &[u8], current: Option<usize>) -> (Option<usize>, String) {
+    let mut term = MockTerminal {
+        bytes: bytes.iter().copied().collect(),
+        output: String::new(),
+    };
+    let items = [
+        "zai/glm-5.4",
+        "claude-code/sonnet",
+        "claude-code/opus",
+        "ollama/qwen",
+    ]
+    .map(String::from);
+    let picked = select(&mut term, "Switch model", &items, current).unwrap();
+    (picked, term.output)
+}
+
+#[test]
+fn select_moves_filters_and_restores_the_screen() {
+    let (picked, out) = pick(b"\x1b[B\x1b[B\r", None);
+    assert_eq!(picked, Some(2));
+    assert!(out.starts_with("\x1b[?1049h"));
+    assert!(out.ends_with("\x1b[?25h\x1b[?1049l"));
+    assert_eq!(pick(b"\x1b[A\r", Some(3)).0, Some(2));
+    assert_eq!(pick(b"claude\x1b[B\r", None).0, Some(2));
+    assert_eq!(pick(b"opux\x7fus\r", None).0, None);
+    assert_eq!(pick(b"opux\x7f\r", None).0, Some(2));
+    let (cancelled, out) = pick(b"\x1b[B\x1b", Some(1));
+    assert_eq!(cancelled, None);
+    assert!(out.ends_with("\x1b[?1049l"));
+    assert_eq!(pick(b"zzz\r\x03", None).0, None);
 }

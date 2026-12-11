@@ -1,8 +1,8 @@
 use super::{
     App,
     args::Result,
-    editor::{Input, Tty},
-    history, sessions,
+    editor::{Input, Prompt, Tty},
+    history, models, sessions,
 };
 use harn::auth::{self, Store};
 use std::{
@@ -11,10 +11,10 @@ use std::{
     sync::atomic::Ordering,
 };
 
-const HELP: &str = "/model PROVIDER/MODEL  Switch models (aliases also work)
+const HELP: &str = "/model [PROVIDER/MODEL] Switch models; without a name, pick from usable models
 /reasoning LEVEL       Set reasoning (none|minimal|low|medium|high|xhigh|max)
 /mode freehand|tools   Select the native runtime mode (freehand: one bash tool)
-/models                List available provider routes
+/models                List models usable on this machine
 /login chatgpt         Sign in to ChatGPT
 /new                   Start a fresh conversation
 /skills                List skills, scopes and paths (invoke with /name [args])
@@ -32,10 +32,18 @@ End a line with \\ to continue onto the next line.
 Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
 Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
 Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
-Tab completes slash commands. @path.png (or .jpg, .gif, .webp) attaches an image.
+Tab completes slash commands. Shift+Tab switches approvals between auto (the model decides) and ask.
+@path.png (or .jpg, .gif, .webp) attaches an image.
 Esc or Ctrl-C cancels a running turn. Ctrl-C clears input; twice within two seconds at the prompt exits.";
 
-pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bool> {
+pub(super) fn command(
+    app: &mut App,
+    text: &str,
+    failed: &mut bool,
+    tty: Option<&mut Tty>,
+) -> Result<bool> {
+    // Full-screen pickers need the interactive editor and styled output.
+    let picker = tty.filter(|_| super::ui::rich());
     let (name, arg) = text
         .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim()))
@@ -96,23 +104,37 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
             }
         }
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
-        "/model" => eprintln!(
-            "Model: {} (use /model PROVIDER/MODEL to switch)",
-            harn::terminal::stderr(&app.model.to_string())
-        ),
+        "/model" => match picker {
+            Some(tty) => {
+                let current = app.model.to_string();
+                let list = models::available(&app.config, &current, app.opts.account.as_deref());
+                let rows: Vec<String> = models::rows(&list)
+                    .iter()
+                    .map(|r| harn::terminal::stderr(r))
+                    .collect();
+                if let Some(i) = tty.select("Switch model", &rows, Some(0))?
+                    && i > 0
+                {
+                    app.switch_model(&list[i].0)?;
+                }
+                eprintln!("Model: {}", harn::terminal::stderr(&app.model.to_string()));
+            }
+            None => eprintln!(
+                "Model: {} (use /model PROVIDER/MODEL to switch)",
+                harn::terminal::stderr(&app.model.to_string())
+            ),
+        },
         "/reasoning" if !arg.is_empty() => app.set_reasoning(arg)?,
         "/reasoning" => eprintln!("Reasoning: {}", app.reasoning.as_deref().unwrap_or("unset")),
         "/models" => {
+            let current = app.model.to_string();
+            let list = models::available(&app.config, &current, app.opts.account.as_deref());
+            for row in models::rows(&list) {
+                eprintln!("{}", harn::terminal::stderr(&row));
+            }
             eprintln!(
-                "Providers: anthropic, openai, openrouter, chatgpt, claude-code, zai, deepseek, kimi, qwen, minimax, ollama, lmstudio"
+                "Any provider/model works with /model, for example openrouter/VENDOR/MODEL or lmstudio/MODEL."
             );
-            for name in app.config.providers.keys() {
-                eprintln!("{}", harn::terminal::stderr(name));
-            }
-            for (name, model) in &app.config.aliases {
-                eprintln!("{}", harn::terminal::stderr(&format!("  {name} → {model}")));
-            }
-            eprintln!("Run harn models chatgpt to list models available to your plan.");
         }
         "/login" if arg == "chatgpt" => {
             auth::login(
@@ -131,7 +153,7 @@ pub(super) fn command(app: &mut App, text: &str, failed: &mut bool) -> Result<bo
         "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
         "/resume" => {
             let picked = if arg.is_empty() {
-                sessions::pick(&app.opts.cwd, app.session_id())?
+                sessions::pick(&app.opts.cwd, app.session_id(), picker)?
             } else {
                 Some(harn::session::Session::open(arg)?)
             };
@@ -260,14 +282,98 @@ fn plain_prompt(app: &App, interrupts: &mut usize, failed: &mut bool) -> Result<
     }
 }
 
-fn welcome(app: &App) {
+/// The working directory with the home directory shortened to `~`.
+fn short_cwd(app: &App) -> String {
     let cwd = app.opts.cwd.display().to_string();
-    let cwd = match std::env::var("HOME") {
+    match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && cwd.starts_with(&home) => {
             format!("~{}", &cwd[home.len()..])
         }
         _ => cwd,
-    };
+    }
+}
+
+fn git(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn compact(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// Status lines under the prompt: route and work tree, usage, approval mode.
+fn status_lines(app: &App) -> Vec<String> {
+    let mut route = vec![app.model.to_string()];
+    route.extend(app.reasoning.clone());
+    route.push(
+        (if app.opts.freehand {
+            "freehand"
+        } else {
+            "tools"
+        })
+        .into(),
+    );
+    route.push(short_cwd(app));
+    if let Some(branch) = git(&app.opts.cwd, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        let stat = git(&app.opts.cwd, &["diff", "--shortstat", "HEAD"]).unwrap_or_default();
+        let count = |word: &str| {
+            stat.split(", ")
+                .find(|part| part.contains(word))
+                .and_then(|part| part.split_whitespace().next()?.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        route.push(format!(
+            "⎇ {branch} (+{},-{})",
+            count("insertion"),
+            count("deletion")
+        ));
+    }
+    let mut lines = vec![route.join(" · ")];
+    if let Some(agent) = &app.agent {
+        let (usage, last, window) = agent.meter.context(&agent.model);
+        if usage.total_input() > 0 {
+            let mut parts = Vec::new();
+            if let Some(window) = window.filter(|w| *w > 0) {
+                parts.push(format!("ctx {:.0}%", 100.0 * last as f64 / window as f64));
+            }
+            parts.push(format!("in {}", compact(usage.total_input())));
+            parts.push(format!("out {}", compact(usage.output)));
+            parts.push(format!("cache {:.0}%", usage.cache_percent()));
+            if let Some(cost) = agent.meter.session_cost() {
+                let digits = if cost < 1.0 { 4 } else { 2 };
+                parts.push(format!("session ≈${cost:.digits$}"));
+            }
+            lines.push(parts.join(" · "));
+        }
+    }
+    lines.push(
+        if app.model.provider == "claude-code" {
+            "⏵⏵ the claude CLI handles approvals"
+        } else if app.ask_all {
+            "⏵⏵ ask: approve each tool call (shift+tab to switch)"
+        } else {
+            "⏵⏵ auto: the model decides (shift+tab to switch)"
+        }
+        .into(),
+    );
+    lines.iter().map(|l| harn::terminal::stderr(l)).collect()
+}
+
+fn welcome(app: &App) {
+    let cwd = short_cwd(app);
     let reasoning = app
         .reasoning
         .as_deref()
@@ -315,17 +421,32 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
     }
     let mut failed = false;
     let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
+    let rich = tty.is_some() && super::ui::rich();
+    let mut draft = String::new();
     loop {
         if app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
             break;
         }
         let text = if let Some(tty) = &mut tty {
-            let history = match &app.history {
-                Some(store) => store.recall(&app.opts.cwd)?,
-                None => Vec::new(),
+            let prompt = Prompt {
+                history: match &app.history {
+                    Some(store) => store.recall(&app.opts.cwd)?,
+                    None => Vec::new(),
+                },
+                commands: completions(app),
+                footer: if rich { status_lines(app) } else { Vec::new() },
+                text: std::mem::take(&mut draft),
             };
-            match tty.prompt(history, completions(app))? {
+            match tty.prompt(prompt)? {
                 Input::Submit(text) => text,
+                Input::Cycle(text) => {
+                    app.ask_all = !app.ask_all;
+                    if let Some(agent) = &mut app.agent {
+                        agent.ask_all = app.ask_all;
+                    }
+                    draft = text;
+                    continue;
+                }
                 Input::Eof => break,
                 Input::Interrupted => return Ok(ExitCode::from(130)),
             }
@@ -338,7 +459,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             continue;
         }
         if text.starts_with('/') {
-            match command(app, &text, &mut failed) {
+            match command(app, &text, &mut failed, tty.as_mut()) {
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(e) => {

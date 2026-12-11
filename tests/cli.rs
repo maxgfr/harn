@@ -297,6 +297,79 @@ fn isolated(home: &std::path::Path) -> Command {
 }
 
 #[test]
+fn model_command_lists_usable_routes_and_saves_the_default() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let fake = home.join("claude");
+    std::fs::write(&fake, "#!/bin/sh\necho '9.9.9 (Claude Code)'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let claude = fake.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = isolated(&home)
+            .env("HARN_CLAUDE_BIN", claude)
+            .env("ZAI_API_KEY", "x")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let (ok, list) = run(&["model"]);
+    assert!(ok, "{list}");
+    assert!(
+        list.contains("default model in use: claude-code/sonnet"),
+        "{list}"
+    );
+    for model in ["claude-code/opus", "claude-code/haiku", "zai/glm-5.4"] {
+        assert!(list.contains(model), "{list}");
+    }
+    assert!(!list.contains("anthropic/claude-opus-5-5"), "{list}");
+    let (ok, saved) = run(&["model", "zai/glm-5.4"]);
+    assert!(
+        ok && saved.contains("Default model: zai/glm-5.4"),
+        "{saved}"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join(".harn/config.json")).unwrap()).unwrap();
+    assert_eq!(config["default_model"], "zai/glm-5.4");
+    assert!(
+        run(&["model"])
+            .1
+            .contains("default model in use: zai/glm-5.4")
+    );
+    let (ok, bad) = run(&["model", "nowhere/x"]);
+    assert!(!ok, "{bad}");
+    // Off a terminal, /model keeps printing the current model.
+    let mut repl = isolated(&home)
+        .env("ZAI_API_KEY", "x")
+        .args(["--repl", "-m", "zai/glm-5.4"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    repl.stdin
+        .take()
+        .unwrap()
+        .write_all(b"/model\n/models\n/quit\n")
+        .unwrap();
+    let out = repl.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Model: zai/glm-5.4 (use /model PROVIDER/MODEL to switch)"),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|l| l.contains("zai/glm-5.4 ") && l.ends_with("  current")),
+        "{err}"
+    );
+}
+
+#[test]
 fn config_set_unset_validates_and_drives_the_default_model() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();

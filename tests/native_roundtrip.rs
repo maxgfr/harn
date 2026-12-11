@@ -112,6 +112,45 @@ fn anthropic_tool_roundtrip() {
 }
 
 #[test]
+fn ask_mode_requests_approval_for_every_native_call() {
+    for approve in [false, true] {
+        let (url, handle) = server(vec![
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"write","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"hello.txt\",\"content\":\"hello\"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+                json!({"type":"message_stop"}),
+            ],
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+                json!({"type":"message_stop"}),
+            ],
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let model: ModelRef = "anthropic/test".parse().unwrap();
+        let provider = Box::new(Anthropic::new(model.clone(), url, "test-key"));
+        let mut agent = Agent::new(provider, model, default_tools(), dir.path().into());
+        agent.ask_all = true;
+        let reasons = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = reasons.clone();
+        agent.approval = Some(Box::new(move |request| {
+            seen.lock().unwrap().push(request.reason.clone());
+            approve
+        }));
+        agent.prompt("Write the file.", &mut |_| {}).unwrap();
+        assert_eq!(*reasons.lock().unwrap(), ["ask mode"]);
+        assert_eq!(dir.path().join("hello.txt").exists(), approve);
+        handle.join().unwrap();
+    }
+}
+
+#[test]
 fn openai_tool_roundtrip() {
     let (url, handle) = server(vec![
         vec![

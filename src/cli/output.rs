@@ -6,7 +6,7 @@ use harn::{
 use serde_json::json;
 use std::io::{self, IsTerminal, Write};
 
-use super::{args::Result, ui};
+use super::{args::Result, markdown::Markdown, ui};
 
 pub(super) const PRICE_NOTE: &str =
     "[harn] pricing refresh unavailable. Using saved prices where available.";
@@ -67,7 +67,7 @@ pub struct TurnOutput {
     pub error_seen: bool,
     write_error: Option<Box<dyn std::error::Error>>,
     // Present only when both streams are terminals and styling is allowed.
-    markdown: Option<ui::Markdown>,
+    markdown: Option<Markdown>,
     spinner: Option<ui::Spinner>,
 }
 
@@ -96,7 +96,8 @@ impl TurnOutput {
 
     fn styled(mut self, rich: bool) -> Self {
         if rich {
-            self.markdown = Some(ui::Markdown::default());
+            let width = super::editor::terminal_width(&io::stdout());
+            self.markdown = Some(Markdown::new(width.saturating_sub(1)));
             self.spinner = Some(ui::Spinner::start("Thinking"));
         }
         self

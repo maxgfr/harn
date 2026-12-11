@@ -48,6 +48,8 @@ pub struct Agent {
     pub hooks: Hooks,
     pub hook_interactive: bool,
     pub approval: Option<ApprovalCallback>,
+    /// Ask before every native tool call, as if each matched an `ask` rule.
+    pub ask_all: bool,
     pub hook_source: String,
     hook_started: bool,
     hook_turn: String,
@@ -314,6 +316,7 @@ impl Agent {
             hooks: Hooks::default(),
             hook_interactive: false,
             approval: None,
+            ask_all: false,
             hook_source: "startup".into(),
             hook_started: false,
             hook_turn: String::new(),
@@ -691,7 +694,8 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
-            if !self.hooks.rules.is_empty()
+            if self.ask_all
+                || !self.hooks.rules.is_empty()
                 || self.hooks.has(HookEvent::PreToolUse)
                 || self.hooks.has(HookEvent::PostToolUse)
             {

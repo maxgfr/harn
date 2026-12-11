@@ -50,7 +50,7 @@ fn writable() -> bool {
     }
 }
 
-fn executable(name: &std::ffi::OsStr) -> bool {
+pub(super) fn executable(name: &std::ffi::OsStr) -> bool {
     let path = Path::new(name);
     let ok = |p: &Path| {
         p.metadata()

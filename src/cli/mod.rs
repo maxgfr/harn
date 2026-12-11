@@ -4,6 +4,8 @@ mod editor;
 mod history;
 mod hooks;
 mod keys;
+mod markdown;
+mod models;
 mod output;
 mod repl;
 mod sessions;
@@ -90,14 +92,26 @@ struct Signals {
     last_idle: Mutex<Option<Instant>>,
 }
 
+/// A terminal for the full-screen picker, when input and output are styled terminals.
+fn picker() -> Option<editor::Tty> {
+    (repl::use_editor() && ui::rich())
+        .then(|| editor::Tty::new(Signals::detached()).ok())
+        .flatten()
+}
+
 impl Signals {
-    fn install(interactive: bool, editor: bool) -> Result<Arc<Self>> {
-        let signals = Arc::new(Self {
+    /// Signals with no handler, for pickers whose raw mode reads Ctrl-C as a key.
+    fn detached() -> Arc<Self> {
+        Arc::new(Self {
             cancel: Arc::new(AtomicBool::new(false)),
             active: AtomicBool::new(false),
             prompt_interrupts: AtomicUsize::new(0),
             last_idle: Mutex::new(None),
-        });
+        })
+    }
+
+    fn install(interactive: bool, editor: bool) -> Result<Arc<Self>> {
+        let signals = Self::detached();
         let handle = signals.clone();
         ctrlc::set_handler(move || {
             if !interactive || handle.active.load(Ordering::SeqCst) {
@@ -197,6 +211,8 @@ struct App {
     user_hooks_only: bool,
     interactive: bool,
     undo: Option<undo::Undo>,
+    /// Shift+Tab ask mode: approve every native tool call.
+    ask_all: bool,
 }
 
 /// A transcript's runtime mode. Conversations from before mode records used tools.
@@ -284,6 +300,7 @@ impl App {
             }
             if self.interactive {
                 agent.approval = hooks::approval(self.signals.cancel.clone());
+                agent.ask_all = self.ask_all;
                 agent.hook_interactive = agent.approval.is_some();
             }
             agent.hook_source = self.hook_source.clone();
@@ -602,6 +619,52 @@ pub fn run() -> Result<ExitCode> {
         keys::command(&opts.prompt[1..], &custom)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if command == Some("model") && opts.prompt.len() <= 2 {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
+        let save = |name: &str| -> Result<()> {
+            let model = config.resolve_model(name)?;
+            if !models::known(&config, &model.provider) {
+                return Err(format!("unknown model provider: {}", model.provider).into());
+            }
+            Config::edit("default_model", Some(name))?;
+            eprintln!(
+                "Default model: {}",
+                harn::terminal::stderr(&model.to_string())
+            );
+            Ok(())
+        };
+        if let Some(name) = opts.prompt.get(1) {
+            save(name)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let current = doctor::default_model(&config);
+        let list = models::available(&config, &current, opts.account.as_deref());
+        match picker() {
+            Some(mut tty) => {
+                let rows: Vec<String> = models::rows(&list)
+                    .iter()
+                    .map(|r| harn::terminal::stderr(r))
+                    .collect();
+                if let Some(i) = tty.select("Default model", &rows, Some(0))?
+                    && i > 0
+                {
+                    save(&list[i].0)?;
+                }
+            }
+            None => {
+                println!(
+                    "{}",
+                    harn::terminal::stdout(&format!("default model in use: {current}"))
+                );
+                for row in models::rows(&list[1..]) {
+                    println!("{}", harn::terminal::stdout(&row));
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == Some("usage") {
         opts.usage
             .run(&config, &opts.cwd, &opts.prompt[1..], opts.json)?;
@@ -640,10 +703,12 @@ pub fn run() -> Result<ExitCode> {
         }
         match opts.prompt.get(1) {
             Some(id) => opts.resume = Some(id.clone()),
-            None if io::stdin().is_terminal() => match sessions::pick(&opts.cwd, None)? {
-                Some(session) => opts.resume = Some(session.header.id),
-                None => return Ok(ExitCode::SUCCESS),
-            },
+            None if io::stdin().is_terminal() => {
+                match sessions::pick(&opts.cwd, None, picker().as_mut())? {
+                    Some(session) => opts.resume = Some(session.header.id),
+                    None => return Ok(ExitCode::SUCCESS),
+                }
+            }
             None => return Err("harn resume needs a terminal or a session ID".into()),
         }
         opts.prompt.clear();
@@ -761,6 +826,7 @@ pub fn run() -> Result<ExitCode> {
         agent: None,
         signals,
         undo: None,
+        ask_all: false,
     };
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;
@@ -772,7 +838,7 @@ pub fn run() -> Result<ExitCode> {
             .is_some_and(harn::customization::is_builtin)
     {
         let mut failed = false;
-        keep_reading = repl::command(&mut app, &text, &mut failed)?;
+        keep_reading = repl::command(&mut app, &text, &mut failed, None)?;
         if failed {
             code = ExitCode::FAILURE;
         }

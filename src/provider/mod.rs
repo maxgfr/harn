@@ -448,7 +448,7 @@ fn build(
             "ollama" => ("openai-chat", ollama::DEFAULT_BASE.into(), None),
             "lmstudio" => ("openai-chat", "http://localhost:1234/v1".into(), None),
             name => match crate::config::PRESETS.iter().find(|p| p.0 == name) {
-                Some((_, base, key)) => ("anthropic", base.to_string(), Some(*key)),
+                Some((_, base, key, _)) => ("anthropic", base.to_string(), Some(*key)),
                 None => return Err(ProviderError::new("unknown model provider")),
             },
         }

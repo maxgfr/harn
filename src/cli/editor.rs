@@ -11,6 +11,8 @@ pub(super) enum Input {
     Submit(String),
     Eof,
     Interrupted,
+    /// Shift+Tab: switch the approval mode, keeping the typed text.
+    Cycle(String),
 }
 
 enum ReadEvent {
@@ -23,6 +25,9 @@ enum ReadEvent {
 trait Terminal {
     fn byte(&mut self, escape_pending: bool) -> io::Result<ReadEvent>;
     fn width(&self) -> usize;
+    fn height(&self) -> usize {
+        24
+    }
     fn write(&mut self, text: &str) -> io::Result<()>;
 }
 
@@ -44,6 +49,9 @@ enum Key {
     Home,
     End,
     Delete,
+    PageUp,
+    PageDown,
+    BackTab,
 }
 
 impl Decoder {
@@ -76,6 +84,9 @@ impl Decoder {
                 b"[H" | b"OH" | b"[1~" | b"[7~" => Some(Key::Home),
                 b"[F" | b"OF" | b"[4~" | b"[8~" => Some(Key::End),
                 b"[3~" => Some(Key::Delete),
+                b"[5~" => Some(Key::PageUp),
+                b"[6~" => Some(Key::PageDown),
+                b"[Z" => Some(Key::BackTab),
                 b"[200~" => {
                     self.paste = Some(Vec::new());
                     None
@@ -300,6 +311,7 @@ impl Editor {
             }
             Key::Up => self.navigate(true),
             Key::Down => self.navigate(false),
+            Key::BackTab => return Some(Input::Cycle(self.buffer.iter().collect())),
             Key::Control(18) => {
                 self.search = Some(Search {
                     query: String::new(),
@@ -348,16 +360,35 @@ impl Editor {
     }
 }
 
-fn edit(
-    term: &mut impl Terminal,
-    history: Vec<String>,
-    commands: Vec<String>,
-) -> io::Result<Input> {
+/// What a prompt starts with: recall history, Tab commands, dim status lines
+/// shown under the input, and text to keep editing.
+#[derive(Default)]
+pub(super) struct Prompt {
+    pub history: Vec<String>,
+    pub commands: Vec<String>,
+    pub footer: Vec<String>,
+    pub text: String,
+}
+
+fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
     let mut editor = Editor {
-        history,
-        commands,
+        history: prompt.history,
+        commands: prompt.commands,
+        buffer: prompt.text.chars().collect(),
         ..Editor::default()
     };
+    editor.cursor = editor.buffer.len();
+    let footer = !prompt.footer.is_empty();
+    if footer {
+        let columns = term.width().saturating_sub(1);
+        let mut lines = String::new();
+        for line in &prompt.footer {
+            let line: String = line.chars().take(columns).collect();
+            lines.push_str(&format!("\r\n\x1b[2K\x1b[2m{line}\x1b[0m"));
+        }
+        lines.push_str(&format!("\x1b[{}A", prompt.footer.len()));
+        term.write(&lines)?;
+    }
     let mut decoder = Decoder::default();
     term.write(&editor.render(term.width()))?;
     loop {
@@ -381,10 +412,104 @@ fn edit(
         };
         if let Some(key) = key {
             if let Some(result) = editor.key(key, Instant::now()) {
-                term.write("\r\n")?;
+                // Keep the input line, clear the status lines below it. A mode
+                // switch clears the line too: the next prompt redraws it.
+                term.write(match (&result, footer) {
+                    (Input::Cycle(_), _) => "\r\x1b[J",
+                    (_, true) => "\r\n\x1b[J",
+                    _ => "\r\n",
+                })?;
                 return Ok(result);
             }
             term.write(&editor.render(term.width()))?;
+        }
+    }
+}
+
+/// Leaves the alternate screen and shows the cursor again, even on errors.
+struct Screen<'a, T: Terminal>(&'a mut T);
+
+impl<T: Terminal> Drop for Screen<'_, T> {
+    fn drop(&mut self) {
+        let _ = self.0.write("\x1b[?25h\x1b[?1049l");
+    }
+}
+
+/// Full-screen list on the alternate screen. Arrows move, typing filters,
+/// Enter returns an index into `items`, Esc or Ctrl-C cancels.
+fn select(
+    term: &mut impl Terminal,
+    title: &str,
+    items: &[String],
+    current: Option<usize>,
+) -> io::Result<Option<usize>> {
+    let screen = Screen(term);
+    screen.0.write("\x1b[?1049h\x1b[?25l")?;
+    let mut decoder = Decoder::default();
+    let (mut filter, mut top) = (String::new(), 0);
+    let mut pos = current.unwrap_or(0);
+    loop {
+        let needle = filter.to_lowercase();
+        let shown: Vec<usize> = (0..items.len())
+            .filter(|&i| items[i].to_lowercase().contains(&needle))
+            .collect();
+        pos = pos.min(shown.len().saturating_sub(1));
+        let (height, width) = (screen.0.height(), screen.0.width().saturating_sub(1));
+        let rows = height.saturating_sub(4).max(1);
+        top = top.min(pos).max((pos + 1).saturating_sub(rows));
+        let mut out = format!("\x1b[H\x1b[2J\x1b[1m{title}\x1b[0m");
+        if !filter.is_empty() {
+            out.push_str(&format!("  \x1b[2mfilter: {filter}\x1b[0m"));
+        }
+        out.push_str("\r\n\r\n");
+        for (row, &i) in shown.iter().enumerate().skip(top).take(rows) {
+            let mark = if Some(i) == current { '●' } else { ' ' };
+            let text: String = format!(" {mark} {} ", items[i])
+                .chars()
+                .take(width)
+                .collect();
+            if row == pos {
+                out.push_str(&format!("\x1b[7m{text}\x1b[0m\r\n"));
+            } else {
+                out.push_str(&format!("{text}\r\n"));
+            }
+        }
+        if shown.is_empty() {
+            out.push_str("\x1b[2m   no match\x1b[0m\r\n");
+        }
+        out.push_str(&format!(
+            "\x1b[{height};1H\x1b[2m↑↓ select · enter choose · esc cancel · type to filter\x1b[0m"
+        ));
+        screen.0.write(&out)?;
+        let key = match screen.0.byte(decoder.escape == [27])? {
+            ReadEvent::Byte(b) if decoder.escape == [27] && !matches!(b, b'[' | b'O') => {
+                return Ok(None);
+            }
+            ReadEvent::Byte(b) => decoder.feed(b),
+            ReadEvent::Escape | ReadEvent::Interrupt | ReadEvent::Eof => return Ok(None),
+        };
+        let last = shown.len().saturating_sub(1);
+        match key {
+            Some(Key::Up) => pos = pos.saturating_sub(1),
+            Some(Key::Down) => pos = (pos + 1).min(last),
+            Some(Key::PageUp) => pos = pos.saturating_sub(rows),
+            Some(Key::PageDown) => pos = (pos + rows).min(last),
+            Some(Key::Home) => pos = 0,
+            Some(Key::End) => pos = last,
+            Some(Key::Control(10 | 13)) if !shown.is_empty() => return Ok(Some(shown[pos])),
+            Some(Key::Control(3 | 4 | 7 | 27)) => return Ok(None),
+            Some(Key::Control(8 | 127)) => {
+                filter.pop();
+            }
+            Some(Key::Text(c)) => {
+                filter.push(c);
+                pos = 0;
+            }
+            Some(Key::Paste(text)) => {
+                filter.push_str(text.lines().next().unwrap_or(""));
+                pos = 0;
+            }
+            _ => {}
         }
     }
 }

@@ -230,7 +230,12 @@ impl Agent {
             Ok(c) => c,
             Err(e) => return Ok(ToolOutput::error(e)),
         };
-        let decision = checked.decision.max(final_check.decision);
+        let asked = if self.ask_all {
+            Decision::Ask
+        } else {
+            Decision::Allow
+        };
+        let decision = checked.decision.max(final_check.decision).max(asked);
         if decision == Decision::Deny {
             return Ok(ToolOutput::error("denied by permission rule"));
         }
@@ -252,7 +257,13 @@ impl Agent {
                 } else {
                     format!("[rewritten by hook] original: {original_summary}")
                 },
-                reason: preview_line(pre.ask.as_deref().unwrap_or("permission rule")),
+                reason: preview_line(pre.ask.as_deref().unwrap_or(
+                    if checked.decision.max(final_check.decision) == Decision::Ask {
+                        "permission rule"
+                    } else {
+                        "ask mode"
+                    },
+                )),
             };
             if self.approval.is_none() {
                 on(AgentEvent::PermissionRequired {

@@ -1,4 +1,4 @@
-//! Terminal-only presentation: Markdown styling, a progress spinner and tool previews.
+//! Terminal-only presentation: a progress spinner and tool previews.
 //! Callers use these only when both output streams are terminals, so piped and
 //! JSON output stay byte-identical.
 use std::{
@@ -10,8 +10,6 @@ use std::{
 
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
-const ITALIC: &str = "\x1b[3m";
-const CODE: &str = "\x1b[36m";
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
@@ -22,108 +20,6 @@ pub(super) fn rich() -> bool {
         && io::stderr().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("HARN_PLAIN").is_none()
-}
-
-/// Line-committed Markdown renderer for already filtered model text.
-#[derive(Default)]
-pub(super) struct Markdown {
-    pending: String,
-    fence: Option<String>,
-}
-
-impl Markdown {
-    pub(super) fn push(&mut self, text: &str) -> String {
-        self.pending.push_str(text);
-        let mut out = String::new();
-        while let Some(end) = self.pending.find('\n') {
-            let line: String = self.pending.drain(..=end).collect();
-            out.push_str(&self.line(line.trim_end_matches(['\n', '\r'])));
-            out.push('\n');
-        }
-        out
-    }
-
-    /// Render the unfinished last line, ending it with a newline.
-    pub(super) fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let line = std::mem::take(&mut self.pending);
-        format!("{}\n", self.line(&line))
-    }
-
-    fn line(&mut self, line: &str) -> String {
-        let trimmed = line.trim_start();
-        if let Some(marks) = &self.fence {
-            if trimmed.starts_with(marks.as_str())
-                && trimmed.trim_start_matches('`').trim().is_empty()
-            {
-                self.fence = None;
-                return format!("{DIM}{line}{RESET}");
-            }
-            return format!("{CODE}{line}{RESET}");
-        }
-        if trimmed.starts_with("```") {
-            let marks: String = trimmed.chars().take_while(|&c| c == '`').collect();
-            self.fence = Some(marks);
-            return format!("{DIM}{line}{RESET}");
-        }
-        let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
-            return format!("{BOLD}{}{RESET}", inline(trimmed[hashes..].trim(), BOLD));
-        }
-        if let Some(quote) = trimmed.strip_prefix('>') {
-            return format!(
-                "{DIM}│{RESET} {ITALIC}{}{RESET}",
-                inline(quote.trim_start(), ITALIC)
-            );
-        }
-        if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_') {
-            return format!("{DIM}{}{RESET}", "─".repeat(40));
-        }
-        let indent = &line[..line.len() - trimmed.len()];
-        for bullet in ["- ", "* ", "+ "] {
-            if let Some(item) = trimmed.strip_prefix(bullet) {
-                return format!("{indent}• {}", inline(item, ""));
-            }
-        }
-        format!("{indent}{}", inline(trimmed, ""))
-    }
-}
-
-/// Style `code` and **bold** spans; `base` restores the surrounding style.
-fn inline(text: &str, base: &str) -> String {
-    let mut out = String::new();
-    let (mut code, mut bold) = (false, false);
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if c == '`' {
-            code = !code;
-            out.push_str(if code { CODE } else { RESET });
-            if !code {
-                out.push_str(base);
-                if bold {
-                    out.push_str(BOLD);
-                }
-            }
-            rest = &rest[1..];
-        } else if !code && rest.starts_with("**") {
-            bold = !bold;
-            out.push_str(if bold { BOLD } else { RESET });
-            if !bold {
-                out.push_str(base);
-            }
-            rest = &rest[2..];
-        } else {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-    if code || bold {
-        out.push_str(RESET);
-        out.push_str(base);
-    }
-    out
 }
 
 pub(super) fn tool_line(name: &str, detail: &str) -> String {
@@ -255,36 +151,6 @@ impl Drop for Spinner {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn markdown_styles_complete_lines_only() {
-        let mut md = Markdown::default();
-        assert_eq!(
-            md.push("# Title\nsome `x` and **b"),
-            "\x1b[1mTitle\x1b[0m\n"
-        );
-        assert_eq!(
-            md.push("old**\n"),
-            "some \x1b[36mx\x1b[0m and \x1b[1mbold\x1b[0m\n"
-        );
-        assert_eq!(
-            md.push("- item\n> q\n"),
-            "• item\n\x1b[2m│\x1b[0m \x1b[3mq\x1b[0m\n"
-        );
-        assert_eq!(md.finish(), "");
-    }
-
-    #[test]
-    fn fences_keep_their_content_literal() {
-        let mut md = Markdown::default();
-        let out = md.push("```rust\n# not a heading **x**\n```\nafter\n");
-        assert_eq!(
-            out,
-            "\x1b[2m```rust\x1b[0m\n\x1b[36m# not a heading **x**\x1b[0m\n\x1b[2m```\x1b[0m\nafter\n"
-        );
-        assert_eq!(md.push("tail"), "");
-        assert_eq!(md.finish(), "tail\n");
-    }
 
     #[test]
     fn previews_summarize_first_line() {

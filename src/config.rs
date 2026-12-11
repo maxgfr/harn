@@ -227,28 +227,38 @@ impl Config {
     }
 }
 
-/// Built-in Anthropic-compatible providers: name, base URL and key variable.
-pub const PRESETS: &[(&str, &str, &str)] = &[
-    ("zai", "https://api.z.ai/api/anthropic", "ZAI_API_KEY"),
+/// Built-in Anthropic-compatible providers: name, base URL, key variable and
+/// the model the model picker suggests.
+pub const PRESETS: &[(&str, &str, &str, &str)] = &[
+    (
+        "zai",
+        "https://api.z.ai/api/anthropic",
+        "ZAI_API_KEY",
+        "glm-5.4",
+    ),
     (
         "deepseek",
         "https://api.deepseek.com/anthropic",
         "DEEPSEEK_API_KEY",
+        "deepseek-v4-pro",
     ),
     (
         "kimi",
         "https://api.moonshot.ai/anthropic",
         "MOONSHOT_API_KEY",
+        "kimi-k3.1-pro",
     ),
     (
         "qwen",
         "https://dashscope-intl.aliyuncs.com/apps/anthropic",
         "DASHSCOPE_API_KEY",
+        "qwen4-max",
     ),
     (
         "minimax",
         "https://api.minimax.io/anthropic",
         "MINIMAX_API_KEY",
+        "MiniMax-M4",
     ),
 ];
 

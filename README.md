@@ -73,7 +73,7 @@ harn -m claude-code/sonnet "Explain this project"
 
 For a local model already loaded in Ollama, try `harn -m ollama/qwen3` (replace `qwen3` with a tool-capable name from `ollama list`). Run `harn doctor` to check your setup.
 
-Without `-m`, harn uses the first route it finds: an Anthropic key, a ChatGPT sign-in, an OpenAI or OpenRouter key, then a signed-in Claude CLI. To fix your choice, run `harn config set default_model chatgpt/gpt-6.2-sol` (any model above works).
+Without `-m`, harn uses the first route it finds: an Anthropic key, a ChatGPT sign-in, an OpenAI or OpenRouter key, then a signed-in Claude CLI. To fix your choice, run `harn model` and pick from the models usable on this machine, or name one: `harn model chatgpt/gpt-6.2-sol`.
 
 ## Use
 
@@ -121,14 +121,14 @@ A resumed session uses its original working directory, model and mode unless you
 | REPL command | Action |
 | --- | --- |
 | `/mode [freehand\|tools]` | Show or switch the native runtime mode. The transcript records the switch. |
-| `/model PROVIDER/MODEL` | Switch model (aliases work too). |
+| `/model [PROVIDER/MODEL]` | Switch model (aliases work too). Without a name, pick on a full-screen list of the models usable on this machine. |
 | `/reasoning LEVEL` | Set reasoning effort for subsequent turns; omit LEVEL to show the current setting. |
-| `/models` | List provider routes and aliases. |
+| `/models` | List the models usable on this machine: the ChatGPT plan, the Claude CLI, saved or exported keys, local Ollama models and aliases. |
 | `/login chatgpt` | Sign in to ChatGPT. |
 | `/new` | Start a fresh conversation. |
 | `/skills`, `/<skill-name> [args]` | List skills or ask the model to read and apply one. |
 | `/sessions [QUERY]` | List conversations in this directory, filtered by title or first prompt. |
-| `/resume [ID]` | Pick a recent conversation by number, or open ID, and continue it. |
+| `/resume [ID]` | Pick a recent conversation, or open ID, and continue it. |
 | `/rename TITLE` | Name the current conversation. Listings and pickers show the title. |
 | `/export [PATH]` | Write the active conversation as Markdown, without reasoning. The default `harn-ID.md` is never overwritten; an explicit PATH is replaced. After compaction or a context edit the export shows the active history; the JSONL transcript keeps the original record. |
 | `/history [QUERY]` | List the last 20 matching prompts in this directory. |
@@ -140,7 +140,11 @@ A resumed session uses its original working directory, model and mode unless you
 
 Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`.
 
-Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line (headings, bold, inline code, fenced blocks, lists, quotes), shows a spinner with elapsed time while it waits, and previews each tool result in one line. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
+Pickers (`/model`, `/resume`, `harn model`, `harn resume`) take the whole screen: arrows move, typing filters, Enter chooses and Esc cancels. The conversation itself stays in the terminal's scrollback, so its own search (Cmd+F) works on it.
+
+Under the prompt, dim status lines show the model, reasoning, mode, directory and Git branch with its diff size, then context use, tokens, cache and session cost, then the approval mode. Shift+Tab switches between **auto**, the default, where tools run as the permission rules allow, and **ask**, where every native tool call waits for your approval.
+
+Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. It shows a spinner with elapsed time while it waits, and previews each tool result in one line. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
 `harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
