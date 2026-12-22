@@ -59,10 +59,16 @@ impl Session {
     }
 
     pub fn for_usage(cwd: Option<&Path>) -> io::Result<Vec<Self>> {
+        Ok(Self::for_usage_counted(cwd)?.0)
+    }
+
+    /// Sessions to account for, and how many transcripts are too damaged to tell.
+    pub fn for_usage_counted(cwd: Option<&Path>) -> io::Result<(Vec<Self>, usize)> {
         let root = harn_home()?;
         Self::protect_dirs(&root)?;
         let project = cwd.map(crate::hooks::trust::project_root).transpose()?;
         let mut sessions = Vec::new();
+        let mut damaged = 0;
         for dir in paths(&root.join("sessions"))?
             .into_iter()
             .filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
@@ -71,6 +77,10 @@ impl Session {
                 let session = match Self::from_path(path.clone(), true) {
                     Ok(s) => s,
                     Err(e) => {
+                        // Without one complete line, nothing was ever recorded.
+                        damaged += usize::from(
+                            fs::read(&path).map_or(true, |bytes| bytes.contains(&b'\n')),
+                        );
                         eprintln!(
                             "{}",
                             crate::terminal::stderr(&format!(
@@ -95,7 +105,7 @@ impl Session {
                 }
             }
         }
-        Ok(sessions)
+        Ok((sessions, damaged))
     }
 
     pub fn list(cwd: &Path) -> io::Result<Vec<SessionInfo>> {

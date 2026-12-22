@@ -295,3 +295,53 @@ fn project_filter_includes_sibling_directories_in_git_worktree() {
     );
     assert_eq!(project[0]["sessions"], 2);
 }
+
+#[test]
+fn unreadable_sessions_make_the_report_fail_as_incomplete() {
+    let f = Fixture::new();
+    f.session("a", &f.work, &[turn("ollama", "test", None)]);
+    let run = |args: &[&str]| {
+        let out = f.command().args(args).output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (code, clean, _) = run(&["--json"]);
+    assert_eq!(code, Some(0));
+    assert!(!clean.contains("incomplete"), "{clean}");
+
+    // A file that never received a complete record holds no usage to miss.
+    let empty = f.home.join("sessions/a/20260228T010000_e.jsonl");
+    fs::write(&empty, "").unwrap();
+    assert_eq!(run(&["--json"]).0, Some(0));
+
+    // A damaged record, then a damaged header.
+    f.session("b", &f.work, &[turn("ollama", "test", None), json!("x")]);
+    let damaged = f.home.join("sessions/b/20260228T010000_b.jsonl");
+    for text in [None, Some("broken\n")] {
+        if let Some(text) = text {
+            fs::write(&damaged, text).unwrap();
+        }
+        let (code, stdout, stderr) = run(&["--json"]);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("usage is incomplete: 1 "), "{stderr}");
+        // Still one JSON array, whose rows no longer claim a full cost.
+        let rows: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(rows[0]["turns"], 1);
+        assert_eq!(rows[0]["incomplete"], true);
+        assert!(rows[0]["cost_usd"].is_null());
+        let (code, table, _) = run(&[]);
+        assert_eq!(code, Some(1));
+        assert!(
+            table.contains("0.0000?") && table.contains("Every total may be too low"),
+            "{table}"
+        );
+    }
+    fs::remove_file(f.home.join("sessions/a/20260228T010000_a.jsonl")).unwrap();
+    let (code, stdout, _) = run(&["--json"]);
+    assert_eq!((code, stdout.trim()), (Some(1), "[]"));
+    fs::remove_file(damaged).unwrap();
+    assert_eq!(run(&["--json"]).0, Some(0));
+}

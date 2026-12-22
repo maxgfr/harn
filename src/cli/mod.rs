@@ -768,9 +768,9 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if command == Some("usage") {
-        opts.usage
-            .run(&config, &opts.cwd, &opts.prompt[1..], opts.json)?;
-        return Ok(ExitCode::SUCCESS);
+        return opts
+            .usage
+            .run(&config, &opts.cwd, &opts.prompt[1..], opts.json);
     }
     if matches!(command, Some("hooks" | "trust")) {
         if opts.json {

@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
+    process::ExitCode,
 };
 
 #[derive(Default)]
@@ -66,10 +67,20 @@ struct Row {
     known_cost_usd: f64,
     unknown_turns: usize,
     cost_sources: BTreeSet<String>,
+    /// Some transcripts could not be read, so this row may lack turns.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    incomplete: bool,
 }
 
 impl Options {
-    pub fn run(&self, config: &Config, cwd: &Path, args: &[String], json: bool) -> Result<()> {
+    /// Print the report. The exit code fails when a saved session is missing from it.
+    pub fn run(
+        &self,
+        config: &Config,
+        cwd: &Path,
+        args: &[String],
+        json: bool,
+    ) -> Result<ExitCode> {
         let group = args.first().map_or("daily", String::as_str);
         if args.len() > 1 || !matches!(group, "daily" | "monthly" | "session" | "model") {
             return Err("usage group must be daily, monthly, session or model".into());
@@ -90,7 +101,8 @@ impl Options {
 
         let mut prices = Prices::new(config, harn_home()?);
         let mut rows = BTreeMap::<String, Row>::new();
-        for session in Session::for_usage((!self.all).then_some(cwd))? {
+        let (sessions, mut unread) = Session::for_usage_counted((!self.all).then_some(cwd))?;
+        for session in sessions {
             let mut seen = BTreeSet::new();
             let turns = match session.usage() {
                 Ok(turns) => turns,
@@ -99,6 +111,7 @@ impl Options {
                         "harn: skipped session {}: {e}",
                         session.path.display()
                     ))?;
+                    unread += 1;
                     continue;
                 }
             };
@@ -148,13 +161,23 @@ impl Options {
         let mut rows: Vec<_> = rows.into_values().collect();
         for row in &mut rows {
             row.cache_hit_pct = row.usage.cache_percent();
-            row.cost_usd = (row.unknown_turns == 0).then_some(row.known_cost_usd);
+            row.incomplete = unread > 0;
+            row.cost_usd =
+                (row.unknown_turns == 0 && !row.incomplete).then_some(row.known_cost_usd);
         }
         if json {
-            return super::output::json_line(&rows);
+            super::output::json_line(&rows)?;
+        } else {
+            print_table(group, &rows, terminal_width(&io::stdout()));
         }
-        print_table(group, &rows, terminal_width(&io::stdout()));
-        Ok(())
+        if unread == 0 {
+            return Ok(ExitCode::SUCCESS);
+        }
+        // A JSON error record would end up after the rows, so only stderr and the code tell.
+        super::output::status(&format!(
+            "harn: usage is incomplete: {unread} saved session(s) could not be read; repair or remove the files named above"
+        ))?;
+        Ok(ExitCode::FAILURE)
     }
 }
 
@@ -169,7 +192,7 @@ fn print_table(group: &str, rows: &[Row], width: usize) {
         let cost = format!(
             "{:.4}{}{}",
             r.known_cost_usd,
-            if r.unknown_turns > 0 { "?" } else { "" },
+            if r.cost_usd.is_none() { "?" } else { "" },
             if r.cost_sources.contains("reported") {
                 "*"
             } else {
@@ -220,6 +243,9 @@ fn print_table(group: &str, rows: &[Row], width: usize) {
     }
     if rows.iter().any(|r| r.unknown_turns > 0) {
         println!("? Some turns have unknown prices. USD shows the known subtotal.");
+    }
+    if rows.iter().any(|r| r.incomplete) {
+        println!("? Some saved sessions could not be read. Every total may be too low.");
     }
     if rows.iter().any(|r| r.cost_sources.contains("reported")) {
         println!("* Includes reported Claude Code cost.");
