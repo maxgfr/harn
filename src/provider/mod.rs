@@ -153,6 +153,11 @@ impl ProviderError {
 
     pub(crate) fn stream_error(value: &Value) -> Self {
         let mut e = Self::new("provider reported a streaming error");
+        // OpenRouter reports the HTTP status it could no longer send, e.g. 429 or 502.
+        e.status = value["code"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|code| (400..600).contains(code));
         let kind = value["code"]
             .as_str()
             .or(value["type"].as_str())
@@ -166,7 +171,12 @@ impl ProviderError {
         }
         e.transient = matches!(
             kind,
-            "overloaded_error" | "rate_limit_error" | "server_error" | "rate_limit_exceeded"
+            "overloaded_error"
+                | "rate_limit_error"
+                | "api_error"
+                | "timeout_error"
+                | "server_error"
+                | "rate_limit_exceeded"
         );
         e
     }

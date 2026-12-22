@@ -45,6 +45,29 @@ fn model_ref_parsing() {
 }
 
 #[test]
+fn stream_errors_with_an_http_status_or_a_server_type_are_retried() {
+    let error = |value| ProviderError::stream_error(&value);
+    // OpenRouter: the 200 was already sent, so the status travels in `code`.
+    let gateway = error(serde_json::json!({"code":502,"message":"Provider disconnected"}));
+    assert!(gateway.retryable());
+    assert!(gateway.to_string().contains("HTTP 502"), "{gateway}");
+    assert!(error(serde_json::json!({"code":429,"message":"Rate limit exceeded"})).retryable());
+    for kind in ["api_error", "timeout_error"] {
+        assert!(
+            error(serde_json::json!({"type":kind})).retryable(),
+            "{kind}"
+        );
+    }
+    for value in [
+        serde_json::json!({"code":400}),
+        serde_json::json!({"code":7}),
+        serde_json::json!({"type":"invalid_request_error"}),
+    ] {
+        assert!(!error(value.clone()).retryable(), "{value}");
+    }
+}
+
+#[test]
 fn retry_code_and_excessive_server_delay() {
     let mut err =
         ProviderError::stream_error(&serde_json::json!({"type":"error","code":"server_error"}));
