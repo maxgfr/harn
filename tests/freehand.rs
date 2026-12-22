@@ -867,6 +867,10 @@ fn helper_costs_join_the_session_cost_once() {
     assert!(!file.exists());
     assert_eq!(a.meter.helpers_usd, 0.75);
     assert_eq!(a.meter.session_cost(), Some(0.75));
+    // A helper that cannot price its work makes the whole session unknown.
+    fs::write(&file, "0.5\nunknown\n").unwrap();
+    a.meter.collect_helpers();
+    assert_eq!(a.meter.session_cost(), None);
 }
 
 fn chat_reply(text: &str) -> Vec<Value> {

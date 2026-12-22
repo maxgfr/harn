@@ -5,15 +5,20 @@ use crate::{
 };
 use std::time::SystemTime;
 
+/// What a helper reports instead of a number when it cannot price its work.
+pub const UNKNOWN_COST: &str = "unknown";
+
 #[derive(Default)]
 pub struct Meter {
     pub prices: Prices,
     pub max_cost_usd: Option<f64>,
     pub budget_stopped: bool,
-    /// File helper runs append their session cost to, one number per line.
+    /// File helper runs append their session cost to, one number (or `unknown`) per line.
     pub helpers_file: Option<std::path::PathBuf>,
     /// Cost reported by helper runs so far, part of the session cost.
     pub helpers_usd: f64,
+    /// A helper could not price its own work, so the session cost is unknown.
+    helpers_unknown: bool,
     pub(super) turns: Vec<TurnUsage>,
     pub(super) claude_total: f64,
     prompt_start: usize,
@@ -44,7 +49,10 @@ impl Meter {
     }
 
     pub fn session_cost(&self) -> Option<f64> {
-        self.total(&self.turns).0.map(|n| n + self.helpers_usd)
+        self.total(&self.turns)
+            .0
+            .filter(|_| !self.helpers_unknown)
+            .map(|n| n + self.helpers_usd)
     }
 
     /// Add the costs helper runs reported since the last call.
@@ -59,6 +67,7 @@ impl Meter {
         }
         let text = std::fs::read_to_string(&taken).unwrap_or_default();
         let _ = std::fs::remove_file(&taken);
+        self.helpers_unknown |= text.lines().any(|line| line.trim() == UNKNOWN_COST);
         self.helpers_usd += text
             .lines()
             .filter_map(|line| line.trim().parse::<f64>().ok())

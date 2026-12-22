@@ -365,6 +365,7 @@ impl App {
         let priced = self.opts.freehand
             || !self.opts.quiet
             || self.opts.json
+            || std::env::var_os("HARN_COST_FILE").is_some()
             || agent.meter.max_cost_usd.is_some();
         if priced && !agent.meter.prices.configured() {
             agent.meter.prices =
@@ -973,7 +974,9 @@ pub fn run() -> Result<ExitCode> {
         // A helper reports its cost, its own helpers' included, to its parent.
         if let Some(path) = std::env::var_os("HARN_COST_FILE") {
             agent.meter.collect_helpers();
-            if let Some(cost) = agent.meter.session_cost().filter(|n| *n > 0.0) {
+            let cost = agent.meter.session_cost();
+            if cost != Some(0.0) {
+                let cost = cost.map_or(harn::agent::UNKNOWN_COST.into(), |n| n.to_string());
                 use std::io::Write as _;
                 let path = std::path::PathBuf::from(path);
                 if let Some(dir) = path.parent() {
