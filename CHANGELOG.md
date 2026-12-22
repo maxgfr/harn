@@ -1,3 +1,19 @@
+## [2.5.2](https://github.com/maxgfr/harn/compare/v2.5.1...v2.5.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **agent:** keep the session cost unknown when a helper could not price its work ([035d683](https://github.com/maxgfr/harn/commit/035d6839f2df0aea345e79fb10f9045efb6922a7))
+* **bench:** reject answers that call SYNC_WAIT ignored ([677c1c5](https://github.com/maxgfr/harn/commit/677c1c51ecc68dc8d03b20cfe8ed7267a4bb4f41))
+* **cli:** never run piped text as a host command ([b580125](https://github.com/maxgfr/harn/commit/b5801259ecd1e5a2cb3675b9717d766e2aefa3b7))
+* **config:** refuse a sandbox, alias or provider API that no run accepts ([02e1ca5](https://github.com/maxgfr/harn/commit/02e1ca5fe4d62730db10f2fa11b5e33a55eacd6d))
+* **provider:** return interleaved fragments to their own tool call ([f0c7dd1](https://github.com/maxgfr/harn/commit/f0c7dd1fb77187f7081bcb12e9d450787e8ff2fa))
+* **session:** keep a conversation in use from being removed ([a368653](https://github.com/maxgfr/harn/commit/a368653d1d8d55a9621405688d9f0a2684e76c96))
+* **session:** preview a conversation that opens with a large prompt ([38ae9ef](https://github.com/maxgfr/harn/commit/38ae9ef39d7710ae597e1c8fde428473c3fb6a7d))
+* **session:** refuse /resume with --no-session ([769fc9d](https://github.com/maxgfr/harn/commit/769fc9d6aa2c04466bff19f6fafd98ee2d021191))
+* **undo:** act only on the recorded files and report each one ([0a7a4db](https://github.com/maxgfr/harn/commit/0a7a4dbaf9b3e11a5336829c401fd2be6b338566))
+* **usage:** say when a saved session is missing from the totals ([aff86fa](https://github.com/maxgfr/harn/commit/aff86fa7008ea5d8edf674ceae1d3b963a69eb55))
+
 ## [2.5.1](https://github.com/maxgfr/harn/compare/v2.5.0...v2.5.1) (2026-12-22)
 
 
