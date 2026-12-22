@@ -219,20 +219,63 @@ pub(super) fn command(
         "/undo" => {
             let undo = app
                 .undo
-                .as_ref()
+                .as_mut()
                 .ok_or("nothing to undo (needs a git repository)")?;
             if undo.is_empty() {
                 return Err("the last turn changed no files".into());
             }
-            for path in undo.apply()? {
-                eprintln!("removed {}", harn::terminal::stderr(&path));
+            let report = undo.apply()?;
+            let show = |verb: &str, path: &std::path::Path, why: &str| {
+                let line = format!("{verb} {}{why}", path.display());
+                eprintln!("{}", harn::terminal::stderr(&line));
+            };
+            for path in &report.removed {
+                show("removed", path, "");
             }
-            app.undo = None;
-            eprintln!("Restored files changed by the last turn");
-            if let Some(agent) = &mut app.agent {
-                agent.note(
-                    "The user ran /undo: harn reverted the file changes of the previous turn.",
-                )?;
+            for path in &report.restored {
+                show("restored", path, "");
+            }
+            for (path, why) in &report.left {
+                show("not reverted:", path, &format!(" ({why})"));
+            }
+            let left = report.left.len();
+            let done = report.removed.len() + report.restored.len();
+            if left == 0 {
+                app.undo = None;
+                eprintln!(
+                    "{}",
+                    if done > 0 {
+                        "Restored files changed by the last turn"
+                    } else {
+                        "Files are already as they were before the last turn"
+                    }
+                );
+            }
+            if let Some(agent) = &mut app.agent
+                && (left == 0 || done > 0)
+            {
+                let mut note =
+                    "The user ran /undo: harn reverted the file changes of the previous turn."
+                        .to_string();
+                if left > 0 {
+                    let kept: Vec<_> = report
+                        .left
+                        .iter()
+                        .map(|(path, _)| path.display().to_string())
+                        .collect();
+                    note.push_str(&format!(
+                        " These paths stayed as they were: {}",
+                        kept.join(", ")
+                    ));
+                }
+                agent.note(&note)?;
+            }
+            if left > 0 {
+                return Err(format!(
+                    "{left} of {} changed files not reverted; fix the cause and run /undo again",
+                    left + done
+                )
+                .into());
             }
         }
         "/compact" => {

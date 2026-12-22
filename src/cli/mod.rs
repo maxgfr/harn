@@ -569,8 +569,8 @@ impl App {
         if agent.meter.prices.take_failure() {
             output::status(output::PRICE_NOTE)?;
         }
-        if let Some(before) = before {
-            self.undo = undo::finish(before);
+        if self.interactive && !compact {
+            self.undo = before.and_then(undo::finish);
         }
         Ok(if cancelled && !json {
             ExitCode::from(130)

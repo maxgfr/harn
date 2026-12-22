@@ -1,13 +1,25 @@
 //! `/undo`: revert the files a turn changed in a git repository.
+use nix::{
+    fcntl::{AtFlags, OFlag, openat},
+    sys::stat::{Mode, fstatat},
+    unistd::{UnlinkatFlags, unlinkat},
+};
 use std::{
-    io::Write,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs::{File, Metadata},
+    io::{self, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    time::SystemTime,
 };
 
 /// Non-ignored files before a turn, held in a private git index.
 pub(super) struct Snapshot {
     root: PathBuf,
+    /// The repository folder itself, whatever its path leads to later.
+    dir: File,
     index: tempfile::NamedTempFile,
     tree: String,
 }
@@ -15,11 +27,57 @@ pub(super) struct Snapshot {
 /// What a turn changed: paths to restore from the snapshot and paths it created.
 pub(super) struct Undo {
     before: Snapshot,
-    restore: Vec<String>,
-    created: Vec<String>,
+    /// The folders that led to those paths when the turn ended.
+    folders: HashMap<PathBuf, FolderId>,
+    restore: Vec<PathBuf>,
+    created: Vec<PathBuf>,
 }
 
-fn git(dir: &Path, index: Option<&Path>, args: &[&str], input: &[u8]) -> Option<String> {
+/// What one `/undo` did. Paths in `left` stay in the undo for another try.
+#[derive(Default)]
+pub(super) struct Report {
+    pub restored: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+    pub left: Vec<(PathBuf, String)>,
+}
+
+/// A folder stays the same when it is neither moved away nor replaced. The birth
+/// time tells apart a new folder that reuses the inode of a deleted one.
+type FolderId = (u64, u64, Option<SystemTime>);
+
+fn folder_id(meta: &Metadata) -> FolderId {
+    (meta.dev(), meta.ino(), meta.created().ok())
+}
+
+/// Open the parent folder of a repository path without following any link, checking
+/// each folder on the way.
+fn parent(
+    root: &File,
+    path: &Path,
+    check: &mut dyn FnMut(&Path, FolderId) -> bool,
+) -> io::Result<File> {
+    let replaced = || io::Error::other("its folder was moved or replaced");
+    let mut dir = root.try_clone()?;
+    let mut walked = PathBuf::new();
+    for part in path.parent().into_iter().flat_map(Path::components) {
+        let Component::Normal(part) = part else {
+            return Err(io::Error::other("invalid path"));
+        };
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        dir = match openat(&dir, part, flags, Mode::empty()) {
+            Ok(fd) => fd.into(),
+            Err(nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR) => return Err(replaced()),
+            Err(e) => return Err(e.into()),
+        };
+        walked.push(part);
+        if !check(&walked, folder_id(&dir.metadata()?)) {
+            return Err(replaced());
+        }
+    }
+    Ok(dir)
+}
+
+fn git(dir: &Path, index: Option<&Path>, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     let mut command = Command::new("git");
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
@@ -34,25 +92,36 @@ fn git(dir: &Path, index: Option<&Path>, args: &[&str], input: &[u8]) -> Option<
         .ok()?;
     child.stdin.take()?.write_all(input).ok()?;
     let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status.success().then_some(out.stdout)
+}
+
+/// The path git printed on one line.
+fn printed(out: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(out.strip_suffix(b"\n").unwrap_or(out)))
+}
+
+fn fields(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|b| *b == 0).filter(|s| !s.is_empty())
 }
 
 /// Record the work tree without touching refs, the real index or the stash list.
 pub(super) fn snapshot(cwd: &Path) -> Option<Snapshot> {
     let root = git(cwd, None, &["rev-parse", "--show-toplevel"], b"")?;
-    let root = PathBuf::from(root.trim_end());
+    let root = printed(&root).to_owned();
     let index = tempfile::NamedTempFile::new().ok()?;
     // Start from the real index so unchanged files keep their cached stat data.
     let real = git(&root, None, &["rev-parse", "--git-path", "index"], b"")?;
-    let _ = std::fs::copy(root.join(real.trim_end()), index.path());
+    if std::fs::copy(root.join(printed(&real)), index.path()).is_err() {
+        // Nothing was ever added: git refuses an empty file but creates a missing one.
+        let _ = std::fs::remove_file(index.path());
+    }
     git(&root, Some(index.path()), &["add", "-A"], b"")?;
     let tree = git(&root, Some(index.path()), &["write-tree"], b"")?;
     Some(Snapshot {
+        dir: File::open(&root).ok()?,
         root,
         index,
-        tree: tree.trim_end().into(),
+        tree: String::from_utf8(tree).ok()?.trim_end().into(),
     })
 }
 
@@ -67,9 +136,16 @@ pub(super) fn finish(before: Snapshot) -> Option<Undo> {
         b"",
     )?;
     let (mut restore, mut created) = (Vec::new(), Vec::new());
-    let mut fields = diff.split('\0').filter(|s| !s.is_empty());
+    let mut folders = HashMap::new();
+    let mut fields = fields(&diff);
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        if status == "A" {
+        let path = Path::new(OsStr::from_bytes(path));
+        // A folder that is missing or unreadable now is simply not recorded.
+        let _ = parent(&before.dir, path, &mut |folder, id| {
+            folders.insert(folder.to_owned(), id);
+            true
+        });
+        if status == b"A" {
             &mut created
         } else {
             &mut restore
@@ -78,6 +154,7 @@ pub(super) fn finish(before: Snapshot) -> Option<Undo> {
     }
     Some(Undo {
         before,
+        folders,
         restore,
         created,
     })
@@ -88,24 +165,121 @@ impl Undo {
         self.restore.is_empty() && self.created.is_empty()
     }
 
-    /// Restore changed files and remove created ones. Returns the removed paths.
-    pub(super) fn apply(&self) -> Result<Vec<String>, String> {
+    fn parent(&self, path: &Path) -> io::Result<File> {
+        parent(&self.before.dir, path, &mut |folder, id| {
+            self.folders.get(folder).is_none_or(|known| *known == id)
+        })
+    }
+
+    /// Remove a created path. False when it is already gone.
+    fn remove(&self, path: &Path) -> io::Result<bool> {
+        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+        let name = path.file_name().unwrap_or_default();
+        let removed = self
+            .parent(path)
+            .and_then(|dir| Ok(unlinkat(&dir, name, UnlinkatFlags::NoRemoveDir)?));
+        match removed {
+            Ok(()) => Ok(true),
+            Err(e) if gone(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Check that writing a path back touches nothing else: git would empty a folder
+    /// found in its place and replace a link found on the way.
+    fn writable(&self, path: &Path) -> io::Result<()> {
+        let name = path.file_name().unwrap_or_default();
+        let found = self
+            .parent(path)
+            .and_then(|dir| Ok(fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?));
+        match found {
+            Ok(stat) if stat.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR => {
+                Err(io::Error::other("a folder is in its place"))
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Tracked paths whose work tree content is not the one from before the turn.
+    fn differing(&self) -> Result<HashSet<PathBuf>, String> {
         let snap = &self.before;
-        let paths: Vec<u8> = self
-            .restore
-            .iter()
-            .flat_map(|p| [p.as_bytes(), b"\0"].concat())
-            .collect();
-        let args = ["checkout-index", "--force", "-z", "--stdin"];
-        git(&snap.root, Some(snap.index.path()), &args, &paths)
-            .ok_or("git checkout-index failed")?;
-        let mut removed = Vec::new();
+        let index = Some(snap.index.path());
+        // Exits nonzero when a file differs; diff-files then names it.
+        let _ = git(&snap.root, index, &["update-index", "-q", "--refresh"], b"");
+        let args = ["diff-files", "--name-only", "-z"];
+        let out = git(&snap.root, index, &args, b"").ok_or("git diff-files failed")?;
+        Ok(fields(&out)
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect())
+    }
+
+    /// Restore changed files and remove created ones. What fails stays for another try.
+    pub(super) fn apply(&mut self) -> Result<Report, String> {
+        let known = self.before.dir.metadata().map_err(|e| e.to_string())?;
+        if !std::fs::metadata(&self.before.root)
+            .is_ok_and(|now| folder_id(&now) == folder_id(&known))
+        {
+            return Err("the repository folder was moved or replaced".into());
+        }
+        let mut report = Report::default();
+        // Created paths go first: one may stand where a changed file has to return.
+        let returning: HashSet<&Path> = self.restore.iter().map(PathBuf::as_path).collect();
         for path in &self.created {
-            if std::fs::remove_file(snap.root.join(path)).is_ok() {
-                removed.push(path.clone());
+            match self.remove(path) {
+                Ok(true) => {
+                    report.removed.push(path.clone());
+                    for folder in path.ancestors().skip(1) {
+                        if !folder.ancestors().any(|file| returning.contains(file)) {
+                            break;
+                        }
+                        let _ = std::fs::remove_dir(self.before.root.join(folder));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => report.left.push((path.clone(), e.to_string())),
             }
         }
-        Ok(removed)
+        self.created = report.left.iter().map(|(path, _)| path.clone()).collect();
+
+        let changed = match self.differing() {
+            Ok(changed) => changed,
+            Err(e) => {
+                let kept = self.restore.iter().map(|path| (path.clone(), e.clone()));
+                report.left.extend(kept);
+                return Ok(report);
+            }
+        };
+        self.restore.retain(|path| changed.contains(path));
+        let mut input = Vec::new();
+        let mut asked = Vec::new();
+        for path in &self.restore {
+            match self.writable(path) {
+                Ok(()) => {
+                    input.extend_from_slice(path.as_os_str().as_bytes());
+                    input.push(0);
+                    asked.push(path.clone());
+                }
+                Err(e) => report.left.push((path.clone(), e.to_string())),
+            }
+        }
+        if !asked.is_empty() {
+            let args = ["checkout-index", "--force", "-z", "--stdin"];
+            let index = Some(self.before.index.path());
+            // One failure does not stop the others: look at the files, not at the exit code.
+            let _ = git(&self.before.root, index, &args, &input);
+            let changed = self.differing();
+            for path in asked {
+                if changed.as_ref().map_or(true, |c| c.contains(&path)) {
+                    report.left.push((path, "git could not restore it".into()));
+                } else {
+                    report.restored.push(path);
+                }
+            }
+        }
+        let done: HashSet<&PathBuf> = report.restored.iter().collect();
+        self.restore.retain(|path| !done.contains(path));
+        Ok(report)
     }
 }
 
@@ -142,13 +316,16 @@ mod tests {
         write("sub/new", "x");
         write("ignored", "keep");
         git(&root, None, &["add", "sub/new"], b"").unwrap();
-        let undo = finish(before).unwrap();
+        let mut undo = finish(before).unwrap();
         assert!(!undo.is_empty());
 
         // Changes after the turn belong to the user.
         write("mine", "edited\n");
         write("export.md", "kept");
-        assert_eq!(undo.apply().unwrap(), vec!["sub/new".to_string()]);
+        let report = undo.apply().unwrap();
+        assert_eq!(report.removed, [Path::new("sub/new")]);
+        assert_eq!(report.restored, [Path::new("notes"), Path::new("tracked")]);
+        assert!(report.left.is_empty() && undo.is_empty());
         let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
         assert_eq!(read("tracked"), "two\n");
         assert_eq!(read("notes"), "draft\n");
@@ -156,5 +333,116 @@ mod tests {
         assert_eq!(read("conf"), "local\n");
         assert_eq!(read("export.md"), "kept");
         assert!(root.join("ignored").exists() && !root.join("sub/new").exists());
+    }
+
+    /// A repository with one commit-free turn: `build/old` changes, `build/out` is new.
+    fn turn() -> (tempfile::TempDir, PathBuf, Undo) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        let root = root.canonicalize().unwrap();
+        git(&root, None, &["init", "-q"], b"").unwrap();
+        std::fs::write(root.join("build/old"), "before\n").unwrap();
+        let before = snapshot(&root).unwrap();
+        std::fs::write(root.join("build/old"), "after the turn\n").unwrap();
+        std::fs::write(root.join("build/out"), "generated\n").unwrap();
+        let undo = finish(before).unwrap();
+        (dir, root, undo)
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn left(report: &Report) -> Vec<&str> {
+        let mut paths: Vec<_> = report.left.iter().map(|l| l.0.to_str().unwrap()).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn never_reaches_files_through_a_replaced_folder() {
+        for link in [true, false] {
+            let (dir, root, mut undo) = turn();
+            // The user moves the folder and puts another one, or a link, in its place.
+            std::fs::rename(root.join("build"), root.join("moved")).unwrap();
+            let other = if link {
+                let other = dir.path().join("other");
+                std::os::unix::fs::symlink(&other, root.join("build")).unwrap();
+                other
+            } else {
+                root.join("build")
+            };
+            std::fs::create_dir(&other).unwrap();
+            for name in ["old", "out"] {
+                std::fs::write(other.join(name), "mine\n").unwrap();
+            }
+            let report = undo.apply().unwrap();
+            assert_eq!(left(&report), ["build/old", "build/out"]);
+            assert!(report.restored.is_empty() && report.removed.is_empty());
+            assert_eq!(read(other.join("old")), "mine\n");
+            assert_eq!(read(other.join("out")), "mine\n");
+            assert_eq!(root.join("build").is_symlink(), link);
+
+            // Once the folder is back, the same undo works.
+            if link {
+                std::fs::remove_file(root.join("build")).unwrap();
+            } else {
+                std::fs::remove_dir_all(root.join("build")).unwrap();
+            }
+            std::fs::rename(root.join("moved"), root.join("build")).unwrap();
+            let report = undo.apply().unwrap();
+            assert!(report.left.is_empty() && undo.is_empty());
+            assert_eq!(read(root.join("build/old")), "before\n");
+            assert!(!root.join("build/out").exists());
+        }
+    }
+
+    #[test]
+    fn failures_are_reported_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, mut undo) = turn();
+        std::fs::write(root.join("build/old"), "read-only folder\n").unwrap();
+        let mode = |m| {
+            let permissions = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(root.join("build"), permissions).unwrap();
+        };
+        mode(0o555);
+        // Root ignores permissions.
+        if std::fs::write(root.join("build/probe"), "").is_ok() {
+            return;
+        }
+        let report = undo.apply().unwrap();
+        assert_eq!(left(&report), ["build/old", "build/out"]);
+        assert!(report.restored.is_empty() && report.removed.is_empty());
+        assert!(root.join("build/out").exists() && !undo.is_empty());
+        mode(0o755);
+        let report = undo.apply().unwrap();
+        assert_eq!(report.restored, [Path::new("build/old")]);
+        assert_eq!(report.removed, [Path::new("build/out")]);
+        assert!(undo.is_empty());
+        assert_eq!(read(root.join("build/old")), "before\n");
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_folder_returns_without_erasing_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, None, &["init", "-q"], b"").unwrap();
+        std::fs::write(root.join("a"), "file\n").unwrap();
+        let before = snapshot(&root).unwrap();
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/new"), "x").unwrap();
+        let mut undo = finish(before).unwrap();
+        std::fs::write(root.join("a/mine"), "keep\n").unwrap();
+        let report = undo.apply().unwrap();
+        assert_eq!(left(&report), ["a"]);
+        assert_eq!(report.removed, [Path::new("a/b/new")]);
+        assert_eq!(read(root.join("a/mine")), "keep\n");
+        std::fs::remove_file(root.join("a/mine")).unwrap();
+        std::fs::remove_dir(root.join("a")).unwrap();
+        undo.apply().unwrap();
+        assert_eq!(read(root.join("a")), "file\n");
     }
 }
