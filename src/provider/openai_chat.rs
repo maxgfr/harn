@@ -133,6 +133,32 @@ struct Call {
     started: bool,
 }
 
+/// The call a delta belongs to. Some compatible servers send every parallel call under
+/// one index (or none): a second complete id and name then starts another call.
+fn call_slot<'a>(
+    calls: &'a mut BTreeMap<(u64, usize), Call>,
+    index: u64,
+    delta: &Value,
+) -> Result<&'a mut Call, ProviderError> {
+    let last = calls
+        .range((index, 0)..=(index, usize::MAX))
+        .next_back()
+        .map(|((_, n), c)| {
+            let id = delta["id"].as_str().unwrap_or("");
+            let name = delta["function"]["name"].as_str().unwrap_or("");
+            let another = !id.is_empty()
+                && !name.is_empty()
+                && !c.id.is_empty()
+                && !c.name.is_empty()
+                && c.id != id;
+            n + usize::from(another)
+        });
+    if calls.len() > super::MAX_ITEMS {
+        return Err(ProviderError::new("too many tool calls"));
+    }
+    Ok(calls.entry((index, last.unwrap_or(0))).or_default())
+}
+
 fn merge_details(
     details: &mut BTreeMap<u64, Value>,
     deltas: &[Value],
@@ -196,7 +222,7 @@ impl Provider for OpenAiChat {
                 api: "openai-chat".into(),
                 ..Default::default()
             });
-            let mut calls = BTreeMap::<u64, Call>::new();
+            let mut calls = BTreeMap::<(u64, usize), Call>::new();
             let mut text = String::new();
             let mut thinking = String::new();
             let mut details = BTreeMap::new();
@@ -256,13 +282,16 @@ impl Provider for OpenAiChat {
                         return Err(ProviderError::new("too many tool deltas"));
                     }
                     for delta in deltas {
-                        let c = calls
-                            .entry(super::item_index(delta["index"].as_u64().unwrap_or(0))?)
-                            .or_default();
-                        if let Some(id) = delta["id"].as_str() {
+                        let index = super::item_index(delta["index"].as_u64().unwrap_or(0))?;
+                        let c = call_slot(&mut calls, index, delta)?;
+                        let repeated = !c.id.is_empty() && delta["id"] == c.id.as_str();
+                        if let Some(id) = delta["id"].as_str().filter(|_| !repeated) {
                             c.id.push_str(id);
                         }
-                        if let Some(name) = delta["function"]["name"].as_str() {
+                        if let Some(name) = delta["function"]["name"]
+                            .as_str()
+                            .filter(|name| !repeated || c.name != *name)
+                        {
                             c.name.push_str(name);
                         }
                         if !c.started && !c.id.is_empty() && !c.name.is_empty() {

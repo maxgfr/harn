@@ -221,3 +221,45 @@ fn completed_tool_item_resolves_a_prior_in_progress_snapshot() {
     assert_eq!(message.stop_reason, Some(StopReason::ToolUse));
     server.join().unwrap();
 }
+
+#[test]
+fn chat_keeps_parallel_calls_apart_under_one_index() {
+    let call = |id: &str, name: &str, args: &str| json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args}}]}}]});
+    let end = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+    let (url, server) = mock::server(vec![
+        // Every call under index 0.
+        vec![
+            call("a", "read", r#"{"path":"one"}"#),
+            call("b", "read", r#"{"path":"two"}"#),
+            end.clone(),
+            json!("[DONE]"),
+        ],
+        // The id and the name repeated in each fragment.
+        vec![
+            call("a", "read", r#"{"path":"#),
+            call("a", "read", r#""one"}"#),
+            end,
+            json!("[DONE]"),
+        ],
+    ]);
+    let chat = OpenAiChat::new("custom/a".parse().unwrap(), &url, None);
+    let calls = || {
+        chat.stream(&request(), &mut |_| {}, &AtomicBool::new(false))
+            .unwrap()
+            .content
+            .into_iter()
+            .map(|b| match b {
+                Block::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => (id, name, arguments),
+                other => panic!("unexpected block {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |id: &str, path: &str| (id.into(), "read".into(), json!({"path":path}));
+    assert_eq!(calls(), vec![expected("a", "one"), expected("b", "two")]);
+    assert_eq!(calls(), vec![expected("a", "one")]);
+    server.join().unwrap();
+}
