@@ -300,7 +300,7 @@ impl Rule {
 }
 
 fn unclassified<'a>(rules: impl Iterator<Item = &'a Rule>, raw: &str) -> Decision {
-    let literal = raw.replace(['\'', '"'], "");
+    let literal = raw.replace(['\'', '"', '\\'], "");
     let tokens: Vec<_> = literal
         .split(|c: char| c.is_whitespace() || "|&;<>()`".contains(c))
         .filter(|s| !s.is_empty())
@@ -546,6 +546,7 @@ mod tests {
             ("echo $(date) && rm build", Deny, false),
             ("bash -c 'git remote push'", Allow, false),
             ("cd src && echo rm", Allow, false),
+            ("cd $DIR && \\rm -rf build", Deny, false),
         ] {
             let check = bash_decision(rules.0.iter(), command);
             assert_eq!(
