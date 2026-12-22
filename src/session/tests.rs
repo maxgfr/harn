@@ -307,3 +307,19 @@ fn a_session_in_use_cannot_be_removed() {
     assert!(!path.exists() && !sidecar.exists());
 }
 
+#[test]
+fn previews_find_the_first_line_of_a_large_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let model = "test/m".parse().unwrap();
+    let session = Session::create_at(root.path(), root.path(), &model).unwrap();
+    session.append_system(&"s".repeat(200_000)).unwrap();
+    let prompt = format!("résumé\n{}", "x".repeat(140_000));
+    session
+        .append_message(&Message::text(Role::User, prompt))
+        .unwrap();
+    session
+        .append_message(&Message::text(Role::User, "second"))
+        .unwrap();
+    let list = Session::list_at(root.path(), root.path()).unwrap();
+    assert_eq!(list[0].first_user_line, "résumé");
+}

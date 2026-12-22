@@ -173,14 +173,12 @@ impl Session {
         let mut line = Vec::new();
         let mut first_user_line = None;
         let mut title = None;
-        let mut scanned = 0;
         while reader.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-            scanned += line.len();
             if line.starts_with(br#"{"type":"title""#) {
                 if let Ok(Entry::Title { title: t }) = serde_json::from_slice(&line) {
                     title = Some(t);
                 }
-            } else if first_user_line.is_none() && scanned <= 128 * 1024 {
+            } else if first_user_line.is_none() {
                 match serde_json::from_slice(&line)
                     .map_err(|_| invalid("invalid session record"))?
                 {
