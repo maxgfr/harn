@@ -828,10 +828,18 @@ pub fn run() -> Result<ExitCode> {
     }
     let repl = opts.repl || (opts.prompt.is_empty() && io::stdin().is_terminal());
     let mut text = opts.prompt.join(" ");
+    // Only arguments name a host command. Text from a pipe is always a prompt.
+    let builtin = text
+        .split_whitespace()
+        .next()
+        .filter(|name| text.starts_with('/') && harn::customization::is_builtin(name))
+        .map(str::to_owned);
+    let mut has_piped = false;
     if !repl && !io::stdin().is_terminal() {
         let mut piped = String::new();
         io::stdin().read_to_string(&mut piped)?;
         if !piped.trim().is_empty() {
+            has_piped = true;
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -933,13 +941,13 @@ pub fn run() -> Result<ExitCode> {
     app.clear = app.config.display.as_deref() != Some("verbose");
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;
-    if text.starts_with('/')
-        && app.model.provider != "claude-code"
-        && text
-            .split_whitespace()
-            .next()
-            .is_some_and(harn::customization::is_builtin)
-    {
+    if let Some(name) = builtin.filter(|_| app.model.provider != "claude-code") {
+        // /compact hands its text to the model. Others would act on it, as a path for instance.
+        if has_piped && name != "/compact" {
+            return Err(
+                format!("{name} takes no piped text; put its value on the command line").into(),
+            );
+        }
         let mut failed = false;
         keep_reading = repl::command(&mut app, &text, &mut failed, None)?;
         if failed {

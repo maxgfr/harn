@@ -86,7 +86,7 @@ harn -m ollama/qwen3 --cwd ./project "Summarize this repository"
 cat task.txt | harn -q
 ```
 
-With no prompt on a terminal, harn starts the REPL. The editor runs when both stdin and stdout are terminals. Use `--repl` to read commands and backslash-continued prompts from a pipe.
+With no prompt on a terminal, harn starts the REPL. The editor runs when both stdin and stdout are terminals. Use `--repl` to read commands and backslash-continued prompts from a pipe. Without it, piped text is always a prompt, even when it starts with `/`.
 
 | REPL keys | Action |
 | --- | --- |

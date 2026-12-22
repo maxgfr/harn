@@ -896,3 +896,47 @@ fn sessions_rename_search_export_resume_and_remove() {
     assert!(output.status.success(), "{output:?}");
     assert!(list(&[]).is_empty());
 }
+
+#[test]
+fn piped_text_is_a_prompt_and_never_a_host_command() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![text_response("one"), text_response("two")]);
+    let run = |args: &[&str], input: &str| {
+        let mut child = cli(&dir, &url)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    };
+    let report = dir.path().join("report.md");
+    std::fs::write(&report, "mine\n").unwrap();
+    json_events(run(&["--json", "private question"], ""));
+    // The whole pipe reaches the model, and nothing happens on the host.
+    json_events(run(&["-c", "--json"], "/export report.md\n"));
+    let requests = handle.join().unwrap();
+    assert!(requests[1].to_string().contains("/export report.md"));
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "mine\n");
+    // A pipe cannot complete a command given on the command line either.
+    let out = run(&["-c", "/export"], "report.md\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("/export takes no piped text"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "mine\n");
+    // Commands on the command line still run.
+    assert!(run(&["-c", "/export report.md"], "").status.success());
+    assert!(
+        std::fs::read_to_string(&report)
+            .unwrap()
+            .contains("private question")
+    );
+}
+

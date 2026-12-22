@@ -112,7 +112,7 @@ Up/Down recall prompts, Ctrl-R searches, /history lists recent prompts.
 /rename TITLE names the conversation, /resume opens the picker, /export [PATH] writes Markdown.
 Tab completes commands, /undo restores files changed by the last turn (git repositories).
 @path.png (or .jpg, .gif, .webp) in a prompt attaches the image on native routes.
-Piped stdin is combined with prompt arguments. Esc or Ctrl-C cancels a turn.
+Piped stdin is combined with prompt arguments and never runs a / command (see --repl). Esc or Ctrl-C cancels a turn.
 Claude Code manages its own tools, permissions and configuration.";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
