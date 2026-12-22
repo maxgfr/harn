@@ -1,6 +1,6 @@
 use harn::{
     auth::{PLAN_SCOPE, Store},
-    config::{Config, harn_home},
+    config::{Config, PRESETS, harn_home, stored_keys},
     session::timestamp,
 };
 use std::{
@@ -21,6 +21,16 @@ fn check(ok: bool, text: &str) {
 
 pub fn key_present(name: &str) -> bool {
     env::var(name).is_ok_and(|s| !s.is_empty())
+}
+
+/// Built-in key variables by provider name.
+pub fn variable(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some(KEYS[0]),
+        "openai" => Some(KEYS[1]),
+        "openrouter" => Some(KEYS[2]),
+        name => PRESETS.iter().find(|p| p.0 == name).map(|p| p.2),
+    }
 }
 
 fn writable() -> bool {
@@ -65,10 +75,15 @@ pub(super) fn executable(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The model to use when none is configured: the built-in default with an
-/// Anthropic key, else the first route that works on this machine.
+/// Anthropic key, else the first route that works on this machine. A key saved
+/// with `harn key set` counts like its environment variable.
 pub fn default_model(config: &Config) -> String {
+    let stored = stored_keys().unwrap_or_default();
+    let keyed = |provider: &str| {
+        variable(provider).is_some_and(key_present) || stored.contains_key(provider)
+    };
     let configured = key_present("HARN_MODEL") || config.default_model.is_some();
-    if configured || key_present("ANTHROPIC_API_KEY") {
+    if configured || keyed("anthropic") {
         return config.default_model_name();
     }
     let signed_in = Store::from_env()
@@ -77,12 +92,14 @@ pub fn default_model(config: &Config) -> String {
     let claude = env::var_os("HARN_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
     if signed_in {
         "chatgpt/gpt-6.2-sol"
-    } else if key_present("OPENAI_API_KEY") {
+    } else if keyed("openai") {
         "openai/gpt-6.2-sol"
-    } else if key_present("OPENROUTER_API_KEY") {
+    } else if keyed("openrouter") {
         "openrouter/anthropic/claude-sonnet-5-5"
     } else if executable(&claude) {
         "claude-code/sonnet"
+    } else if let Some((name, _, _, model)) = PRESETS.iter().find(|p| keyed(p.0)) {
+        return format!("{name}/{model}");
     } else {
         return config.default_model_name();
     }
@@ -107,14 +124,28 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
         Ok(model) => check(true, &format!("Default model: {model}")),
         Err(_) => check(false, "Default model: invalid"),
     }
+    let stored = stored_keys().unwrap_or_else(|e| {
+        check(false, &format!("Saved keys: {e}"));
+        Default::default()
+    });
     let mut usable = false;
-    for key in KEYS {
-        let present = key_present(key);
-        check(
-            present,
-            &format!("{key}: {}", if present { "present" } else { "not set" }),
-        );
-        usable |= present;
+    for provider in ["anthropic", "openai", "openrouter"]
+        .into_iter()
+        .chain(PRESETS.iter().map(|p| p.0))
+    {
+        let key = variable(provider).expect("built-in provider");
+        let (env, saved) = (key_present(key), stored.contains_key(provider));
+        // The presets are optional: list one only when it has a key.
+        if !env && !saved && !KEYS.contains(&key) {
+            continue;
+        }
+        let state = match (env, saved) {
+            (true, _) => "present",
+            (_, true) => "not set, key saved",
+            _ => "not set",
+        };
+        check(env || saved, &format!("{key}: {state}"));
+        usable |= env || saved;
     }
     match Store::from_env().and_then(|store| store.sign_in_status(account)) {
         Ok(Some(info)) => {
@@ -195,7 +226,8 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
         let available = matches!(
             provider.api.as_str(),
             "anthropic" | "openai-chat" | "openai-responses"
-        ) && provider.api_key_env.as_deref().is_none_or(key_present);
+        ) && (stored.contains_key(name)
+            || provider.api_key_env.as_deref().is_none_or(key_present));
         check(
             available,
             &format!(

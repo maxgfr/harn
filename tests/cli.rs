@@ -584,3 +584,47 @@ fn saved_keys_authenticate_compatible_endpoints_and_env_wins() {
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("harn key set zai"));
 }
+
+#[test]
+fn saved_keys_count_as_usable_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let run = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut child = isolated(&home)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let default = |expected: &str| {
+        let (_, config) = run(&["config"], "");
+        assert!(
+            config.contains(&format!("default model in use: {expected}")),
+            "{config}"
+        );
+        let (usable, doctor) = run(&["doctor"], "");
+        assert!(usable, "{doctor}");
+        assert!(!doctor.contains("secret"), "{doctor}");
+        doctor
+    };
+    assert!(run(&["key", "set", "zai"], "secret").0);
+    assert!(default("zai/").contains("✓ ZAI_API_KEY: not set, key saved"));
+    assert!(run(&["key", "set", "openrouter"], "secret").0);
+    default("openrouter/anthropic/");
+    assert!(run(&["key", "set", "anthropic"], "secret").0);
+    default("anthropic/claude-");
+}

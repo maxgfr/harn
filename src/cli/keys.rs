@@ -5,16 +5,6 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 const USAGE: &str = "usage: harn key list | harn key set PROVIDER | harn key rm PROVIDER";
 
-/// Built-in key variables by provider name.
-fn variable(provider: &str) -> Option<&'static str> {
-    match provider {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        "openrouter" => Some("OPENROUTER_API_KEY"),
-        name => PRESETS.iter().find(|p| p.0 == name).map(|p| p.2),
-    }
-}
-
 /// Read a secret from a hidden terminal prompt, or from piped stdin.
 fn read_secret(provider: &str) -> Result<String> {
     let mut key = String::new();
@@ -53,7 +43,7 @@ pub(super) fn command(args: &[String], providers: &[String]) -> Result<()> {
                 .chain(stored.keys().cloned());
             let mut seen = std::collections::BTreeSet::new();
             for name in names.filter(|n| seen.insert(n.clone())) {
-                let env = variable(&name).filter(|v| super::doctor::key_present(v));
+                let env = super::doctor::variable(&name).filter(|v| super::doctor::key_present(v));
                 let state = match (env, stored.contains_key(&name)) {
                     (Some(var), true) => format!("{var} (overrides the saved key)"),
                     (Some(var), false) => var.into(),

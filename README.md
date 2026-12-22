@@ -151,7 +151,7 @@ While a turn runs, type a line and press Enter to steer it: the spinner echoes w
 
 Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. The default **clear** display keeps the scrollback to prompts and answers: tool calls run behind a spinner that names the current action, a failed call prints one red line, and a dim `· 3 commands · 42s` closes the turn. The status lines replace the per-turn meter. `/verbose`, or `harn config set display verbose`, shows one line and a preview per tool call and the meters instead. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
 
-`harn doctor` checks the writable home directory, default model, API key presence (not values), ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
+`harn doctor` checks the writable home directory, default model, API key presence (not values), saved keys included, ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
 Set `HARN_DEBUG_REQUESTS=/path/to/directory` to save one owner-only JSON file per native model request attempt. Each file contains the request body and the names of the headers harn set. Credential fields, encrypted reasoning and recognized token-like strings are redacted. Dumps can contain source code, prompts and tool results.
 
@@ -402,7 +402,7 @@ harn config set mode tools
 harn config set display verbose
 ```
 
-Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-5` when `ANTHROPIC_API_KEY` is set. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, then a Claude CLI on `PATH`. `harn doctor` shows the result.
+Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-5` when it has an Anthropic key. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then an OpenAI key, an OpenRouter key, a Claude CLI on `PATH`, then a key for one of the built-in Anthropic-compatible providers. An environment variable and a key saved with `harn key set` count the same. `harn doctor` shows the result.
 
 ```json
 {
