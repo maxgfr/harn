@@ -498,7 +498,10 @@ impl App {
         let session = if self.opts.no_session {
             None
         } else {
-            Some(Session::create(&self.opts.cwd, &self.model)?)
+            // Hold it from now on, so nothing removes it before the first prompt.
+            let mut session = Session::create(&self.opts.cwd, &self.model)?;
+            session.claim()?;
+            Some(session)
         };
         if let Some(agent) = &mut self.agent {
             agent.end_hooks("clear", &mut hook_status);

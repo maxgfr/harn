@@ -989,3 +989,43 @@ fn no_session_never_writes_to_a_saved_conversation() {
     assert_eq!(saved(), before);
 }
 
+#[test]
+fn a_conversation_open_in_the_repl_cannot_be_removed() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut repl = cli(&dir, "http://127.0.0.1:1")
+        .arg("--repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = repl.stdin.take().unwrap();
+    let mut stderr = BufReader::new(repl.stderr.take().unwrap());
+    // /new creates the transcript before any prompt.
+    stdin.write_all(b"/new\n").unwrap();
+    let mut line = String::new();
+    while !line.contains("New conversation") {
+        line.clear();
+        assert_ne!(stderr.read_line(&mut line).unwrap(), 0);
+    }
+    let run = |args: &[&str]| {
+        let out = cli(&dir, "").arg("sessions").args(args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let id = run(&[]).1[..8].to_owned();
+    let (ok, message) = run(&["rm", &id]);
+    assert!(!ok && message.contains("session is busy"), "{message}");
+    assert!(run(&[]).1.contains(&id));
+    drop(stdin);
+    std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
+    assert!(repl.wait().unwrap().success());
+    assert!(run(&["rm", &id]).0);
+    assert!(run(&[]).1.is_empty());
+}

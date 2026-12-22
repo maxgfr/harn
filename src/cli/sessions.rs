@@ -117,7 +117,9 @@ pub(super) fn remove(id: &str) -> Result<()> {
     }
     let session = Session::open(id)?;
     let id = session.header.id.clone();
-    session.remove()?;
+    session
+        .remove()
+        .map_err(|e| format!("cannot remove session {id}: {e}"))?;
     eprintln!("Removed session {id}");
     Ok(())
 }

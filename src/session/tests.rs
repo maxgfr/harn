@@ -278,3 +278,32 @@ fn titles_list_and_remove_with_context_sidecar() {
     );
     assert!(other.path.exists());
 }
+
+#[test]
+fn a_session_in_use_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let model = "test/m".parse().unwrap();
+    let mut writer = Session::create_at(root.path(), root.path(), &model).unwrap();
+    writer.claim().unwrap();
+    let sidecar = writer
+        .path
+        .with_file_name(format!("{}.context.json", writer.header.id));
+    fs::write(&sidecar, "{}").unwrap();
+    let open = || Session::open_at(root.path(), Path::new(&writer.header.id)).unwrap();
+    assert!(open().remove().unwrap_err().to_string().contains("busy"));
+    assert!(sidecar.exists());
+    writer
+        .append_message(&Message::text(Role::User, "still saved"))
+        .unwrap();
+    // The writer may remove its own session, and a free one needs no write access.
+    let free = Session::create_at(root.path(), root.path(), &model).unwrap();
+    fs::set_permissions(&free.path, fs::Permissions::from_mode(0o400)).unwrap();
+    let path = free.path.clone();
+    free.remove().unwrap();
+    assert!(!path.exists());
+    let path = writer.path.clone();
+    writer.remove().unwrap();
+    assert!(!path.exists() && !sidecar.exists());
+}
+

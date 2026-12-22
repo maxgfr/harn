@@ -157,6 +157,13 @@ pub(crate) fn open_regular(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
+fn try_lock(file: &File) -> io::Result<()> {
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::other("session is busy"),
+        fs::TryLockError::Error(e) => e,
+    })
+}
+
 fn read_header(reader: &mut impl BufRead) -> io::Result<Header> {
     let mut line = Vec::new();
     reader.take(64 * 1024).read_until(b'\n', &mut line)?;
@@ -455,10 +462,7 @@ impl Session {
 
     fn locked_file(&self) -> io::Result<LockedFile> {
         let file = open_regular(&self.path, true)?;
-        file.try_lock().map_err(|e| match e {
-            fs::TryLockError::WouldBlock => io::Error::other("session is busy"),
-            fs::TryLockError::Error(e) => e,
-        })?;
+        try_lock(&file)?;
         let writer = LockedFile(file);
         let file = &writer.0;
         let current = read_header(&mut BufReader::new(file))?;
@@ -564,13 +568,22 @@ impl Session {
         })
     }
 
-    /// Delete a managed transcript and its sidecar files.
+    /// Delete a managed transcript and its sidecar files, unless a writer holds it.
     pub fn remove(self) -> io::Result<()> {
         if !self.managed {
             return Err(invalid(
                 "only sessions stored under HARN_HOME can be removed",
             ));
         }
+        // Hold the writer lock until the file is gone. It needs no write access.
+        let _lock = match &self.lease {
+            Some(_) => None,
+            None => {
+                let file = open_regular(&self.path, false)?;
+                try_lock(&file)?;
+                Some(LockedFile(file))
+            }
+        };
         fs::remove_file(&self.path)?;
         match fs::remove_file(
             self.path
