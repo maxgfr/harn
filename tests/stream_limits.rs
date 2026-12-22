@@ -238,6 +238,25 @@ fn chat_keeps_parallel_calls_apart_under_one_index() {
         vec![
             call("a", "read", r#"{"path":"#),
             call("a", "read", r#""one"}"#),
+            end.clone(),
+            json!("[DONE]"),
+        ],
+        // Fragments of both calls in turn, then one that names neither.
+        vec![
+            call("a", "read", r#"{"pa"#),
+            call("b", "read", r#"{"path""#),
+            call("a", "read", r#"th":"one"}"#),
+            call("b", "read", r#":"tw"#),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"o\"}"}}]}}]}),
+            end.clone(),
+            json!("[DONE]"),
+        ],
+        // The unnamed fragment follows the call that spoke last, not the newest one.
+        vec![
+            call("a", "read", r#"{"path""#),
+            call("b", "read", r#"{"path":"two"}"#),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"one\"}"}}]}}]}),
             end,
             json!("[DONE]"),
         ],
@@ -261,5 +280,8 @@ fn chat_keeps_parallel_calls_apart_under_one_index() {
     let expected = |id: &str, path: &str| (id.into(), "read".into(), json!({"path":path}));
     assert_eq!(calls(), vec![expected("a", "one"), expected("b", "two")]);
     assert_eq!(calls(), vec![expected("a", "one")]);
+    for _ in 0..2 {
+        assert_eq!(calls(), vec![expected("a", "one"), expected("b", "two")]);
+    }
     server.join().unwrap();
 }

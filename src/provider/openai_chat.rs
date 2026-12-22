@@ -133,30 +133,39 @@ struct Call {
     started: bool,
 }
 
-/// The call a delta belongs to. Some compatible servers send every parallel call under
-/// one index (or none): a second complete id and name then starts another call.
-fn call_slot<'a>(
-    calls: &'a mut BTreeMap<(u64, usize), Call>,
-    index: u64,
-    delta: &Value,
-) -> Result<&'a mut Call, ProviderError> {
-    let last = calls
-        .range((index, 0)..=(index, usize::MAX))
-        .next_back()
-        .map(|((_, n), c)| {
-            let id = delta["id"].as_str().unwrap_or("");
-            let name = delta["function"]["name"].as_str().unwrap_or("");
-            let another = !id.is_empty()
-                && !name.is_empty()
-                && !c.id.is_empty()
-                && !c.name.is_empty()
-                && c.id != id;
-            n + usize::from(another)
-        });
-    if calls.len() > super::MAX_ITEMS {
-        return Err(ProviderError::new("too many tool calls"));
+/// Tool calls being streamed, by index and order of appearance under that index.
+#[derive(Default)]
+struct Calls {
+    all: BTreeMap<(u64, usize), Call>,
+    /// The call each index spoke of last: fragments without an id continue it.
+    current: BTreeMap<u64, usize>,
+}
+
+impl Calls {
+    /// The call a delta belongs to. Some compatible servers send every parallel call under
+    /// one index (or none): a known id then returns to its call, and another complete id
+    /// and name start a new one.
+    fn slot(&mut self, index: u64, delta: &Value) -> Result<&mut Call, ProviderError> {
+        let id = delta["id"].as_str().unwrap_or("");
+        let name = delta["function"]["name"].as_str().unwrap_or("");
+        let same_index = || self.all.range((index, 0)..=(index, usize::MAX));
+        let known = same_index().find(|(_, c)| !id.is_empty() && c.id == id);
+        let slot = match (known, self.current.get(&index)) {
+            (Some(((_, n), _)), _) => *n,
+            (None, None) => 0,
+            (None, Some(&n)) => {
+                let c = &self.all[&(index, n)];
+                let another =
+                    !id.is_empty() && !name.is_empty() && !c.id.is_empty() && !c.name.is_empty();
+                if another { same_index().count() } else { n }
+            }
+        };
+        if self.all.len() > super::MAX_ITEMS {
+            return Err(ProviderError::new("too many tool calls"));
+        }
+        self.current.insert(index, slot);
+        Ok(self.all.entry((index, slot)).or_default())
     }
-    Ok(calls.entry((index, last.unwrap_or(0))).or_default())
 }
 
 fn merge_details(
@@ -222,7 +231,7 @@ impl Provider for OpenAiChat {
                 api: "openai-chat".into(),
                 ..Default::default()
             });
-            let mut calls = BTreeMap::<(u64, usize), Call>::new();
+            let mut calls = Calls::default();
             let mut text = String::new();
             let mut thinking = String::new();
             let mut details = BTreeMap::new();
@@ -283,7 +292,7 @@ impl Provider for OpenAiChat {
                     }
                     for delta in deltas {
                         let index = super::item_index(delta["index"].as_u64().unwrap_or(0))?;
-                        let c = call_slot(&mut calls, index, delta)?;
+                        let c = calls.slot(index, delta)?;
                         let repeated = !c.id.is_empty() && delta["id"] == c.id.as_str();
                         if let Some(id) = delta["id"].as_str().filter(|_| !repeated) {
                             c.id.push_str(id);
@@ -343,10 +352,10 @@ impl Provider for OpenAiChat {
                 message.content.push(Block::Text { text });
             }
             // Some compatible servers report "stop" alongside complete tool calls.
-            if !calls.is_empty() && message.stop_reason == Some(StopReason::Stop) {
+            if !calls.all.is_empty() && message.stop_reason == Some(StopReason::Stop) {
                 message.stop_reason = Some(StopReason::ToolUse);
             }
-            for c in calls.into_values() {
+            for c in calls.all.into_values() {
                 message.content.push(Block::ToolCall {
                     arguments: message
                         .replay
