@@ -504,9 +504,8 @@ harn -q --no-session -m chatgpt/gpt-6.2-sol "Fix the failing parser test and run
 Install the bundled skill so they know when and how to call harn:
 
 ```sh
-mkdir -p ~/.claude/skills/harn ~/.agents/skills/harn
-curl -fsSL https://raw.githubusercontent.com/maxgfr/harn/main/skills/harn/SKILL.md -o ~/.claude/skills/harn/SKILL.md
-cp ~/.claude/skills/harn/SKILL.md ~/.agents/skills/harn/SKILL.md   # Codex
+npx skills add maxgfr/harn -g -a claude-code codex   # every project; drop -g for this one only
+npx skills update harn -g                            # later: pull the latest version
 ```
 
 In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). A sandboxed Codex run needs network access for remote models. harn also reads the configuration these tools already use: `AGENTS.md` and `CLAUDE.md`, their skills, Claude and Codex hooks (`hooks_import`) and Claude Markdown commands.
