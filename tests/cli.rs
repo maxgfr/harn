@@ -423,6 +423,15 @@ fn config_set_unset_validates_and_drives_the_default_model() {
     assert!(!ok && error.contains("reasoning must be one of"), "{error}");
     let (ok, error) = run(&["config", "set", "max_cost_usd", "\"lots\""], &[]);
     assert!(!ok && error.contains("invalid max_cost_usd"), "{error}");
+    let provider = |api: &str| format!(r#"{{"api":"{api}","base_url":"http://127.0.0.1:1"}}"#);
+    for (key, value, why) in [
+        ("sandbox", "strict", "sandbox must be off, workspace"),
+        ("aliases.fast", "no-slash", "alias fast:"),
+        ("providers.mine", &provider("soap"), "api must be one of"),
+    ] {
+        let (ok, error) = run(&["config", "set", key, value], &[]);
+        assert!(!ok && error.contains(why), "{error}");
+    }
     let path = home.join(".harn/config.json");
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
@@ -445,6 +454,20 @@ fn config_set_unset_validates_and_drives_the_default_model() {
             .contains("default model in use: anthropic/")
     );
     assert!(!run(&["config", "set", "only-key"], &[]).0);
+    // A bad value saved by an older version blocks neither other edits nor its repair.
+    let old = r#"{"sandbox":"strict","aliases":{"old":"no-slash","older":"none"}}"#;
+    std::fs::write(&path, old).unwrap();
+    assert!(run(&["config", "set", "display", "verbose"], &[]).0);
+    for value in ["best-effort", "off", "workspace"] {
+        assert!(run(&["config", "set", "sandbox", value], &[]).0);
+    }
+    for (key, value) in [
+        ("aliases.fast", "ollama/qwen3"),
+        ("aliases.old", "ollama/qwen3"),
+        ("providers.mine", &provider("openai-chat")),
+    ] {
+        assert!(run(&["config", "set", key, value], &[]).0);
+    }
 }
 
 #[test]

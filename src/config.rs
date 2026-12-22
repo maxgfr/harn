@@ -226,6 +226,34 @@ impl Config {
         {
             return Err(io::Error::other("display must be clear or verbose"));
         }
+        // Checked only when this edit touches them: an older bad value elsewhere must not
+        // block the edit that has nothing to do with it.
+        let mut parts = key.split('.');
+        let (section, name) = (parts.next(), parts.next());
+        let edited = |entry: &str| name.is_none_or(|name| name == entry);
+        let problem = match section {
+            Some("sandbox") => config
+                .sandbox
+                .as_deref()
+                .filter(|s| !matches!(*s, "off" | "workspace" | "best-effort"))
+                .map(|_| "sandbox must be off, workspace or best-effort".to_string()),
+            Some("aliases") => config.aliases.iter().find_map(|(name, model)| {
+                if !edited(name) {
+                    return None;
+                }
+                let error = model.parse::<crate::provider::ModelRef>().err()?;
+                Some(format!("alias {name}: {error}"))
+            }),
+            Some("providers") => config.providers.iter().find_map(|(name, p)| {
+                let known = ["anthropic", "openai-chat", "openai-responses"];
+                (edited(name) && !known.contains(&p.api.as_str()))
+                    .then(|| format!("provider {name}: api must be one of: {}", known.join(", ")))
+            }),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            return Err(io::Error::other(problem));
+        }
         private_dir(&home)?;
         atomic_write(&path, |w| {
             use io::Write;
