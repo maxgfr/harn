@@ -72,7 +72,7 @@ Cells show passes out of three attempts under the final checker. The first six t
 
 **Why exclude `repo-qa`?** The prompt asks which constant controls HTTP retries. The fixture uses `MAX_RETRIES = 3` for authentication retries as well as the intended `RECOVERY_BUDGET = 7` for request recovery. Every main-run answer chose `MAX_RETRIES`. The checker rejected all of them. The matrix preserves that outcome. Excluding the ambiguous question leaves ten scored tasks and 30 attempts per configuration. [Prompt and fixture](bench/tasks/repo-qa)
 
-**Why regrade `config-precedence`?** The original checker required 27 to be the only number in the answer. Correct explanations could also cite the overridden values 45 and 15. The corrected checker requires the first number to be 27, names `SYNC_WAIT` as required evidence and rejects claims that another source wins. All attempts on this task were regraded. The data mark revised rows with `"regraded": true`. [Final checker](bench/tasks/config-precedence/check.sh)
+**Why regrade `config-precedence`?** The original checker required 27 to be the only number in the answer. Correct explanations could also cite the overridden values 45 and 15. The corrected checker requires the first number to be 27, names `SYNC_WAIT` as required evidence and rejects claims that another source wins. All attempts on this task were regraded. The data mark revised rows with `"regraded": true`. In December 2026, after these results, the checker was tightened again: an answer that names `SYNC_WAIT` only to call it ignored, or credits another source first, now fails. These results were not regraded with it. [Current checker](bench/tasks/config-precedence/check.sh)
 
 ## Scored runs
 

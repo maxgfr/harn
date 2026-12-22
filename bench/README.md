@@ -10,7 +10,7 @@ Cargo/Rust, Git and macOS (`/usr/bin/time -l` for footprint).
 First build the release binary from the repository root with `cargo build --release --locked`. Run the commands below from `bench/`.
 
 ```sh
-./selftest.sh                      # no model calls: 22 checker assertions
+./selftest.sh                      # no model calls: 40 checker assertions
 ./footprint.sh                     # no model calls: install Pi locally if needed
 ./bench.sh                         # 30 model runs: all configs, baseline tasks, 1 rep
 ./bench.sh --reps 3 --configs harn-sol,codex-sol --parallel
