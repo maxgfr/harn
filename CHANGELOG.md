@@ -1,3 +1,13 @@
+## [2.5.1](https://github.com/maxgfr/harn/compare/v2.5.0...v2.5.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cli:** count saved keys in doctor and in the default model ([bca77ce](https://github.com/maxgfr/harn/commit/bca77ce2eca20363607cdd62aaf7b5902af0832c))
+* **permissions:** see through a backslash in shell deny rules ([1d756e4](https://github.com/maxgfr/harn/commit/1d756e4c8613cd43ae6114f0789ecbb86711206a))
+* **provider:** keep parallel tool calls apart when they share an index ([5bf4c0e](https://github.com/maxgfr/harn/commit/5bf4c0e394ddf03ba55f083bb1d7c9399a770aaa))
+* **provider:** retry stream errors that carry an HTTP status ([61a37e4](https://github.com/maxgfr/harn/commit/61a37e4dcd44d84bb206e795f9deb3739392aa85))
+
 # [2.5.0](https://github.com/maxgfr/harn/compare/v2.4.0...v2.5.0) (2026-12-11)
 
 

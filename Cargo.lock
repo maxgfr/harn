@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "harn"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
