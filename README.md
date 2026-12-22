@@ -116,7 +116,7 @@ harn history --all -n 10 "release"
 harn doctor
 ```
 
-A resumed session uses its original working directory, model and mode unless you change them with `-m` or `--mode`. Sessions are saved by default. `--no-session` disables harn transcript storage. Prompt history, Bash spools and Claude Code’s own storage are independent.
+A resumed session uses its original working directory, model and mode unless you change them with `-m` or `--mode`. Sessions are saved by default. `--no-session` disables harn transcript storage, so `/resume` is refused there. Prompt history, Bash spools and Claude Code’s own storage are independent.
 
 | REPL command | Action |
 | --- | --- |

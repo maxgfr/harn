@@ -940,3 +940,52 @@ fn piped_text_is_a_prompt_and_never_a_host_command() {
     );
 }
 
+#[test]
+fn no_session_never_writes_to_a_saved_conversation() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, handle) = server(vec![text_response("saved"), text_response("private")]);
+    let events = json_events(cli(&dir, &url).args(["--json", "hello"]).output().unwrap());
+    let id = events.last().unwrap()["data"]["session"].as_str().unwrap();
+    let saved = || {
+        let mut files = Vec::new();
+        for project in std::fs::read_dir(dir.path().join("harn/sessions")).unwrap() {
+            for file in std::fs::read_dir(project.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                files.push((path.clone(), std::fs::read_to_string(path).unwrap()));
+            }
+        }
+        files
+    };
+    let before = saved();
+    assert_eq!(before.len(), 1);
+    let mut child = cli(&dir, &url)
+        .args(["--no-session", "--repl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = format!("/resume {id}\n/resume\n/new\n/rename x\nprivate words\n/export\n");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.matches("--no-session conflicts with /resume").count(),
+        2,
+        "{err}"
+    );
+    assert!(!out.status.success());
+    assert!(
+        handle.join().unwrap()[1]
+            .to_string()
+            .contains("private words")
+    );
+    assert_eq!(saved(), before);
+}
+

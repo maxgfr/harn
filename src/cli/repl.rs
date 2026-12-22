@@ -182,6 +182,11 @@ pub(super) fn command(
         "/notes" => super::notes(&app.opts.cwd, arg)?,
         "/skills" => super::list_skills(&app.opts.cwd, io::stderr().lock())?,
         "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
+        "/resume" if app.opts.no_session => {
+            return Err(
+                "--no-session conflicts with /resume: it would record this conversation".into(),
+            );
+        }
         "/resume" => {
             let picked = if arg.is_empty() {
                 sessions::pick(&app.opts.cwd, app.session_id(), picker)?
