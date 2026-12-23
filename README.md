@@ -4,7 +4,7 @@ A coding agent for your terminal, in one Rust binary.
 
 Give harn a task in your working directory. By default the model gets one shell tool, its own editable context and a meter of tokens, cost and time, and decides the rest, as in [Microsoft FreeHand](https://github.com/microsoft/FreeHand). harn streams the answer and saves a readable transcript you can resume with another model. Choose an API key, a local model, your ChatGPT plan or Claude Code's official CLI.
 
-[Website](https://maxgfr.github.io/harn/) · [Quick start](#quick-start) · [Benchmark results](BENCHMARKS.md) · [FAQ](#faq)
+[Website](https://harn.maxgfr.fr/) · [Quick start](#quick-start) · [Benchmark results](BENCHMARKS.md) · [FAQ](#faq)
 
 ```console
 $ harn -m chatgpt/gpt-6.2-sol --reasoning high --no-session "Read a.txt and reply with its content only."
@@ -647,7 +647,7 @@ With the repository checked out, build this example with `cargo build --examples
 
 **Can I run it in GitHub Actions?** Yes. Install it in a step with `cargo install harn --locked` or a release binary, pass the provider key from a secret, and run `harn -q` or `harn --json` like any other CLI.
 
-[Read the full website FAQ](https://maxgfr.github.io/harn/#faq).
+[Read the full website FAQ](https://harn.maxgfr.fr/#faq).
 
 ## Development
 
