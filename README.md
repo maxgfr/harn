@@ -19,7 +19,7 @@ Recorded December 10, 2026 with output piped. The answer streams to stdout; tool
 ## Why harn
 
 - **Same pass rate, far less context.** Across 10 scored repository tasks with three attempts each, freehand harn, four-tool harn and Codex CLI all passed 30/30 with gpt-6.2-sol. Freehand sent 268k input tokens, four-tool harn 460k and Codex 2.90M, and freehand had the lowest median wall time (24.9 s). [Benchmarks](BENCHMARKS.md#freehand-four-tools-and-codex)
-- **Small installation.** The v1.2.0 macOS arm64 release binary is 4.34 MiB. [Footprint](BENCHMARKS.md#cli-footprint)
+- **Small installation.** The v2.5.2 macOS arm64 release binary is 4.51 MiB. [Footprint](BENCHMARKS.md#cli-footprint)
 - **Quick to launch.** A warm `--version` launch of a December 9 build took 4.3 ms at the median. Peak startup RSS was 6.05 MiB. [Startup measurements](BENCHMARKS.md#cli-footprint)
 - **A loop you can inspect.** Freehand mode gives the model one Bash tool; `--mode tools` adds read, write and edit. JSONL sessions keep the messages and tool results. [Modes](#modes) · [Tool and session checks](BENCHMARKS.md#live-verification)
 - **Bring your model.** Use compatible API endpoints, run a local model offline, or sign in with a supported plan. [Routes tested](BENCHMARKS.md#method)

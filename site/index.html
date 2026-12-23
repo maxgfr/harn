@@ -60,7 +60,7 @@
     </figure>
   </div>
   <div class="measure-band"><dl class="wrap measures">
-    <div><dt>Release binary</dt><dd>4.34 <small>MiB</small></dd></div>
+    <div><dt>Release binary</dt><dd>4.51 <small>MiB</small></dd></div>
     <div><dt>Median startup</dt><dd>4.3 <small>ms</small></dd></div>
     <div><dt>Peak startup RSS</dt><dd>6.05 <small>MiB</small></dd></div>
     <div class="measure-source"><dt>macOS · Apple Silicon</dt><dd><a href="#benchmarks">See measurements</a></dd></div>
@@ -97,11 +97,11 @@
 
   <section class="bench-section" id="benchmarks"><div class="wrap">
     <div class="chapter-head"><h2>Benchmarks</h2><p><strong>Same pass rate, far less context:</strong> on 10 scored repository tasks (30 runs each) harn and Codex CLI both passed 30/30 with gpt-6.2-sol; harn sent 4.3x fewer input tokens (0.59M vs 2.54M), about 22% fewer cache-weighted input units. <a href="https://github.com/maxgfr/harn/blob/main/BENCHMARKS.md">Benchmarks</a></p></div>
-    <p class="prose">Measured on an Apple Silicon Mac on December 9, 2026, with a development build of harn (4.05 MiB; the v1.2.0 release binary is 4.34 MiB). Each CLI ran <code>--version</code> three times to warm up, then 20 times for measurement.</p>
+    <p class="prose">Measured on an Apple Silicon Mac on December 9, 2026. The size of harn is the v2.5.2 release binary (4.51 MiB); its startup and memory are those of a development build of that day (4.05 MiB). Each CLI ran <code>--version</code> three times to warm up, then 20 times for measurement.</p>
     <div class="charts">
       <figure class="chart"><figcaption>Installed size <small>MiB</small></figcaption>
         <ul>
-          <li><span>harn</span><b>4.05</b><meter aria-hidden="true" min="0" max="387.30" value="4.05">4.05 MiB</meter></li>
+          <li><span>harn</span><b>4.51</b><meter aria-hidden="true" min="0" max="387.30" value="4.51">4.51 MiB</meter></li>
           <li><span>Codex CLI</span><b>387.30</b><meter aria-hidden="true" min="0" max="387.30" value="387.30">387.30 MiB</meter></li>
           <li><span>Claude Code</span><b>295.29</b><meter aria-hidden="true" min="0" max="387.30" value="295.29">295.29 MiB</meter></li>
           <li><span>OpenCode</span><b>226.08</b><meter aria-hidden="true" min="0" max="387.30" value="226.08">226.08 MiB</meter></li>
