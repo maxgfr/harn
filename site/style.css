@@ -133,6 +133,7 @@ summary:hover { color: var(--accent); }
 .checks p { color: var(--muted); overflow-wrap: anywhere; }
 footer { border-top: 1px solid var(--rule); background: var(--wash); }
 footer > div { min-height: 6rem; }
+footer .wrap > div { flex-wrap: wrap; row-gap: .5rem; }
 @media (max-width: 54rem) {
   .wrap { width: calc(100% - 3rem); }
   .hero { gap: 1.8rem; }

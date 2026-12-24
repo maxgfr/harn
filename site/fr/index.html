@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>harn : un agent de code open source dans le terminal</title>
+<meta name="description" content="Un agent qui lit, modifie et teste votre code depuis le terminal, dans un seul programme de 5 Mo. Avec une clé API, un abonnement ChatGPT ou un modèle local.">
+<link rel="canonical" href="https://harn.maxgfr.fr/fr/">
+<link rel="alternate" hreflang="en" href="https://harn.maxgfr.fr/">
+<link rel="alternate" hreflang="fr" href="https://harn.maxgfr.fr/fr/">
+<link rel="alternate" hreflang="x-default" href="https://harn.maxgfr.fr/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="harn">
+<meta property="og:title" content="harn : un agent de code open source dans le terminal">
+<meta property="og:description" content="Un agent qui lit, modifie et teste votre code depuis le terminal, dans un seul programme de 5 Mo. Avec une clé API, un abonnement ChatGPT ou un modèle local.">
+<meta property="og:url" content="https://harn.maxgfr.fr/fr/">
+<meta property="og:image" content="https://harn.maxgfr.fr/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:locale" content="fr_FR">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"harn","url":"https://harn.maxgfr.fr/","description":"Un agent qui lit, modifie et teste votre code depuis le terminal, dans un seul programme de 5 Mo. Avec une clé API, un abonnement ChatGPT ou un modèle local.","image":"https://harn.maxgfr.fr/og.png","applicationCategory":"DeveloperApplication","operatingSystem":"Any","inLanguage":["en"],"isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"EUR"},"sameAs":"https://github.com/maxgfr/harn","author":{"@type":"Person","name":"Maxime Golfier","url":"https://maxgfr.fr/"}}</script>
+<link rel="icon" href="../favicon.svg">
+<style>
+:root{color-scheme:light dark;--accent:#1c5736;--bg:#fff;--fg:#17181c;--soft:#5a5d66;--line:#e3e4e8}
+@media (prefers-color-scheme:dark){:root{--accent:color-mix(in oklab,#1c5736 45%,#fff);--bg:#121317;--fg:#eceded;--soft:#a5a8b1;--line:#2b2d34}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:1.0625rem/1.6 system-ui,sans-serif}
+main,header,footer{max-width:42rem;margin:0 auto;padding:0 1.25rem}header{display:flex;align-items:center;gap:.75rem;padding-top:2rem}
+header img{width:2.5rem;height:2.5rem;border-radius:.5rem}header a.name{color:inherit;font-weight:600;text-decoration:none}header a.lang{margin-left:auto}
+h1{font-size:clamp(1.75rem,1.3rem + 2vw,2.5rem);line-height:1.15;letter-spacing:-.02em;margin:2.5rem 0 1rem;text-wrap:balance}
+h2{font-size:1.25rem;line-height:1.3;margin:2.5rem 0 .5rem}h3{font-size:1.0625rem;margin:1.25rem 0 .25rem}p{margin:.5rem 0;text-wrap:pretty}ul{padding-left:1.25rem}li{margin:.25rem 0}
+a{color:var(--accent);text-underline-offset:.2em}a:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.25rem}
+a.open{display:inline-block;margin:1.25rem 0;padding:.75rem 1.25rem;border-radius:.625rem;background:var(--accent);color:var(--bg);font-weight:600;text-decoration:none}
+footer{margin-top:3rem;padding-top:1.25rem;padding-bottom:3rem;border-top:1px solid var(--line);color:var(--soft)}
+code{font-size:.9em;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header><img src="../favicon.svg" alt="" width="40" height="40"><a class="name" href="../">harn</a><a class="lang" hreflang="en" lang="en" href="../">In English</a></header>
+<main>
+<h1>Un agent de code pour le terminal, dans un seul programme</h1>
+<p>harn est un assistant de programmation en ligne de commande. Vous lui donnez une tâche dans le dossier d’un projet, et le modèle de langage que vous avez choisi lit les fichiers, les modifie et lance les tests.</p>
+<p>Il tient dans un fichier d’environ 5 Mo écrit en Rust, pour macOS et Linux. Ses messages et sa documentation sont en anglais, mais vous pouvez écrire vos demandes en français.</p>
+<p><a class="open" href="../">Voir harn (en anglais)</a></p>
+<h2>Une session type</h2>
+<p>Placez-vous dans le projet et tapez <code>harn &quot;Lance les tests et explique les échecs&quot;</code>. Sans texte, la commande ouvre une conversation. Pendant que le modèle travaille, vous pouvez taper une ligne pour le recadrer ou appuyer sur Échap pour l’arrêter.</p>
+<p>Les conversations sont gardées et se reprennent avec <code>harn -c</code>, même avec un autre modèle. Dans un dépôt Git, <code>/undo</code> remet les fichiers dans l’état d’avant la dernière réponse.</p>
+<h2>Ce qui le distingue</h2>
+<p>Par défaut, le modèle ne reçoit qu’un outil, le shell. Il peut réécrire son propre contexte et voit, après chaque échange, les jetons, le coût et le temps dépensés. Sur dix tâches lancées trois fois chacune avec le même modèle, harn et Codex CLI ont tous deux réussi les trente essais ; harn a envoyé au modèle 268 000 jetons, Codex 2,9 millions. La méthode est publiée avec les résultats.</p>
+<h2>Quel modèle utiliser</h2>
+<ul>
+<li>Une clé API : Anthropic, OpenAI, OpenRouter, ou un service compatible.</li>
+<li>Un abonnement ChatGPT, avec <code>harn login chatgpt</code>.</li>
+<li>Un abonnement Claude, en passant par le programme officiel Claude Code installé sur votre machine.</li>
+<li>Un modèle local avec Ollama ou LM Studio. Rien n’a alors besoin d’Internet.</li>
+</ul>
+<h2>Votre code et votre machine</h2>
+<p>Les extraits que le modèle lit sont envoyés au fournisseur choisi. Les conversations et l’historique sont enregistrés sur votre disque, dans <code>~/.harn</code>, et peuvent contenir du code privé ; <code>--no-session</code> évite d’enregistrer la conversation.</p>
+<p>harn exécute les commandes sans demander, avec vos droits. L’option <code>--sandbox</code> limite les écritures au projet, et des règles peuvent interdire une commande ou exiger votre accord. Pour un projet dont vous vous méfiez, utilisez un conteneur ou une machine virtuelle.</p>
+<h2>Questions</h2>
+<h3>Comment l’installer ?</h3>
+<p>Avec Homebrew, <code>brew install maxgfr/tap/harn</code>, ou avec Cargo, <code>cargo install harn --locked</code>. Des fichiers prêts à l’emploi sont aussi publiés sur GitHub.</p>
+<h3>Marche-t-il sous Windows ?</h3>
+<p>Il n’y a pas de version Windows, seulement macOS et Linux.</p>
+<h3>Combien coûte-t-il ?</h3>
+<p>harn est gratuit, sous licence MIT. Vous payez le modèle à son fournisseur. L’option <code>--max-cost</code> arrête le travail à partir d’un montant, et <code>harn usage</code> fait le total.</p>
+<h3>Accepte-t-il les serveurs MCP ?</h3>
+<p>Non. Il faut passer par un programme MCP séparé, lancé depuis le shell.</p>
+</main>
+<footer>
+<p><a href="https://github.com/maxgfr/harn">Code source sur GitHub</a>. Fait par <a href="https://maxgfr.fr/">Maxime Golfier</a>.</p>
+<p>Autres apps : <a href="https://codeindex.maxgfr.fr/">codeindex</a>, <a href="https://scopelet.maxgfr.fr/">Scopelet</a>.</p>
+</footer>
+</body>
+</html>
