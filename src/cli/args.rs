@@ -52,6 +52,9 @@ Commands:
                               List conversations for the working directory (title or first prompt)
   sessions rm ID              Delete a conversation transcript
   resume [ID]                 Pick a recent conversation (or open ID) and continue it in the REPL
+  mcp                         Serve harn as one tool to an MCP client over stdin and stdout.
+                              -m sets its default model. Callers cannot raise its limits:
+                              --sandbox, --no-network, --max-cost and --max-turns.
   doctor                      Check local setup without model calls
   model [PROVIDER/MODEL]      Save the default model; without a name, pick from usable models
                               (a list when output is not a terminal)

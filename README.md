@@ -516,7 +516,47 @@ npx skills add maxgfr/harn -g -a claude-code codex   # every project; drop -g fo
 npx skills update harn -g                            # later: pull the latest version
 ```
 
-In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). A sandboxed Codex run needs network access for remote models. harn also reads the configuration these tools already use: `AGENTS.md` and `CLAUDE.md`, their skills, Claude and Codex hooks (`hooks_import`) and Claude Markdown commands.
+In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). A sandboxed Codex run needs network access for remote models.
+
+### As an MCP tool
+
+`harn mcp` is an MCP server with a single tool, `harn`. Add it once:
+
+```sh
+claude mcp add harn -- harn mcp --sandbox        # this project; add -s user before harn for all
+codex mcp add harn -- harn mcp --sandbox
+```
+
+Other clients take the same command as JSON:
+
+```json
+{
+  "mcpServers": {
+    "harn": { "command": "harn", "args": ["mcp", "--sandbox"] }
+  }
+}
+```
+
+The client starts this server outside its own sandbox, so the client's sandbox does not confine what harn does. That is why the examples pass `--sandbox`.
+
+The tool takes `prompt` and, if needed, `cwd`, `model`, `reasoning`, `session_id` and `max_cost_usd`. It returns the final answer with the session ID, the cost (null when unknown), the number of turns and whether the run succeeded. Pass the session ID back to continue the same conversation. `cwd` defaults to the directory the client started the server in. Up to four calls run at the same time and others wait. Cancelling a call, or closing the client, stops the run and its commands and keeps the transcript.
+
+Options after `harn mcp` set its default model and your limits, for example `harn mcp -m ollama/qwen3 --sandbox --no-network --max-cost 2 --max-turns 50`. A caller can choose another model or lower the cost limit. It cannot raise a limit or loosen the sandbox. With a sandbox, `cwd` must be inside the server's directory, and `claude-code/...` models are refused unless your own default is one, because Claude Code does not obey harn's sandbox. `--no-session` keeps no transcripts, so runs cannot be continued. Permission rules apply; a rule that asks stops the run, since nobody can answer.
+
+A coding task can outlast a client's time limit for one call:
+
+| Client | Setting | Default |
+| --- | --- | --- |
+| Claude Code | `"timeout"` in milliseconds on the server entry in `.mcp.json`, or `MCP_TOOL_TIMEOUT` for all servers | About 28 hours, and 30 minutes without an answer or progress (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`) |
+| Codex | `tool_timeout_sec` in seconds under `[mcp_servers.harn]` in `~/.codex/config.toml` | 300 seconds in Codex 0.180; its documentation says 60 |
+
+Codex passes only a few environment variables to the server, so an API key exported in your shell does not reach harn. Save it with `harn key set PROVIDER`, sign in, or name the variable in `env_vars` under `[mcp_servers.harn]`.
+
+Without a person to approve the call, `claude -p` needs `--allowedTools mcp__harn__harn`, and `codex exec` needs `default_tools_approval_mode = "approve"` under `[mcp_servers.harn]`.
+
+Prefer the plain `harn -q` command, with the skill, when the agent has a shell: it costs no tool definition in the agent's context and its output can go to a file. Prefer the MCP tool when the agent has no shell or a sandboxed one, or when you want fixed limits, cancellation and a result with cost and session ID.
+
+harn also reads the configuration these tools already use: `AGENTS.md` and `CLAUDE.md`, their skills, Claude and Codex hooks (`hooks_import`) and Claude Markdown commands.
 
 ## Prompt caching
 
@@ -605,7 +645,7 @@ Weighting each cache read at one tenth of an uncached token, freehand used 27% l
 ## Limits
 
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
-- No native MCP support.
+- harn is an MCP server (`harn mcp`), not an MCP client: it does not call the tools of other servers. Run a separate MCP CLI through Bash for that.
 - `!command` works at the editor only. A piped prompt, or one typed with `--json`, stays an ordinary prompt even when it starts with `!`.
 - Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
 - `/undo` and `/diff` need a Git repository and cover only the last turn. `/undo` compares snapshots taken before and after the turn, restores the files the turn changed and removes the files it created. Ignored files, commits, the index and effects outside the repository are not reverted. Files that were ignored before the turn stay, even when the turn changed `.gitignore`. So does harn's own folder (`~/.harn` or `HARN_HOME`), which holds the running conversation, when it is inside the repository. A file you also edited after the turn returns to its state before the turn. A path whose folder was moved or replaced since the turn is left alone.
@@ -652,7 +692,7 @@ With the repository checked out, build this example with `cargo build --examples
 
 **Can I use harn in a script?** Pipe a prompt into `harn --json`, read the final `result` record and check the process exit status. Use `-q` for answer text alone. [JSON output](#json-output)
 
-**Can Claude Code or Codex use harn?** Yes. They call `harn -q` through their shell tool, and the bundled skill tells them when. harn also reuses their skills, hooks, commands and project instructions. [Use from Claude Code or Codex](#use-from-claude-code-or-codex)
+**Can Claude Code or Codex use harn?** Yes. They call `harn -q` through their shell tool, and the bundled skill tells them when. Or add `harn mcp` as an MCP server. harn also reuses their skills, hooks, commands and project instructions. [Use from Claude Code or Codex](#use-from-claude-code-or-codex)
 
 **Can I run it in GitHub Actions?** Yes. Install it in a step with `cargo install harn --locked` or a release binary, pass the provider key from a secret, and run `harn -q` or `harn --json` like any other CLI.
 

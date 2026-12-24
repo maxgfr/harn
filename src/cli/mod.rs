@@ -5,6 +5,7 @@ mod history;
 mod hooks;
 mod keys;
 mod markdown;
+mod mcp;
 mod models;
 mod output;
 mod repl;
@@ -805,6 +806,10 @@ pub fn run() -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if command == Some("mcp") && opts.prompt.len() == 1 {
+        mcp::serve(opts, depth)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if opts.search.is_some() {
         return Err("--search requires harn sessions".into());
     }
@@ -914,6 +919,7 @@ pub fn run() -> Result<ExitCode> {
     let sandbox = SandboxMode::resolve(&opts, &config)?;
     let network = !opts.no_network && config.network.unwrap_or(true);
     let signals = Signals::install(repl, repl::use_editor())?;
+    mcp::follow_parent(&signals);
     let hook_root = harn::hooks::trust::project_root(&opts.cwd)?;
     let hook_source = if pending_session.is_some() {
         "resume"
