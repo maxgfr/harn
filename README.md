@@ -90,13 +90,14 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 
 | REPL keys | Action |
 | --- | --- |
-| Enter | Submit the prompt. A trailing backslash continues on the next line. Bracketed paste inserts all lines for editing. |
-| Left / Right | Move one character. |
-| Home / End or Ctrl-A / Ctrl-E | Move to the start or end of the prompt. |
+| Enter | Submit the prompt. Bracketed paste inserts all lines for editing. |
+| Alt+Enter, Ctrl-J or a trailing backslash | Add a line. Shift+Enter works too in terminals set to send it as its own sequence; harn does not switch that on. |
+| Left / Right | Move one character, or one word with Alt or Ctrl. |
+| Home / End or Ctrl-A / Ctrl-E | Move to the start or end of the line. |
 | Backspace / Delete | Erase the previous or next character. |
 | Ctrl-U / Ctrl-K | Erase from the cursor to the start or end. |
 | Ctrl-W | Erase the previous word. |
-| Up / Down | Recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
+| Up / Down | Move between the lines of the prompt, then recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
 | Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
 | Tab | Complete a slash command (built-ins, custom commands and skills). Press Tab again to cycle through matches. |
 | Esc | Cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
@@ -140,6 +141,8 @@ A resumed session uses its original working directory, model and mode unless you
 | `/tools` | Show selected native tools. |
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
+
+Styled terminals show every line of the prompt; with `NO_COLOR` or `HARN_PLAIN` it stays on one row.
 
 Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`.
 

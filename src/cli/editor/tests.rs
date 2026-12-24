@@ -197,3 +197,250 @@ fn select_moves_filters_and_restores_the_screen() {
     assert!(out.ends_with("\x1b[?1049l"));
     assert_eq!(pick(b"zzz\r\x03", None).0, None);
 }
+
+/// A terminal that shows its screen: enough of one for what the styled prompt writes.
+struct Glass {
+    bytes: VecDeque<u8>,
+    width: usize,
+    rows: Vec<Vec<char>>,
+    at: (usize, usize),
+    /// Screens as they were before each key.
+    seen: Vec<String>,
+}
+
+const WIDE: char = '\0';
+
+impl Glass {
+    fn text(&self) -> String {
+        let rows = self.rows.iter().map(|row| {
+            let line: String = row.iter().filter(|c| **c != WIDE).collect();
+            line.trim_end().to_owned()
+        });
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    fn put(&mut self, c: char) {
+        let width = view::char_width(c);
+        if width == 0 {
+            return;
+        }
+        assert!(self.at.1 + width < self.width, "wrote into the last column");
+        let row = &mut self.rows[self.at.0];
+        row.resize(row.len().max(self.at.1 + width), ' ');
+        row[self.at.1] = c;
+        if width == 2 {
+            row[self.at.1 + 1] = WIDE;
+        }
+        self.at.1 += width;
+    }
+}
+
+impl Terminal for Glass {
+    fn byte(&mut self, escape_pending: bool) -> io::Result<ReadEvent> {
+        self.seen.push(self.text());
+        Ok(match self.bytes.pop_front() {
+            // Stands for a pause: long enough for a lone Esc.
+            Some(0) if escape_pending => ReadEvent::Escape,
+            Some(0) => ReadEvent::Idle,
+            Some(b) => ReadEvent::Byte(b),
+            None => ReadEvent::Eof,
+        })
+    }
+
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        12
+    }
+
+    fn write(&mut self, text: &str) -> io::Result<()> {
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => self.at.1 = 0,
+                '\n' => {
+                    self.at.0 += 1;
+                    self.rows.resize(self.rows.len().max(self.at.0 + 1), vec![]);
+                }
+                '\x1b' => {
+                    assert_eq!(chars.next(), Some('['));
+                    let mut code = String::new();
+                    let end = loop {
+                        match chars.next().unwrap() {
+                            c if c.is_ascii_alphabetic() => break c,
+                            c => code.push(c),
+                        }
+                    };
+                    let row = &mut self.rows[self.at.0];
+                    match end {
+                        'm' => {}
+                        'A' => self.at.0 -= code.parse::<usize>().unwrap(),
+                        'K' => row.truncate(self.at.1),
+                        'J' => {
+                            row.truncate(self.at.1);
+                            self.rows.truncate(self.at.0 + 1);
+                        }
+                        other => panic!("unexpected escape {other}"),
+                    }
+                }
+                c => self.put(c),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Type into a styled prompt of 30 columns and 12 rows.
+fn glass(bytes: &[u8]) -> (Input, Glass) {
+    let mut term = Glass {
+        bytes: bytes.iter().copied().collect(),
+        width: 30,
+        rows: vec![vec![]],
+        at: (0, 0),
+        seen: vec![],
+    };
+    let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let prompt = Prompt {
+        history: strings(&["newest", "older\ntwo lines"]),
+        commands: strings(&["/mode", "/model", "/models", "/new"]),
+        footer: strings(&["status line", "second"]),
+        rich: true,
+        ..Prompt::default()
+    };
+    (edit(&mut term, prompt).unwrap(), term)
+}
+
+fn screen(bytes: &[u8]) -> (String, (usize, usize)) {
+    let (_, term) = glass(bytes);
+    (term.text(), term.at)
+}
+
+#[test]
+fn line_breaks_show_as_lines_and_arrows_move_inside() {
+    let three = b"one\ntwo\x1b\rthree";
+    let (shown, at) = screen(three);
+    assert_eq!(shown, "› one\n  two\n  three\nstatus line\nsecond");
+    assert_eq!(at, (2, 7));
+    for newline in ["\n", "\x1b\r", "\x1b[13;2u", "\x1b[27;2;13~", "\\\r"] {
+        let (result, _) = glass(format!("a{newline}b\r").as_bytes());
+        assert_eq!(result, Input::Submit("a\nb".into()), "{newline:?}");
+    }
+    // Up keeps the column over a short line, then reaches the history and comes back.
+    let typed = |keys: &str| {
+        let (result, _) = glass(format!("long line\nab\nlong too{keys}\r").as_bytes());
+        match result {
+            Input::Submit(text) => text,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (up, down) = ("\x1b[A", "\x1b[B");
+    assert_eq!(typed(&format!("{up}!")), "long line\nab!\nlong too");
+    assert_eq!(typed(&format!("{up}{up}!")), "long lin!e\nab\nlong too");
+    assert_eq!(typed(&format!("{up}{up}{up}")), "newest");
+    assert_eq!(
+        typed(&format!("{up}{up}{up}{down}!")),
+        "long lin!e\nab\nlong too"
+    );
+    // A recalled prompt of two lines is left at its first line.
+    assert_eq!(typed(&format!("{up}{up}{up}{up}!")), "older\ntwo lines!");
+    assert_eq!(
+        typed(&format!("{up}{up}{up}{up}{up}!")),
+        "older!\ntwo lines"
+    );
+    // Home and End stay on the line.
+    assert_eq!(typed("\x1b[H>\x1b[A\x1b[F<"), "long line\nab<\n>long too");
+}
+
+#[test]
+fn arrows_with_alt_or_ctrl_move_by_word() {
+    for (left, right) in [
+        ("\x1b[1;3D", "\x1b[1;3C"),
+        ("\x1b[1;5D", "\x1b[1;5C"),
+        ("\x1bb", "\x1bf"),
+    ] {
+        let keys = format!("one two  three{left}{left}X{right}Y{left}Z\r");
+        let (result, _) = glass(keys.as_bytes());
+        assert_eq!(result, Input::Submit("one ZXtwoY  three".into()));
+        let (result, _) = glass(format!("a{left}{left}b{right}{right}c\r").as_bytes());
+        assert_eq!(result, Input::Submit("bac".into()));
+    }
+}
+
+#[test]
+fn long_prompts_wrap_scroll_and_stay_in_the_scrollback() {
+    let (shown, at) = screen(b"abcdefghijklmnopqrstuvwxyz0123456789");
+    assert_eq!(
+        shown,
+        "› abcdefghijklmnopqrstuvwxyz0\n  123456789\nstatus line\nsecond"
+    );
+    assert_eq!(at, (1, 11));
+    // Words stay whole when they fit.
+    let (shown, at) = screen(b"one two three four five six seven eight");
+    let rows: Vec<&str> = shown.lines().take(2).collect();
+    assert_eq!(rows, ["› one two three four five six", "  seven eight"]);
+    assert_eq!(at, (1, 13));
+    let lines: Vec<String> = (1..=50).map(|n| format!("line {n}")).collect();
+    let paste = format!("\x1b[200~{}\x1b[201~", lines.join("\r\n"));
+    let (shown, at) = screen(paste.as_bytes());
+    let rows: Vec<&str> = shown.lines().collect();
+    assert_eq!((rows.len(), at), (11, (8, 9)));
+    assert_eq!((rows[0], rows[8]), ("… line 42", "  line 50"));
+    let (shown, at) = screen(format!("{paste}{}", "\x1b[A".repeat(20)).as_bytes());
+    let rows: Vec<&str> = shown.lines().collect();
+    assert_eq!((rows[0], rows[8]), ("… line 30", "… line 38"));
+    assert_eq!(at, (0, 9));
+    // The whole text is sent; the scrollback keeps its start.
+    let (result, term) = glass(format!("{paste}\r").as_bytes());
+    assert_eq!(result, Input::Submit(lines.join("\n")));
+    assert!(term.text().starts_with("› line 1\n  line 2\n"));
+    assert!(term.text().ends_with("  line 40\n  … +10 lines\n"));
+}
+
+#[test]
+fn wide_and_joined_characters_keep_the_cursor_in_place() {
+    let (shown, at) = screen("界é🙂x".as_bytes());
+    assert_eq!((shown.lines().next(), at), (Some("› 界é🙂x"), (0, 8)));
+    assert_eq!(screen("界é🙂x\x1b[D\x1b[D".as_bytes()).1, (0, 5));
+    // An accent, a family and a flag are erased as one character.
+    for text in ["e\u{301}", "👨\u{200d}👩\u{200d}👧", "🇫🇷", "👍\u{1f3fd}"] {
+        let (result, _) = glass(format!("a{text}\x7fb\r").as_bytes());
+        assert_eq!(result, Input::Submit("ab".into()), "{text}");
+        let (result, _) = glass(format!("a{text}\x1b[Db\r").as_bytes());
+        assert_eq!(result, Input::Submit(format!("ab{text}")), "{text}");
+    }
+    // A wide character never straddles the edge.
+    let (shown, _) = screen("界".repeat(14).as_bytes());
+    assert_eq!(shown.lines().nth(1), Some("  界"));
+}
+
+#[test]
+fn a_new_width_draws_over_what_the_terminal_wrapped() {
+    let mut screen = view::Screen::default();
+    let text: Vec<char> = "0123456789".repeat(5).chars().collect();
+    screen.draw(&text, 50, &[], (40, 24));
+    // Rows of 39 and 15 columns, the cursor at the end: at 20 columns they take 2 and 1.
+    let again = screen.draw(&text, 50, &[], (20, 24));
+    assert!(again.starts_with("\r\x1b[2A› "), "{again:?}");
+    assert!(screen.clear(20).starts_with("\r\x1b[2A"));
+}
+
+#[test]
+fn styled_search_and_mode_switch_leave_nothing_behind() {
+    let (shown, at) = screen(b"draft\x12old");
+    assert_eq!(
+        (shown.as_str(), at),
+        ("(search)'old': older↵two lin…", (0, 12))
+    );
+    assert_eq!(
+        screen(b"draft\x12old\x07").0,
+        "› draft\nstatus line\nsecond"
+    );
+    let (shown, _) = screen(b"\x12\x1b[200~a\nb\x1b[201~");
+    assert_eq!(shown, "(search)'a↵b':");
+    let (result, term) = glass(b"a\nb\x1b[Z");
+    assert_eq!(result, Input::Cycle("a\nb".into()));
+    assert_eq!((term.text(), term.at), (String::new(), (0, 0)));
+    assert_eq!(glass(b"a\x03\x03").0, Input::Interrupted);
+}

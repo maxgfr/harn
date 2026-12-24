@@ -1,0 +1,270 @@
+//! The styled prompt in a real pseudo-terminal: what a person sees on the screen.
+use nix::libc;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[path = "support/sse.rs"]
+mod mock;
+
+/// Enough of a terminal for what harn writes. It has no last row, so nothing scrolls away.
+#[derive(Default)]
+struct Screen {
+    rows: Vec<Vec<char>>,
+    row: usize,
+    column: usize,
+    pending: Vec<u8>,
+    raw: String,
+}
+
+impl Screen {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(text) => text.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let text = String::from_utf8(self.pending[..valid].to_vec()).unwrap();
+        self.raw.push_str(&text);
+        let mut used = 0;
+        while let Some(c) = text[used..].chars().next() {
+            self.rows.resize(self.rows.len().max(self.row + 1), vec![]);
+            if c != '\x1b' {
+                self.put(c);
+                used += c.len_utf8();
+                continue;
+            }
+            let Some(end) = text[used..].find(|c: char| c.is_ascii_alphabetic()) else {
+                break;
+            };
+            let code = &text[used + 2..used + end];
+            self.escape(code, text.as_bytes()[used + end]);
+            used += end + 1;
+        }
+        self.pending.drain(..used);
+    }
+
+    fn put(&mut self, c: char) {
+        match c {
+            '\r' => self.column = 0,
+            '\n' => self.row += 1,
+            c => {
+                let row = &mut self.rows[self.row];
+                row.resize(row.len().max(self.column + 1), ' ');
+                row[self.column] = c;
+                self.column += 1;
+            }
+        }
+    }
+
+    fn escape(&mut self, code: &str, end: u8) {
+        let row = &mut self.rows[self.row];
+        match end {
+            b'A' => self.row -= code.parse::<usize>().unwrap(),
+            b'K' if code == "2" => row.clear(),
+            b'K' => row.truncate(self.column),
+            b'J' => {
+                row.truncate(self.column);
+                self.rows.truncate(self.row + 1);
+            }
+            b'C' => self.column += code.parse::<usize>().unwrap(),
+            b'm' | b'h' | b'l' => {}
+            other => panic!("unexpected escape {code}{}", other as char),
+        }
+    }
+
+    /// The last `n` rows that show something.
+    fn last(&self, n: usize) -> Vec<String> {
+        let rows = self.rows.iter().map(|row| row.iter().collect::<String>());
+        let mut rows: Vec<String> = rows.map(|row| row.trim_end().to_owned()).collect();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows.split_off(rows.len().saturating_sub(n))
+    }
+}
+
+struct Session {
+    child: Child,
+    terminal: File,
+    output: mpsc::Receiver<Vec<u8>>,
+    screen: Screen,
+}
+
+fn resize(terminal: &File, columns: u16) {
+    let size = libc::winsize {
+        ws_row: 40,
+        ws_col: columns,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the descriptor is an open terminal and `size` outlives the call.
+    assert_eq!(
+        unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+}
+
+impl Session {
+    fn start(dir: &Path, url: &str, env: &[(&str, &str)]) -> Self {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let (terminal, slave) = (File::from(pty.master), File::from(pty.slave));
+        resize(&terminal, 80);
+        let dir = dir.canonicalize().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harn"));
+        command
+            .env("HARN_HOME", dir.join("harn"))
+            .env("HOME", &dir)
+            .env("TERM", "xterm-256color")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env("HARN_MODEL", "anthropic/test")
+            .env("HARN_MODE", "tools")
+            .env("HARN_OFFLINE", "1")
+            .envs(env.iter().copied())
+            .current_dir(dir.join("work"))
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        for name in ["NO_COLOR", "HARN_PLAIN", "HARN_SANDBOX", "HARN_FORCE_REPL"] {
+            if env.iter().all(|(set, _)| *set != name) {
+                command.env_remove(name);
+            }
+        }
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(command);
+        let (send, output) = mpsc::channel();
+        let mut reader = terminal.try_clone().unwrap();
+        thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(n) = reader.read(&mut bytes) {
+                if n == 0 || send.send(bytes[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            terminal,
+            output,
+            screen: Screen::default(),
+        }
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.terminal.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Wait until the last rows of the screen are `rows`.
+    fn shows(&mut self, rows: &[&str]) {
+        self.until(|screen| screen.last(rows.len()) == rows, &rows.join("\n"));
+    }
+
+    fn until(&mut self, seen: impl Fn(&Screen) -> bool, what: &str) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !seen(&self.screen) {
+            match self.output.recv_timeout(Duration::from_millis(50)) {
+                Ok(bytes) => self.screen.feed(&bytes),
+                Err(_) if Instant::now() < end => {}
+                Err(_) => panic!(
+                    "expected:\n{what}\nscreen:\n{}",
+                    self.screen.last(60).join("\n")
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("work")).unwrap();
+    dir
+}
+
+fn message(block: Value, delta: Value, stop: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"content_block_delta","index":0,"delta":delta}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn text(text: &str) -> Vec<Value> {
+    message(
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":text}),
+        "end_turn",
+    )
+}
+
+const MODE: &str = "⏵⏵ auto: the model decides (shift+tab to switch)";
+
+#[test]
+fn several_lines_are_drawn_edited_and_resized() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![text("noted")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+    // Ctrl+J, Alt+Enter and Shift+Enter as terminals with their own sequence send it.
+    session.keys("one\ntwo\x1b\rthree\x1b[13;2ufour");
+    let status = ["anthropic/test · tools · ~/work", MODE];
+    session.shows(&["› one", "  two", "  three", "  four", status[0], status[1]]);
+    session.keys("\x1b[A\x1b[A\x1b[H>");
+    session.shows(&["› one", "  >two", "  three", "  four", status[0], status[1]]);
+    assert_eq!(session.screen.column, 3);
+    // A new width draws the same place again and leaves nothing behind.
+    let before = session.screen.last(60).len();
+    resize(&session.terminal, 60);
+    let drawn = session.screen.raw.len();
+    session.until(|s| s.raw.len() > drawn, "a new drawing");
+    session.shows(&["› one", "  >two", "  three", "  four", status[0], status[1]]);
+    assert_eq!(session.screen.last(60).len(), before);
+    session.keys("\r");
+    session.until(|s| s.raw.contains("noted"), "noted");
+    let request = provider.join().unwrap().remove(0);
+    let content = request["messages"][0]["content"].to_string();
+    assert!(content.contains("one\\n>two\\nthree\\nfour"), "{content}");
+}
+
+#[test]
+fn plain_terminals_draw_nothing_new() {
+    let dir = project();
+    for name in ["NO_COLOR", "HARN_PLAIN"] {
+        let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[(name, "1")]);
+        session.until(|s| s.raw.contains("› "), "the prompt");
+        session.keys("one");
+        session.until(|s| s.last(1) == ["› one"], "the typed text");
+        thread::sleep(Duration::from_millis(400));
+        session.keys(" two");
+        session.until(|s| s.last(1) == ["› one two"], "the typed text");
+        assert!(!session.screen.raw.contains("\x1b[2m"));
+    }
+}

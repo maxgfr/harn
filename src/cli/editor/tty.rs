@@ -4,8 +4,8 @@ use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
     sys::termios::{
-        LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw, tcgetattr,
-        tcsetattr,
+        InputFlags, LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw,
+        tcgetattr, tcsetattr,
     },
 };
 use std::{
@@ -108,6 +108,8 @@ impl Tty {
         let mut keys = saved.clone();
         keys.local_flags
             .remove(LocalFlags::ICANON | LocalFlags::ECHO);
+        // Enter stays a carriage return: a line feed is Ctrl-J at the next prompt.
+        keys.input_flags.remove(InputFlags::ICRNL);
         keys.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
         keys.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         if tcsetattr(&stdin, TCSANOW, &keys).is_err() {
@@ -162,12 +164,35 @@ impl Tty {
         result
     }
 
+    /// Read what was typed while no prompt was open: there Enter sends a line feed.
+    fn typed_ahead(&mut self) {
+        let stdin = io::stdin();
+        let mut buf = [0; 1024];
+        while ready(&stdin, 0) {
+            match nix::unistd::read(&stdin, &mut buf) {
+                Ok(0) => {
+                    self.pending.push_back(4);
+                    break;
+                }
+                Ok(n) => self.pending.extend(
+                    buf[..n]
+                        .iter()
+                        .map(|b| if *b == b'\n' { b'\r' } else { *b }),
+                ),
+                Err(_) => break,
+            }
+        }
+    }
+
     pub(in crate::cli) fn prompt(&mut self, prompt: Prompt) -> io::Result<Input> {
+        self.typed_ahead();
         let stdin = io::stdin();
         let saved = tcgetattr(&stdin)?;
         let mut raw = saved.clone();
         cfmakeraw(&mut raw);
         tcsetattr(&stdin, TCSANOW, &raw)?;
+        // Once more for keys that arrived before the switch, or an unfinished line.
+        self.typed_ahead();
         let mut term = Raw { tty: self, saved };
         term.write("\x1b[?2004h")?;
         edit(&mut term, prompt)
@@ -271,7 +296,8 @@ impl Terminal for Raw<'_> {
             let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, if escape_pending { 40u16 } else { 200 }) {
                 Ok(0) if escape_pending => return Ok(ReadEvent::Escape),
-                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(0) => return Ok(ReadEvent::Idle),
+                Err(Errno::EINTR) => continue,
                 Err(e) => return Err(e.into()),
                 Ok(_) => {}
             }

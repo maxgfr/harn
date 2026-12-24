@@ -1,5 +1,7 @@
-//! Single-line viewport over a Unicode prompt, including embedded newlines.
+//! Prompt editor: keys, history, completion and the full-screen picker. Styled terminals
+//! show every line of the prompt; plain ones keep a single-line viewport.
 mod tty;
+mod view;
 use std::{
     io,
     time::{Duration, Instant},
@@ -19,6 +21,8 @@ enum ReadEvent {
     Byte(u8),
     Escape,
     Interrupt,
+    /// Nothing typed for a moment: time to look at the window size.
+    Idle,
     Eof,
 }
 
@@ -52,6 +56,9 @@ enum Key {
     PageUp,
     PageDown,
     BackTab,
+    Newline,
+    WordLeft,
+    WordRight,
 }
 
 impl Decoder {
@@ -87,6 +94,13 @@ impl Decoder {
                 b"[5~" => Some(Key::PageUp),
                 b"[6~" => Some(Key::PageDown),
                 b"[Z" => Some(Key::BackTab),
+                // Alt or Ctrl with an arrow.
+                b"[1;3D" | b"[1;5D" | b"[1;9D" | b"[5D" => Some(Key::WordLeft),
+                b"[1;3C" | b"[1;5C" | b"[1;9C" | b"[5C" => Some(Key::WordRight),
+                // Shift, Alt or Ctrl with Enter, from terminals that tell them apart.
+                b"[13;2u" | b"[13;3u" | b"[13;5u" | b"[27;2;13~" | b"[27;3;13~" | b"[27;5;13~" => {
+                    Some(Key::Newline)
+                }
                 b"[200~" => {
                     self.paste = Some(Vec::new());
                     None
@@ -146,6 +160,12 @@ struct Editor {
     commands: Vec<String>,
     /// Typed prefix and index of the command Tab last inserted.
     completion: Option<(String, usize)>,
+    /// Styled terminal: one screen row per line.
+    rich: bool,
+    /// Columns for one row of the prompt.
+    room: usize,
+    /// Column that Up and Down keep over shorter lines.
+    goal: Option<usize>,
 }
 
 impl Editor {
@@ -180,6 +200,51 @@ impl Editor {
         }
         self.cursor = self.buffer.len();
         self.completion = (matches.len() > 1).then_some((prefix, index));
+    }
+
+    /// Move by one character with its accents; plain terminals show them one by one.
+    fn step(&mut self, right: bool) {
+        loop {
+            self.cursor = if right {
+                (self.cursor + 1).min(self.buffer.len())
+            } else {
+                self.cursor.saturating_sub(1)
+            };
+            if !(self.rich && view::joined(&self.buffer, self.cursor)) {
+                return;
+            }
+        }
+    }
+
+    fn step_word(&mut self, right: bool) {
+        let space = |editor: &Self| {
+            let at = if right {
+                editor.buffer.get(editor.cursor)
+            } else {
+                editor.cursor.checked_sub(1).map(|i| &editor.buffer[i])
+            };
+            at.map(|c| c.is_whitespace())
+        };
+        for wanted in [true, false] {
+            while space(self) == Some(wanted) {
+                self.cursor = if right {
+                    self.cursor + 1
+                } else {
+                    self.cursor - 1
+                };
+            }
+        }
+    }
+
+    /// Up and Down move inside the prompt before they recall history.
+    fn vertical(&mut self, up: bool) {
+        match view::vertical(&self.buffer, self.cursor, self.room, &mut self.goal, up) {
+            Some(cursor) => self.cursor = cursor,
+            None => {
+                self.goal = None;
+                self.navigate(up);
+            }
+        }
     }
 
     fn navigate(&mut self, older: bool) {
@@ -265,6 +330,13 @@ impl Editor {
             self.search_key(key);
             return None;
         }
+        if !matches!(key, Key::Up | Key::Down) {
+            self.goal = None;
+        }
+        self.edit_key(key)
+    }
+
+    fn edit_key(&mut self, key: Key) -> Option<Input> {
         match key {
             Key::Text(c) => {
                 self.buffer.insert(self.cursor, c);
@@ -274,7 +346,11 @@ impl Editor {
                 self.buffer.splice(self.cursor..self.cursor, text.chars());
                 self.cursor += text.chars().count();
             }
-            Key::Control(10 | 13) => {
+            Key::Newline | Key::Control(10) => {
+                self.buffer.insert(self.cursor, '\n');
+                self.cursor += 1;
+            }
+            Key::Control(13) => {
                 if self.buffer.last() == Some(&'\\') {
                     *self.buffer.last_mut().unwrap() = '\n';
                     self.cursor = self.buffer.len();
@@ -282,17 +358,29 @@ impl Editor {
                     return Some(Input::Submit(self.buffer.iter().collect()));
                 }
             }
-            Key::Left => self.cursor = self.cursor.saturating_sub(1),
-            Key::Right => self.cursor = (self.cursor + 1).min(self.buffer.len()),
-            Key::Home | Key::Control(1) => self.cursor = 0,
-            Key::End | Key::Control(5) => self.cursor = self.buffer.len(),
+            Key::Left => self.step(false),
+            Key::Right => self.step(true),
+            Key::WordLeft => self.step_word(false),
+            Key::WordRight => self.step_word(true),
+            Key::Home | Key::Control(1) => {
+                let line = self.buffer[..self.cursor].iter().rposition(|c| *c == '\n');
+                self.cursor = line.map_or(0, |i| i + 1);
+            }
+            Key::End | Key::Control(5) => {
+                let line = self.buffer[self.cursor..].iter().position(|c| *c == '\n');
+                self.cursor = line.map_or(self.buffer.len(), |i| self.cursor + i);
+            }
             Key::Control(4) if self.buffer.is_empty() => return Some(Input::Eof),
             Key::Delete | Key::Control(4) if self.cursor < self.buffer.len() => {
-                self.buffer.remove(self.cursor);
+                let start = self.cursor;
+                self.step(true);
+                self.buffer.drain(start..self.cursor);
+                self.cursor = start;
             }
             Key::Control(8 | 127) if self.cursor > 0 => {
-                self.cursor -= 1;
-                self.buffer.remove(self.cursor);
+                let end = self.cursor;
+                self.step(false);
+                self.buffer.drain(self.cursor..end);
             }
             Key::Control(21) => {
                 self.buffer.drain(..self.cursor);
@@ -309,8 +397,8 @@ impl Editor {
                 }
                 self.buffer.drain(self.cursor..end);
             }
-            Key::Up => self.navigate(true),
-            Key::Down => self.navigate(false),
+            Key::Up => self.vertical(true),
+            Key::Down => self.vertical(false),
             Key::BackTab => return Some(Input::Cycle(self.buffer.iter().collect())),
             Key::Control(18) => {
                 self.search = Some(Search {
@@ -360,14 +448,84 @@ impl Editor {
     }
 }
 
-/// What a prompt starts with: recall history, Tab commands, dim status lines
-/// shown under the input, and text to keep editing.
+/// What a prompt starts with: recall history, slash commands, dim status lines shown
+/// under the input, and text to keep editing. `rich` draws every line of the prompt.
 #[derive(Default)]
 pub(super) struct Prompt {
     pub history: Vec<String>,
     pub commands: Vec<String>,
     pub footer: Vec<String>,
     pub text: String,
+    pub rich: bool,
+}
+
+/// Draws the prompt: every line on styled terminals, one row on plain ones.
+struct Painter {
+    footer: Vec<String>,
+    screen: view::Screen,
+    size: (usize, usize),
+}
+
+impl Painter {
+    /// Status lines of a plain prompt are written once.
+    fn open(&self, editor: &Editor, term: &mut impl Terminal) -> io::Result<()> {
+        if editor.rich || self.footer.is_empty() {
+            return Ok(());
+        }
+        let columns = term.width().saturating_sub(1);
+        let mut lines = String::new();
+        for line in &self.footer {
+            let line: String = line.chars().take(columns).collect();
+            lines.push_str(&format!("\r\n\x1b[2K\x1b[2m{line}\x1b[0m"));
+        }
+        lines.push_str(&format!("\x1b[{}A", self.footer.len()));
+        term.write(&lines)
+    }
+
+    fn draw(&mut self, editor: &mut Editor, term: &mut impl Terminal) -> io::Result<()> {
+        if !editor.rich {
+            return term.write(&editor.render(term.width()));
+        }
+        self.size = (term.width(), term.height());
+        let (width, height) = self.size;
+        editor.room = view::room(width);
+        if let Some(search) = &editor.search {
+            let found = search.found.map_or("", |i| editor.history[i].as_str());
+            let query = format!("(search)'{}", search.query);
+            let row = self.screen.draw_line(&query, &format!("': {found}"), width);
+            return term.write(&row);
+        }
+        let lines = self.footer.iter();
+        let mut below: Vec<_> = lines
+            .map(|line| (view::cut(line, width.saturating_sub(1)), "\x1b[2m"))
+            .collect();
+        below.truncate(height.saturating_sub(2));
+        let block = self
+            .screen
+            .draw(&editor.buffer, editor.cursor, &below, self.size);
+        term.write(&block)
+    }
+
+    /// Follow a new window size.
+    fn idle(&mut self, editor: &mut Editor, term: &mut impl Terminal) -> io::Result<()> {
+        if editor.rich && self.size != (term.width(), term.height()) {
+            self.draw(editor, term)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the input, clear the lines below it. A mode switch clears the input too: the
+    /// next prompt draws it again.
+    fn close(&self, editor: &Editor, again: bool, term: &mut impl Terminal) -> io::Result<()> {
+        let width = term.width();
+        term.write(&match (editor.rich, again) {
+            (true, true) => self.screen.clear(width),
+            (true, false) => self.screen.close(&editor.buffer, width),
+            (false, true) => "\r\x1b[J".into(),
+            (false, false) if !self.footer.is_empty() => "\r\n\x1b[J".into(),
+            (false, false) => "\r\n".into(),
+        })
+    }
 }
 
 fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
@@ -375,31 +533,34 @@ fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
         history: prompt.history,
         commands: prompt.commands,
         buffer: prompt.text.chars().collect(),
+        rich: prompt.rich,
+        room: usize::MAX,
         ..Editor::default()
     };
     editor.cursor = editor.buffer.len();
-    let footer = !prompt.footer.is_empty();
-    if footer {
-        let columns = term.width().saturating_sub(1);
-        let mut lines = String::new();
-        for line in &prompt.footer {
-            let line: String = line.chars().take(columns).collect();
-            lines.push_str(&format!("\r\n\x1b[2K\x1b[2m{line}\x1b[0m"));
-        }
-        lines.push_str(&format!("\x1b[{}A", prompt.footer.len()));
-        term.write(&lines)?;
-    }
+    let mut painter = Painter {
+        footer: prompt.footer,
+        screen: view::Screen::default(),
+        size: (0, 0),
+    };
+    painter.open(&editor, term)?;
     let mut decoder = Decoder::default();
-    term.write(&editor.render(term.width()))?;
+    painter.draw(&mut editor, term)?;
     loop {
         let key = match term.byte(decoder.escape == [27])? {
-            ReadEvent::Byte(b) => {
-                if decoder.escape == [27] && !matches!(b, b'[' | b'O') {
-                    decoder.escape.clear();
-                    editor.key(Key::Control(27), Instant::now());
+            ReadEvent::Byte(b) if decoder.escape == [27] && !matches!(b, b'[' | b'O') => {
+                decoder.escape.clear();
+                match b {
+                    10 | 13 => Some(Key::Newline),
+                    b'b' => Some(Key::WordLeft),
+                    b'f' => Some(Key::WordRight),
+                    b => {
+                        editor.key(Key::Control(27), Instant::now());
+                        decoder.feed(b)
+                    }
                 }
-                decoder.feed(b)
             }
+            ReadEvent::Byte(b) => decoder.feed(b),
             ReadEvent::Escape => {
                 decoder.escape.clear();
                 Some(Key::Control(27))
@@ -408,20 +569,18 @@ fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
                 decoder = Decoder::default();
                 Some(Key::Control(3))
             }
+            ReadEvent::Idle => {
+                painter.idle(&mut editor, term)?;
+                None
+            }
             ReadEvent::Eof => return Ok(Input::Eof),
         };
         if let Some(key) = key {
             if let Some(result) = editor.key(key, Instant::now()) {
-                // Keep the input line, clear the status lines below it. A mode
-                // switch clears the line too: the next prompt redraws it.
-                term.write(match (&result, footer) {
-                    (Input::Cycle(_), _) => "\r\x1b[J",
-                    (_, true) => "\r\n\x1b[J",
-                    _ => "\r\n",
-                })?;
+                painter.close(&editor, matches!(result, Input::Cycle(_)), term)?;
                 return Ok(result);
             }
-            term.write(&editor.render(term.width()))?;
+            painter.draw(&mut editor, term)?;
         }
     }
 }
@@ -481,11 +640,21 @@ fn select(
             "\x1b[{height};1H\x1b[2m↑↓ select · enter choose · esc cancel · type to filter\x1b[0m"
         ));
         screen.0.write(&out)?;
-        let key = match screen.0.byte(decoder.escape == [27])? {
+        let event = loop {
+            match screen.0.byte(decoder.escape == [27])? {
+                // Draw again only for a new window size.
+                ReadEvent::Idle
+                    if (height, width)
+                        == (screen.0.height(), screen.0.width().saturating_sub(1)) => {}
+                event => break event,
+            }
+        };
+        let key = match event {
             ReadEvent::Byte(b) if decoder.escape == [27] && !matches!(b, b'[' | b'O') => {
                 return Ok(None);
             }
             ReadEvent::Byte(b) => decoder.feed(b),
+            ReadEvent::Idle => None,
             ReadEvent::Escape | ReadEvent::Interrupt | ReadEvent::Eof => return Ok(None),
         };
         let last = shown.len().saturating_sub(1);

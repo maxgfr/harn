@@ -36,9 +36,9 @@ Display
   /help                  Show commands
   /quit                  Exit (or Ctrl-D)
 Keys
-  End a line with \\ to continue onto the next line.
-  Up/Down recall prompts. Ctrl-R searches (Enter accepts, Esc or Ctrl-G cancels).
-  Left/Right move. Home/End or Ctrl-A/E move to either end. Backspace/Delete erase.
+  Alt+Enter, Ctrl-J or \\ at the end adds a line (Shift+Enter where the terminal sends it).
+  Up/Down move between lines, then recall prompts. Ctrl-R searches (Enter accepts, Esc cancels).
+  Left/Right move, with Alt or Ctrl by word. Home/End or Ctrl-A/E move to either end of the line.
   Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
   Tab completes slash commands. Shift+Tab switches approvals between auto (the model decides) and ask.
   @path.png (or .jpg, .gif, .webp) attaches an image.
@@ -509,6 +509,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 commands: completions(app),
                 footer: if rich { status_lines(app) } else { Vec::new() },
                 text: std::mem::take(&mut draft),
+                rich,
             };
             match tty.prompt(prompt)? {
                 Input::Submit(text) => text,
