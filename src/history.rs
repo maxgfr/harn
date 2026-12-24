@@ -118,7 +118,8 @@ impl History {
         let mut entries = Vec::new();
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
-            entries.push(serde_json::from_slice(&line)?);
+            // The file may be edited by hand: a line that is no entry is left out.
+            entries.extend(serde_json::from_slice::<Entry>(&line));
             line.clear();
         }
         Ok(entries)
@@ -252,5 +253,24 @@ mod tests {
             store.recall(Path::new("/a")).unwrap(),
             ["new", "local", "latest global", "global"]
         );
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_entry_hides_only_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let store = History::new(home.path().into());
+        let record = |text: &str| {
+            store
+                .record(Path::new("/a"), None, "test/m".into(), text)
+                .unwrap()
+        };
+        record("first");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(home.path().join("history.jsonl"))
+            .unwrap();
+        file.write_all(b"\nnot an entry\n").unwrap();
+        record("last");
+        assert_eq!(store.recall(Path::new("/a")).unwrap(), ["last", "first"]);
     }
 }
