@@ -367,7 +367,8 @@ fn placeholder(s: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn substitute(mut body: &str, tail: &str) -> Result<String, String> {
-    let args = crate::words::words(tail, false)?.pop().unwrap().argv;
+    // Only a numbered argument needs the text to split into words.
+    let mut args: Option<Vec<String>> = None;
     let mut out = String::new();
     let mut consumed = false;
     while let Some(at) = body.find(['$', '\\']) {
@@ -378,11 +379,16 @@ fn substitute(mut body: &str, tail: &str) -> Result<String, String> {
         if let Some((token, index)) = placeholder(candidate) {
             let value = match index {
                 None => Some(tail),
-                Some(i) => i
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| args.get(i))
-                    .map(String::as_str),
+                Some(_) if escaped => None,
+                Some(i) => {
+                    if args.is_none() {
+                        args = Some(crate::words::words(tail, false)?.pop().unwrap().argv);
+                    }
+                    i.parse::<usize>()
+                        .ok()
+                        .and_then(|i| args.as_ref()?.get(i))
+                        .map(String::as_str)
+                }
             };
             consumed |= !escaped && value.is_some();
             out.push_str(if escaped {
@@ -420,7 +426,20 @@ mod tests {
         );
         assert_eq!(substitute("$1", "x").unwrap(), "$1\n\nARGUMENTS: x");
         assert_eq!(substitute("$0,$1", r#"'' a\ b"#).unwrap(), ",a b");
-        assert!(substitute("text", "'incomplete").is_err());
+        assert!(substitute("$0", "'incomplete").is_err());
+    }
+
+    #[test]
+    fn the_raw_tail_may_hold_an_apostrophe() {
+        let tail = "corrige l'erreur";
+        assert_eq!(
+            substitute("Fix: $ARGUMENTS", tail).unwrap(),
+            "Fix: corrige l'erreur"
+        );
+        assert_eq!(
+            substitute("Review.", tail).unwrap(),
+            "Review.\n\nARGUMENTS: corrige l'erreur"
+        );
     }
 
     #[test]
