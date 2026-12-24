@@ -22,6 +22,8 @@ pub(super) struct Snapshot {
     dir: File,
     index: tempfile::NamedTempFile,
     tree: String,
+    /// Ignored files, and folders whose whole content is ignored.
+    ignored: HashSet<PathBuf>,
 }
 
 /// What a turn changed: paths to restore from the snapshot and paths it created.
@@ -117,11 +119,27 @@ pub(super) fn snapshot(cwd: &Path) -> Option<Snapshot> {
     }
     git(&root, Some(index.path()), &["add", "-A"], b"")?;
     let tree = git(&root, Some(index.path()), &["write-tree"], b"")?;
+    // The turn may change the ignore rules: these files would then look created by it.
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules",
+        "--untracked-files=normal",
+        "--ignored=matching",
+    ];
+    let status = git(&root, Some(index.path()), &args, b"")?;
+    let ignored = fields(&status)
+        .filter_map(|line| line.strip_prefix(b"!! "))
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .collect();
     Some(Snapshot {
         dir: File::open(&root).ok()?,
         root,
         index,
         tree: String::from_utf8(tree).ok()?.trim_end().into(),
+        ignored,
     })
 }
 
@@ -140,6 +158,9 @@ pub(super) fn finish(before: Snapshot) -> Option<Undo> {
     let mut fields = fields(&diff);
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
         let path = Path::new(OsStr::from_bytes(path));
+        if status == b"A" && path.ancestors().any(|p| before.ignored.contains(p)) {
+            continue;
+        }
         // A folder that is missing or unreadable now is simply not recorded.
         let _ = parent(&before.dir, path, &mut |folder, id| {
             folders.insert(folder.to_owned(), id);
@@ -444,5 +465,32 @@ mod tests {
         std::fs::remove_dir(root.join("a")).unwrap();
         undo.apply().unwrap();
         assert_eq!(read(root.join("a")), "file\n");
+    }
+
+    #[test]
+    fn keeps_files_that_were_ignored_before_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+        git(&root, None, &["init", "-q"], b"").unwrap();
+        std::fs::create_dir(root.join("cache")).unwrap();
+        std::fs::create_dir(root.join("logs")).unwrap();
+        write(".gitignore", "/.env\n/cache/\n*.log\n");
+        write(".env", "secret\n");
+        write("cache/data", "slow to build\n");
+        write("logs/old.log", "history\n");
+        let quiet = ["config", "status.showUntrackedFiles", "no"];
+        git(&root, None, &quiet, b"").unwrap();
+        let before = snapshot(&root).unwrap();
+        write(".gitignore", "# nothing\n");
+        write("logs/new", "created\n");
+        let mut undo = finish(before).unwrap();
+        let report = undo.apply().unwrap();
+        assert!(report.left.is_empty() && undo.is_empty());
+        assert_eq!(report.restored, [Path::new(".gitignore")]);
+        assert_eq!(report.removed, [Path::new("logs/new")]);
+        assert_eq!(read(root.join(".env")), "secret\n");
+        assert_eq!(read(root.join("cache/data")), "slow to build\n");
+        assert_eq!(read(root.join("logs/old.log")), "history\n");
     }
 }
