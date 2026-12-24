@@ -1244,3 +1244,43 @@ fn the_cost_of_a_prompt_starts_anew_with_another_session() {
     a.resume(open("second")).unwrap();
     assert_eq!(a.meter.prompt_cost(), (None, None));
 }
+
+#[test]
+fn an_image_nobody_has_seen_survives_an_automatic_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("old.png"), b"old").unwrap();
+    fs::write(dir.path().join("shot.png"), b"png").unwrap();
+    let images = |req: &Request| {
+        let blocks = req.messages.iter().flat_map(|m| &m.content);
+        blocks
+            .filter_map(|b| match b {
+                Block::Image { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let full = Rc::new(RefCell::new(0));
+    let refusals = full.clone();
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sent = seen.clone();
+    let mut a = agent(dir.path(), move |req| {
+        if !req.tools.is_empty() {
+            if *refusals.borrow() > 0 {
+                *refusals.borrow_mut() -= 1;
+                return Err(error("context_length_exceeded"));
+            }
+            sent.borrow_mut().push(images(req));
+        }
+        Ok(done())
+    });
+    a.set_freehand(true).unwrap();
+    a.prompt("look at @old.png", &mut |_| {}).unwrap();
+    *full.borrow_mut() = 1;
+    a.prompt("look at @shot.png", &mut |_| {}).unwrap();
+    assert_eq!(*seen.borrow(), [vec!["b2xk"], vec!["cG5n"]]);
+    // Images that do not fit even then are not carried over for ever.
+    *full.borrow_mut() = 3;
+    assert!(a.prompt("look at @shot.png", &mut |_| {}).is_err());
+    a.prompt("go on", &mut |_| {}).unwrap();
+    assert!(seen.borrow()[2].is_empty());
+}

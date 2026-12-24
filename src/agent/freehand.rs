@@ -227,11 +227,18 @@ impl Agent {
         let mut compacted = false;
         loop {
             if overflow {
+                let images = unseen_images(&self.messages);
                 self.compact_inner("Retain the task and progress.", true, on)?;
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(ProviderError::new("cancelled"));
                 }
-                self.append_user("[harn] compacted context at the model window limit")?;
+                let text = "[harn] compacted context at the model window limit".into();
+                let mut note = Message::new(Role::User, vec![Block::Text { text }]);
+                note.content.extend(images);
+                if let Some(session) = &self.session {
+                    session.append_message(&note).map_err(storage_error)?;
+                }
+                self.messages.push(note);
                 compacted = true;
             }
             let e = match self.stream_request(req, on) {
@@ -264,6 +271,22 @@ impl Agent {
         }
     }
 }
+/// The images attached since the last answer, which a summary cannot replace.
+/// Those already carried over once are left out: they may be what does not fit.
+fn unseen_images(messages: &[Message]) -> Vec<Block> {
+    let start = messages
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |i| i + 1);
+    messages[start..]
+        .iter()
+        .filter(|m| m.content.first().is_none_or(|b| b.note().is_none()))
+        .flat_map(|m| &m.content)
+        .filter(|b| matches!(b, Block::Image { .. }))
+        .cloned()
+        .collect()
+}
+
 /// The original spelling of the arguments is sent when there is one. Forget it
 /// where the arguments were edited, or the edit would never reach the server.
 fn drop_stale_arguments(messages: &mut [Message]) {
