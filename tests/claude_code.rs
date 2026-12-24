@@ -72,6 +72,25 @@ fn stream_display_usage_and_resume() {
 }
 
 #[test]
+fn notes_reach_a_resumed_claude_session_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let sent = || fs::read_to_string(dir.path().join("prompt.txt")).unwrap();
+    agent.prompt("first", &mut |_| {}).unwrap();
+    agent.note("The user ran /undo").unwrap();
+    agent.note("The user ran a command").unwrap();
+    agent.prompt("second", &mut |_| {}).unwrap();
+    let notes = "[harn] The user ran /undo\n\n[harn] The user ran a command";
+    assert_eq!(sent(), format!("{notes}\n\nsecond"));
+    agent.note("The user ran /undo").unwrap();
+    // A slash command only works at the start.
+    agent.prompt("/compact", &mut |_| {}).unwrap();
+    assert_eq!(sent(), "/compact\n\n[harn] The user ran /undo");
+    agent.prompt("last", &mut |_| {}).unwrap();
+    assert_eq!(sent(), "last");
+}
+
+#[test]
 fn reports_error_and_cancels_group() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = agent(&dir);

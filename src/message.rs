@@ -130,6 +130,16 @@ pub enum Block {
     },
 }
 
+impl Block {
+    /// The text of a note harn left for the model, as opposed to a prompt.
+    pub(crate) fn note(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } if text.starts_with("[harn] ") => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// Approximate prompt tokens for an image, independent of its encoded size.
 pub(crate) const IMAGE_TOKENS: u64 = 1600;
 

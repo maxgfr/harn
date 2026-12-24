@@ -475,7 +475,21 @@ impl Agent {
                             .map_err(|_| ProviderError::new("could not encode handoff"))?
                     )
                 } else {
-                    text
+                    // The CLI has its own copy of the conversation, without the latest notes.
+                    let before = self.messages[..self.messages.len() - 1].iter().rev();
+                    let mut parts: Vec<_> = before
+                        .take_while(|m| m.role == Role::User)
+                        .filter_map(|m| m.content.first().and_then(Block::note))
+                        .collect();
+                    parts.reverse();
+                    // A slash command has to come first.
+                    let at = if text.starts_with('/') {
+                        0
+                    } else {
+                        parts.len()
+                    };
+                    parts.insert(at, &text);
+                    parts.join("\n\n")
                 };
                 let result = backend.prompt(&self.model, &self.cwd, &prompt, &self.cancel, on);
                 if backend.session_id != previous
