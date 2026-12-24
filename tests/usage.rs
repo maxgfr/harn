@@ -345,3 +345,26 @@ fn unreadable_sessions_make_the_report_fail_as_incomplete() {
     fs::remove_file(damaged).unwrap();
     assert_eq!(run(&["--json"]).0, Some(0));
 }
+
+#[test]
+fn a_damaged_timestamp_only_loses_its_own_session() {
+    let f = Fixture::new();
+    f.session("a", &f.work, &[turn("ollama", "test", None)]);
+    f.session(
+        "b",
+        &f.work,
+        &[
+            turn("ollama", "test", None),
+            turn("ollama", "test", Some("bad")),
+        ],
+    );
+    let out = f.command().arg("--json").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("skipped session"), "{stderr}");
+    assert!(stderr.contains("usage is incomplete: 1 "), "{stderr}");
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["turns"], 1);
+    assert_eq!(rows[0]["incomplete"], true);
+    assert!(rows[0]["cost_usd"].is_null());
+}

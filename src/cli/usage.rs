@@ -104,7 +104,15 @@ impl Options {
         let (sessions, mut unread) = Session::for_usage_counted((!self.all).then_some(cwd))?;
         for session in sessions {
             let mut seen = BTreeSet::new();
-            let turns = match session.usage() {
+            let turns = session.usage().and_then(|turns| {
+                let dated = |ts: &[u8]| ts.len() >= 8 && ts[..8].iter().all(u8::is_ascii_digit);
+                if turns.iter().all(|t| dated(t.timestamp.as_bytes())) {
+                    Ok(turns)
+                } else {
+                    Err(io::Error::other("invalid session timestamp"))
+                }
+            });
+            let turns = match turns {
                 Ok(turns) => turns,
                 Err(e) => {
                     super::output::status(&format!(
@@ -116,10 +124,6 @@ impl Options {
                 }
             };
             for turn in turns {
-                let ts = turn.timestamp.as_bytes();
-                if ts.len() < 8 || !ts[..8].iter().all(u8::is_ascii_digit) {
-                    return Err("invalid session timestamp".into());
-                }
                 let date = format!(
                     "{}-{}-{}",
                     &turn.timestamp[..4],
