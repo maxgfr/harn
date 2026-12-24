@@ -574,7 +574,8 @@ impl App {
             output::status(output::PRICE_NOTE)?;
         }
         if self.interactive && !compact {
-            self.undo = before.and_then(undo::finish);
+            let home = harn::config::harn_home().ok();
+            self.undo = before.and_then(|before| undo::finish(before, home.as_deref()));
         }
         Ok(if cancelled && !json {
             ExitCode::from(130)

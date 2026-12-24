@@ -143,9 +143,15 @@ pub(super) fn snapshot(cwd: &Path) -> Option<Snapshot> {
     })
 }
 
-/// Compare the work tree after a turn with its snapshot.
-pub(super) fn finish(before: Snapshot) -> Option<Undo> {
+/// Compare the work tree after a turn with its snapshot. harn's own folder `home` is left
+/// out: it holds the running conversation and may be inside the repository.
+pub(super) fn finish(before: Snapshot, home: Option<&Path>) -> Option<Undo> {
     let after = snapshot(&before.root)?;
+    let home = home.and_then(|home| home.canonicalize().ok());
+    let home = home
+        .as_deref()
+        .and_then(|home| home.strip_prefix(&before.root).ok())
+        .filter(|home| *home != Path::new(""));
     let args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status"];
     let diff = git(
         &before.root,
@@ -159,6 +165,9 @@ pub(super) fn finish(before: Snapshot) -> Option<Undo> {
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
         let path = Path::new(OsStr::from_bytes(path));
         if status == b"A" && path.ancestors().any(|p| before.ignored.contains(p)) {
+            continue;
+        }
+        if home.is_some_and(|home| path.starts_with(home)) {
             continue;
         }
         // A folder that is missing or unreadable now is simply not recorded.
@@ -337,7 +346,7 @@ mod tests {
         write("sub/new", "x");
         write("ignored", "keep");
         git(&root, None, &["add", "sub/new"], b"").unwrap();
-        let mut undo = finish(before).unwrap();
+        let mut undo = finish(before, None).unwrap();
         assert!(!undo.is_empty());
 
         // Changes after the turn belong to the user.
@@ -367,7 +376,7 @@ mod tests {
         let before = snapshot(&root).unwrap();
         std::fs::write(root.join("build/old"), "after the turn\n").unwrap();
         std::fs::write(root.join("build/out"), "generated\n").unwrap();
-        let undo = finish(before).unwrap();
+        let undo = finish(before, None).unwrap();
         (dir, root, undo)
     }
 
@@ -455,7 +464,7 @@ mod tests {
         std::fs::remove_file(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::write(root.join("a/b/new"), "x").unwrap();
-        let mut undo = finish(before).unwrap();
+        let mut undo = finish(before, None).unwrap();
         std::fs::write(root.join("a/mine"), "keep\n").unwrap();
         let report = undo.apply().unwrap();
         assert_eq!(left(&report), ["a"]);
@@ -484,7 +493,7 @@ mod tests {
         let before = snapshot(&root).unwrap();
         write(".gitignore", "# nothing\n");
         write("logs/new", "created\n");
-        let mut undo = finish(before).unwrap();
+        let mut undo = finish(before, None).unwrap();
         let report = undo.apply().unwrap();
         assert!(report.left.is_empty() && undo.is_empty());
         assert_eq!(report.restored, [Path::new(".gitignore")]);
@@ -492,5 +501,25 @@ mod tests {
         assert_eq!(read(root.join(".env")), "secret\n");
         assert_eq!(read(root.join("cache/data")), "slow to build\n");
         assert_eq!(read(root.join("logs/old.log")), "history\n");
+    }
+
+    #[test]
+    fn leaves_the_running_conversation_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join(".harn");
+        git(&root, None, &["init", "-q"], b"").unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(home.join("history.jsonl"), "first\n").unwrap();
+        let before = snapshot(&root).unwrap();
+        std::fs::write(home.join("history.jsonl"), "first\nsecond\n").unwrap();
+        std::fs::write(home.join("sessions/new.jsonl"), "conversation\n").unwrap();
+        std::fs::write(root.join("new"), "x").unwrap();
+        let mut undo = finish(before, Some(&dir.path().join(".harn"))).unwrap();
+        let report = undo.apply().unwrap();
+        assert!(report.left.is_empty() && report.restored.is_empty());
+        assert_eq!(report.removed, [Path::new("new")]);
+        assert_eq!(read(home.join("history.jsonl")), "first\nsecond\n");
+        assert_eq!(read(home.join("sessions/new.jsonl")), "conversation\n");
     }
 }
