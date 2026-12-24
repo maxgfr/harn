@@ -9,6 +9,7 @@ mod models;
 mod output;
 mod repl;
 mod sessions;
+mod shell;
 mod ui;
 mod undo;
 mod usage;

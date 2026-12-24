@@ -101,6 +101,7 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 | Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
 | `/` or `@` and letters | List up to six commands (built-ins, custom commands and skills) or project files under the prompt. Up / Down choose, Tab inserts, Enter runs the command or inserts the file, Esc closes the list. |
 | Tab | Without a list, complete a slash command. Press Tab again to cycle through matches. |
+| `!command` | Run a shell command yourself. |
 | Esc | Close the list, or cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
 | Ctrl-C | Clear the line or cancel a running turn. At an empty prompt, a second Ctrl-C within two seconds exits. |
 | Ctrl-D | Exit on an empty line. |
@@ -144,6 +145,8 @@ A resumed session uses its original working directory, model and mode unless you
 | `/quit` | Exit. |
 
 The file list holds what Git tracks or does not ignore. Outside Git it holds up to 20,000 files, without hidden folders. Letters may be scattered: `@edtty` finds `src/cli/editor/tty.rs`. harn inserts the path only, and the model opens the file if it needs it. The lists appear in styled terminals; with `NO_COLOR` or `HARN_PLAIN` the prompt stays on one row.
+
+`!git status` runs in the shell without a model turn, in the working directory, with the same sandbox and environment as the model's bash tool, and shows its output as it comes. Esc or Ctrl-C stops it. The model reads the command and its output, cut to the first and last 4,000 characters, with your next prompt. Permission rules cover the model's calls, not yours. Submission hooks screen the command and `PostToolUse` hooks screen what the model reads. The command is saved in the prompt history. A command cannot ask for input: its stdin is empty.
 
 Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`. Quote a path with spaces: `@"my shot.png"`.
 
@@ -602,6 +605,7 @@ Weighting each cache read at one tenth of an uncached token, freehand used 27% l
 
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - No native MCP support.
+- `!command` works at the editor only. A piped prompt, or one typed with `--json`, stays an ordinary prompt even when it starts with `!`.
 - Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
 - `/undo` needs a Git repository and reverts only the last turn. It compares snapshots taken before and after the turn, restores the files the turn changed and removes the files it created. Ignored files, commits, the index and effects outside the repository are not reverted. Files that were ignored before the turn stay, even when the turn changed `.gitignore`. So does harn's own folder (`~/.harn` or `HARN_HOME`), which holds the running conversation, when it is inside the repository. A file you also edited after the turn returns to its state before the turn. A path whose folder was moved or replaced since the turn is left alone.
 - Images attach from `@path` in a prompt (png, jpeg, gif or webp, up to 3.75 MiB) on native routes. With `claude-code/...`, Claude Code reads the path itself.

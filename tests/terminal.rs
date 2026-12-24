@@ -274,6 +274,73 @@ fn the_file_list_finds_scattered_letters() {
 }
 
 #[test]
+fn shell_commands_stream_and_reach_the_model_later() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![text("noted")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+    session.keys("!pwd | grep -o 'work$'; printf '\\033[31mred'; exit 3\r");
+    session.until(|s| s.last(9).contains(&"red".into()), "red");
+    let rows = session.screen.last(9);
+    let at = rows.iter().position(|row| row == "red").unwrap();
+    assert_eq!(rows[at - 1], "work");
+    session.until(|s| s.raw.contains("[exit 3 · "), "[exit 3 · ");
+    // Nothing happens for a lone mark.
+    session.keys("!\r");
+    session.keys("go on\r");
+    session.until(|s| s.raw.contains("noted"), "noted");
+    let request = provider.join().unwrap().remove(0);
+    let messages = request["messages"].to_string();
+    assert!(
+        messages.contains("The user ran a command at the prompt:\\n!pwd"),
+        "{messages}"
+    );
+    assert!(
+        messages.contains("work\\n\\u001b[31mred\\n[exit 3 · "),
+        "{messages}"
+    );
+    assert_eq!(
+        messages.matches("The user ran a command").count(),
+        1,
+        "{messages}"
+    );
+}
+
+#[test]
+fn esc_and_ctrl_c_stop_a_shell_command_and_its_children() {
+    let dir = project();
+    let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[]);
+    for (index, key) in ["\x1b", "\x03"].into_iter().enumerate() {
+        session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+        let marker = dir.path().join(format!("work/pid{index}"));
+        session.keys(&format!("!sleep 600 & echo $! > pid{index}; wait\r"));
+        let end = Instant::now() + Duration::from_secs(20);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .trim()
+                .parse()
+            {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            assert!(Instant::now() < end, "the command did not start");
+            thread::sleep(Duration::from_millis(20));
+        };
+        session.keys(key);
+        let found = index + 1;
+        session.until(
+            |s| s.raw.matches("[harn] command cancelled").count() == found,
+            "cancelled",
+        );
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            assert!(Instant::now() < end, "the child still runs");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+}
+
+#[test]
 fn several_lines_are_drawn_edited_and_resized() {
     let dir = project();
     let (url, provider) = mock::server(vec![text("noted")]);

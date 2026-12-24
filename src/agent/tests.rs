@@ -774,3 +774,71 @@ fn no_rules_or_hooks_never_request_approval() {
         "ok"
     );
 }
+
+/// Run `command` as the user and return the output it streamed.
+fn shell(agent: &mut Agent, command: &str) -> Result<(ToolOutput, String), ProviderError> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bytes = seen.clone();
+    let echo =
+        std::sync::Mutex::new(
+            Box::new(move |b: &[u8]| bytes.lock().unwrap().extend_from_slice(b))
+                as Box<dyn FnMut(&[u8]) + Send>,
+        );
+    let output = agent.shell(command, echo, &mut |_| {})?;
+    let text = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+    Ok((output, text))
+}
+
+fn user_agent(dir: &tempfile::TempDir) -> Agent {
+    let mut agent = agent(dir, vec![assistant(StopReason::Stop, vec![])]);
+    agent.tool_ctx.spool_dir = dir.path().join("spool");
+    agent
+}
+
+#[test]
+fn a_user_command_streams_and_leaves_a_bounded_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = user_agent(&dir);
+    let (output, seen) = shell(&mut agent, "echo out; echo err >&2; exit 4").unwrap();
+    assert!(output.is_error);
+    assert_eq!(seen, "out\nerr\n");
+    let (_, seen) = shell(
+        &mut agent,
+        "echo start; head -c 60000 /dev/zero | tr '\\0' x; echo end",
+    )
+    .unwrap();
+    assert_eq!(seen.len(), 60_010);
+    agent.prompt("go on", &mut |_| {}).unwrap();
+    // No model turn ran for the commands; their notes come before the prompt.
+    assert_eq!(agent.messages.len(), 4);
+    let note = |i: usize| agent.messages[i].content[0].note().unwrap();
+    let first =
+        "[harn] The user ran a command at the prompt:\n!echo out; echo err >&2; exit 4\nout\nerr\n";
+    assert!(note(0).starts_with(first), "{}", note(0));
+    assert!(note(0).contains("\n[exit 4 · "));
+    assert!(note(1).len() < 8_300 && note(1).contains("…[truncated]…\n"));
+    assert!(note(1).contains("\nstart\nxxx") && note(1).contains("xxxend\n"));
+}
+
+#[test]
+fn hooks_screen_user_commands_and_their_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = user_agent(&dir);
+    let block = json!({"decision":"block","reason":"withheld"}).to_string();
+    agent.hooks = Hooks::from_config(dir.path(), &serde_json::from_value(json!({
+        "UserPromptSubmit":[{"hooks":[{"type":"command","command":"cat > asked; ! grep -q forbidden asked || echo '{\"decision\":\"block\",\"reason\":\"not here\"}'"}]}],
+        "PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":format!("echo '{block}'")}]}]
+    })).unwrap()).unwrap();
+    assert!(shell(&mut agent, "touch forbidden").is_err());
+    assert!(!dir.path().join("forbidden").exists());
+    assert!(agent.messages.is_empty());
+    // The user sees the output; the model gets what the hook allows and nothing is spooled.
+    let (_, seen) = shell(&mut agent, "echo private_fixture").unwrap();
+    assert_eq!(seen, "private_fixture\n");
+    let asked: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("asked")).unwrap()).unwrap();
+    assert_eq!(asked["prompt"], "!echo private_fixture");
+    let note = agent.messages[0].content[0].note().unwrap();
+    assert!(note.contains("withheld"), "{note}");
+    assert!(!dir.path().join("spool").exists());
+}

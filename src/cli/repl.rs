@@ -29,6 +29,7 @@ Model
 Project
   /notes [rm]            Show (or delete) the notes the model keeps for this project
   /undo                  Restore files changed by the last turn (git repositories)
+  !COMMAND               Run a shell command yourself; the model reads it with the next prompt
   /skills                List skills, scopes and paths (invoke with /name [args])
   /tools                 Show selected tools
 Display
@@ -555,7 +556,16 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
         if text.trim().is_empty() {
             continue;
         }
-        if text.starts_with('/') {
+        // A command for the shell, only in the editor: piped prompts stay prompts.
+        let shell = text.strip_prefix('!').filter(|_| !app.opts.json);
+        if let (Some(shell), Some(tty)) = (shell, &mut tty) {
+            if !shell.trim().is_empty()
+                && let Err(e) = tty.watch(None, || app.shell(shell.trim()))
+            {
+                eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));
+                failed = true;
+            }
+        } else if text.starts_with('/') {
             match command(app, &text, &mut failed, tty.as_mut()) {
                 Ok(false) => break,
                 Ok(true) => {}

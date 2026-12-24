@@ -276,6 +276,19 @@ fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<
     Ok((LockedFile(file), limit))
 }
 
+/// Shows output as it is read.
+struct Echoed<'a, R>(R, Option<&'a super::Echo>);
+
+impl<R: Read> Read for Echoed<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if let Some(echo) = self.1 {
+            echo.lock().unwrap_or_else(|e| e.into_inner())(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
 fn capture(
     reader: &mut impl Read,
     file: &mut (impl Write + ?Sized),
@@ -321,12 +334,13 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         Some(file) => &mut file.0,
         None => &mut private,
     };
-    let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     nix::fcntl::fcntl(
         &reader,
         nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
     )
     .map_err(|e| e.to_string())?;
+    let mut reader = Echoed(reader, ctx.echo.as_ref());
     let stderr = writer.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = match &ctx.sandbox {
         Some(policy) => policy.command("bash").map_err(|e| e.to_string())?,

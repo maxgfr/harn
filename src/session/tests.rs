@@ -280,6 +280,20 @@ fn titles_list_and_remove_with_context_sidecar() {
 }
 
 #[test]
+fn listings_name_a_conversation_after_its_first_prompt_not_a_note() {
+    let root = tempfile::tempdir().unwrap();
+    let model = "test/m".parse().unwrap();
+    let session = Session::create_at(root.path(), root.path(), &model).unwrap();
+    for text in ["[harn] The user ran a command", "first prompt"] {
+        session
+            .append_message(&Message::text(Role::User, text))
+            .unwrap();
+    }
+    let listed = Session::list_at(root.path(), root.path()).unwrap();
+    assert_eq!(listed[0].first_user_line, "first prompt");
+}
+
+#[test]
 fn a_session_in_use_cannot_be_removed() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();

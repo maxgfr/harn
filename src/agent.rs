@@ -5,6 +5,7 @@ pub type ApprovalCallback = Box<dyn FnMut(&ApprovalRequest) -> bool>;
 mod compaction;
 mod freehand;
 mod meter;
+mod shell;
 pub use meter::{Meter, UNKNOWN_COST};
 mod hooks;
 use crate::hooks::{Event as HookEvent, Hooks};

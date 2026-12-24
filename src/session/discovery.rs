@@ -184,7 +184,7 @@ impl Session {
                 {
                     Entry::Message { message, .. } if message.role == Role::User => {
                         first_user_line = message.content.iter().find_map(|b| match b {
-                            Block::Text { text } => {
+                            Block::Text { text } if b.note().is_none() => {
                                 Some(text.lines().next().unwrap_or("").chars().take(60).collect())
                             }
                             _ => None,

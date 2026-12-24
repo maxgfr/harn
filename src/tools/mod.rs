@@ -60,6 +60,8 @@ impl ToolOutput {
     }
 }
 
+pub type Echo = std::sync::Mutex<Box<dyn FnMut(&[u8]) + Send>>;
+
 pub struct ToolCtx {
     pub cwd: PathBuf,
     pub cancel: Arc<AtomicBool>,
@@ -70,6 +72,8 @@ pub struct ToolCtx {
     pub credential_vars: Vec<String>,
     /// Variables added to every bash command after the environment filter.
     pub extra_env: Vec<(String, String)>,
+    /// Receives the output of a bash command while it runs.
+    pub echo: Option<Echo>,
     pub(crate) permission_target: Option<PathBuf>,
     pub(crate) screen_output: bool,
     counter: AtomicU64,
@@ -89,6 +93,7 @@ impl ToolCtx {
             sandbox: None,
             credential_vars: vec![],
             extra_env: vec![],
+            echo: None,
             screen_output: false,
             permission_target: None,
             counter: AtomicU64::new(0),

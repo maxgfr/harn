@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 impl Agent {
-    fn hook(
+    pub(super) fn hook(
         &self,
         event: HookEvent,
         fields: Value,
