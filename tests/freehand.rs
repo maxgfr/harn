@@ -1069,3 +1069,45 @@ fn clear_starts_a_new_conversation_off_a_terminal() {
         .unwrap();
     assert!(good.status.success());
 }
+
+#[test]
+fn bash_drops_the_oldest_outputs_when_the_spools_are_full() {
+    let call = vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf still-%s runs\",\"description\":\"Print\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!("[DONE]"),
+    ];
+    let end = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let (url, server) = mock::server(vec![call, end]);
+    let home = tempfile::tempdir().unwrap();
+    let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let spools = home.path().join("tmp/earlier");
+    fs::create_dir_all(&spools).unwrap();
+    fs::write(spools.join("notes.txt"), "mine").unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    for n in 1..=11u32 {
+        let file = fs::File::create(spools.join(format!("{n}.txt"))).unwrap();
+        file.set_len(50 << 20).unwrap();
+        file.set_modified(std::time::SystemTime::now() - hour * (12 - n))
+            .unwrap();
+    }
+    let out = cli(home.path())
+        .arg("run it")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let requests = server.join().unwrap();
+    assert!(
+        requests[1].to_string().contains("still-runs"),
+        "{}",
+        requests[1]["messages"]
+    );
+    let left = |n: u32| spools.join(format!("{n}.txt")).exists();
+    assert!(!left(1) && !left(2) && left(3) && left(11));
+    assert!(spools.join("notes.txt").exists());
+}

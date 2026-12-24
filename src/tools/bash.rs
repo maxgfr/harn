@@ -67,6 +67,15 @@ fn keep_var(name: &str) -> bool {
         )
 }
 
+/// Whether the name is one that harn gives to the output of a call.
+fn is_spool(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "txt")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+}
+
 /// Remove expired bash output, without following symlinks or touching other files.
 pub fn cleanup_spools(root: &Path) {
     if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -82,12 +91,7 @@ pub fn cleanup_spools(root: &Path) {
             continue;
         };
         for file in files.flatten() {
-            if file.path().extension().is_some_and(|ext| ext == "txt")
-                && file
-                    .path()
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.parse::<u64>().is_ok())
+            if is_spool(&file.path())
                 && file.file_type().is_ok_and(|t| t.is_file())
                 && file
                     .metadata()
@@ -203,6 +207,7 @@ const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
 
 // Reserve space under a directory lock. An active writer counts as a full call
 // until it closes its locked file, including when a process exits unexpectedly.
+// When the outputs of all sessions leave no room for a full call, the oldest go.
 fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<(LockedFile, u64)> {
     let dir = path
         .parent()
@@ -232,6 +237,7 @@ fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<
         vec![dir.to_owned()]
     };
     let mut used = 0u64;
+    let mut finished = Vec::new();
     for dir in dirs {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -249,10 +255,25 @@ fn reserve(path: &Path, sandbox: Option<&crate::sandbox::Policy>) -> io::Result<
                 Err(e) => return Err(e),
             };
             used = used.saturating_add(if file.try_lock_shared().is_ok() {
-                file.metadata()?.len()
+                let meta = file.metadata()?;
+                if shared && is_spool(&entry.path()) {
+                    finished.push((meta.modified()?, entry.path(), meta.len()));
+                }
+                meta.len()
             } else {
                 CALL_LIMIT
             });
+        }
+    }
+    if used > TOTAL_LIMIT - CALL_LIMIT {
+        finished.sort();
+        for (_, path, len) in finished {
+            if used <= TOTAL_LIMIT - CALL_LIMIT {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                used -= len;
+            }
         }
     }
     let limit = TOTAL_LIMIT.saturating_sub(used).min(CALL_LIMIT);
