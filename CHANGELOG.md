@@ -1,3 +1,22 @@
+## [2.6.1](https://github.com/maxgfr/harn/compare/v2.6.0...v2.6.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **agent:** do not panic on the cost of a prompt after another session ([dac2a70](https://github.com/maxgfr/harn/commit/dac2a707faf7a56d3ccb52db74767b8ae658fd09))
+* **agent:** keep an image nobody has seen when compacting by itself ([e9bb391](https://github.com/maxgfr/harn/commit/e9bb391700d74233c3f027eb475bbb9330c37dab))
+* **bash:** make room when the outputs of a week fill the quota ([27f4c1c](https://github.com/maxgfr/harn/commit/27f4c1cf5444fcbabb31af0769dfea38b43b577d))
+* **commands:** accept an apostrophe in a custom command's arguments ([3c6dc19](https://github.com/maxgfr/harn/commit/3c6dc199e06d99c1cd79c16386dc62ca2cdf63c7))
+* **compact:** fit the summary request in the window in any script ([fec0813](https://github.com/maxgfr/harn/commit/fec0813515fd0242996cb0f3580f2abbd5971338))
+* **compact:** summarize a conversation that no longer fits the window ([874c033](https://github.com/maxgfr/harn/commit/874c0331b15d13ca91502d399ef4ffd54bb934a5))
+* **freehand:** do not take harn's own context file for an edit ([94527f7](https://github.com/maxgfr/harn/commit/94527f74834730df4f2759ea590ae0a640677c97))
+* **freehand:** send the arguments of a call as they were edited ([3e64ac2](https://github.com/maxgfr/harn/commit/3e64ac243169ccd015b3f88782304accef86513d))
+* **history:** start with a line that is not a prompt entry ([d1cf4df](https://github.com/maxgfr/harn/commit/d1cf4dfd371e92803c28d49f6820315832e3c731))
+* **provider:** recognize a context overflow in the words of more servers ([953cc70](https://github.com/maxgfr/harn/commit/953cc700493b342ce0c3c8d818729ae5cbf6776a))
+* **provider:** send valid arguments for a call that was interrupted ([bde4e84](https://github.com/maxgfr/harn/commit/bde4e84370a4ccc0c758f40cfa5ffe502caf0960))
+* **terminal:** count wide characters as two columns ([45deffa](https://github.com/maxgfr/harn/commit/45deffa056d9d4f99180962fca6b7d98243594c0))
+* **terminal:** show a link that follows an accented character ([e655a46](https://github.com/maxgfr/harn/commit/e655a46307868cbe86a9d1b07f59b299f81a7b21))
+
 # [2.6.0](https://github.com/maxgfr/harn/compare/v2.5.3...v2.6.0) (2026-12-24)
 
 
