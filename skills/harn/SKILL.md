@@ -1,11 +1,13 @@
 ---
 name: harn
-description: Delegate a self-contained coding task, review or second opinion to harn, a lightweight coding agent that can run another model (ChatGPT plan, Claude plan, API keys or a local Ollama model). Use when the user asks to hand work to harn, to try another model, or to run cheap parallel agents on independent tasks.
+description: Hand a task to harn, a separate coding agent that can run another model (ChatGPT plan, Claude plan, API key or local Ollama model). Use for a second opinion from another model, a self-contained subtask on a cheaper or local model, work to keep out of your own context, or when the user names harn. Not for a small edit you can make yourself, nor a task that needs this conversation or the user's answers.
 ---
 
 # harn
 
 harn runs a coding agent in the current directory and prints its final answer. Check the setup once with `harn doctor`; `harn config` shows the default model.
+
+With the MCP tool `harn`, put the task in `prompt` and pass `session_id` back to continue. Without it, use the command.
 
 ## Run a task
 
@@ -21,9 +23,9 @@ harn -q --no-session "Fix the failing test in tests/parser.rs and run cargo test
 
 ## Guidelines
 
-- Give harn a complete, self-contained brief: goal, files, constraints, and how to verify (the test command).
-- harn edits files in place. Review `git diff` after it finishes, and run the tests yourself before reporting success.
+- Give harn a complete brief: goal, files, constraints, and the command that verifies it.
+- harn edits files in place. Review `git diff` and run the tests yourself before reporting success.
 - Exit status 0 means the run finished; read the answer to know whether the task succeeded.
-- For independent tasks, run several `harn` commands in parallel in separate directories or worktrees.
-- harn may split a task itself: its model can start helper runs through `$HARN`, two levels deep at most. `--max-cost` covers them too, so set it for a large task.
-- In freehand mode harn keeps notes for each project and loads them in later runs. `harn notes` shows them and `harn notes rm` deletes them.
+- Run independent tasks in parallel in separate directories or worktrees.
+- harn may start helper runs itself. `--max-cost` covers them too, so set it for a large task.
+- harn keeps notes for each project and loads them in later runs: `harn notes`, `harn notes rm`.
