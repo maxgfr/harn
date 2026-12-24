@@ -238,6 +238,14 @@ fn text(text: &str) -> Vec<Value> {
     )
 }
 
+fn bash(command: &str) -> Vec<Value> {
+    message(
+        json!({"type":"tool_use","id":"call","name":"bash","input":{}}),
+        json!({"type":"input_json_delta","partial_json":json!({"command":command}).to_string()}),
+        "tool_use",
+    )
+}
+
 const MODE: &str = "⏵⏵ auto: the model decides (shift+tab to switch)";
 
 #[test]
@@ -338,6 +346,33 @@ fn esc_and_ctrl_c_stop_a_shell_command_and_its_children() {
         }
     }
     session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+}
+
+#[test]
+fn the_end_of_a_turn_counts_changes_and_diff_shows_them() {
+    let dir = project();
+    let command = "printf 'a\\nB\\nc\\nd\\n' > src/cli/editor/tty.rs; echo new > extra.txt";
+    let (url, provider) = mock::server(vec![bash(command), text("done"), text("hello")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+    session.keys("change it\r");
+    session.until(
+        |s| s.raw.contains(" · 2 files +3 −1\x1b[0m"),
+        "2 files +3 −1",
+    );
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    session.keys("/diff\r");
+    session.until(|s| s.raw.contains("+B\x1b[0m"), "the diff");
+    let rows = session.screen.last(40);
+    for row in ["-b", "+B", "+d", "+new"] {
+        assert!(rows.contains(&row.into()), "{rows:?}");
+    }
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    // A turn without changes says nothing about files.
+    session.keys("hi\r");
+    session.shows(&["in 300 · out 6 · cache 0%", MODE]);
+    assert_eq!(session.screen.raw.matches(" files +").count(), 1);
+    provider.join().unwrap();
 }
 
 #[test]

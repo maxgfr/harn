@@ -570,13 +570,19 @@ impl App {
         }
         agent.meter.prices.poll(false);
         agent.meter.collect_helpers();
-        output.finish(agent, result.is_err() || cancelled)?;
-        if agent.meter.prices.take_failure() {
-            output::status(output::PRICE_NOTE)?;
-        }
-        if self.interactive && !compact {
+        let undo = before.and_then(|before| {
             let home = harn::config::harn_home().ok();
-            self.undo = before.and_then(|before| undo::finish(before, home.as_deref()));
+            undo::finish(before, home.as_deref())
+        });
+        let changes = undo.as_ref().and_then(undo::Undo::summary);
+        let finished = output.finish(agent, result.is_err() || cancelled, changes);
+        let stale_prices = agent.meter.prices.take_failure();
+        if self.interactive && !compact {
+            self.undo = undo;
+        }
+        finished?;
+        if stale_prices {
+            output::status(output::PRICE_NOTE)?;
         }
         Ok(if cancelled && !json {
             ExitCode::from(130)

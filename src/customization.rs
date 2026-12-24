@@ -33,6 +33,7 @@ pub const BUILTINS: &[&str] = &[
     "/history",
     "/compact",
     "/undo",
+    "/diff",
     "/tools",
     "/help",
     "/quit",

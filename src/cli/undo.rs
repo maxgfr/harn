@@ -1,4 +1,4 @@
-//! `/undo`: revert the files a turn changed in a git repository.
+//! `/undo` and `/diff`: revert or show the files a turn changed in a git repository.
 use nix::{
     fcntl::{AtFlags, OFlag, openat},
     sys::stat::{Mode, fstatat},
@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{File, Metadata},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -33,7 +33,14 @@ pub(super) struct Undo {
     folders: HashMap<PathBuf, FolderId>,
     restore: Vec<PathBuf>,
     created: Vec<PathBuf>,
+    /// The work tree when the turn ended.
+    after: String,
+    lines: (u64, u64),
 }
+
+/// Most changed files `/diff` shows, and most bytes it reads.
+const DIFF_FILES: usize = 200;
+const DIFF_BYTES: u64 = 1024 * 1024;
 
 /// What one `/undo` did. Paths in `left` stay in the undo for another try.
 #[derive(Default)]
@@ -182,17 +189,93 @@ pub(super) fn finish(before: Snapshot, home: Option<&Path>) -> Option<Undo> {
         }
         .push(path.to_owned());
     }
-    Some(Undo {
+    let mut undo = Undo {
         before,
         folders,
         restore,
         created,
-    })
+        after: after.tree,
+        lines: (0, 0),
+    };
+    if !undo.is_empty() {
+        undo.lines = undo.count_lines().unwrap_or_default();
+    }
+    Some(undo)
 }
 
 impl Undo {
     pub(super) fn is_empty(&self) -> bool {
         self.restore.is_empty() && self.created.is_empty()
+    }
+
+    /// Lines added and removed in the changed files; binary files count none.
+    fn count_lines(&self) -> Option<(u64, u64)> {
+        let args = ["diff-tree", "-r", "-z", "--no-renames", "--numstat"];
+        let trees = [self.before.tree.as_str(), &self.after];
+        let out = git(&self.before.root, None, &[&args[..], &trees].concat(), b"")?;
+        let changed: HashSet<&Path> = self.paths().collect();
+        let mut total = (0, 0);
+        for line in fields(&out) {
+            let mut parts = line.splitn(3, |b| *b == b'\t');
+            let mut count = || {
+                let text = std::str::from_utf8(parts.next()?).ok()?;
+                Some(text.parse::<u64>().unwrap_or(0))
+            };
+            let (added, removed) = (count()?, count()?);
+            if changed.contains(Path::new(OsStr::from_bytes(parts.next()?))) {
+                total = (total.0 + added, total.1 + removed);
+            }
+        }
+        Some(total)
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.restore
+            .iter()
+            .chain(&self.created)
+            .map(PathBuf::as_path)
+    }
+
+    /// Such as `2 files +14 −3`, or `None` without changes.
+    pub(super) fn summary(&self) -> Option<String> {
+        let files = self.restore.len() + self.created.len();
+        let (added, removed) = self.lines;
+        let word = if files == 1 { "file" } else { "files" };
+        (files > 0).then(|| format!("{files} {word} +{added} −{removed}"))
+    }
+
+    /// The start of the turn's diff, and whether there is more.
+    pub(super) fn diff(&self) -> io::Result<(String, bool)> {
+        let mut paths: Vec<&Path> = self.paths().collect();
+        paths.sort();
+        let mut child = Command::new("git")
+            .args(["--literal-pathspecs", "-c", "core.quotePath=false"])
+            .args(["diff-tree", "-r", "-p", "--no-renames"])
+            .args(["--no-ext-diff", "--no-textconv", "--no-color"])
+            .args([&self.before.tree, &self.after])
+            .arg("--")
+            .args(paths.iter().take(DIFF_FILES))
+            .current_dir(&self.before.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut bytes = Vec::new();
+        let mut out = child.stdout.take().unwrap().take(DIFF_BYTES + 1);
+        let read = out.read_to_end(&mut bytes);
+        let more = bytes.len() as u64 > DIFF_BYTES;
+        if more {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        read?;
+        if !more && !status.success() {
+            return Err(io::Error::other("git diff-tree failed"));
+        }
+        Ok((
+            String::from_utf8_lossy(&bytes).into_owned(),
+            more || paths.len() > DIFF_FILES,
+        ))
     }
 
     fn parent(&self, path: &Path) -> io::Result<File> {
@@ -378,6 +461,34 @@ mod tests {
         std::fs::write(root.join("build/out"), "generated\n").unwrap();
         let undo = finish(before, None).unwrap();
         (dir, root, undo)
+    }
+
+    #[test]
+    fn counts_and_shows_what_the_turn_changed() {
+        let (_dir, root, undo) = turn();
+        assert_eq!(undo.summary().unwrap(), "2 files +2 −1");
+        // The diff is about the turn, not about what came later.
+        std::fs::write(root.join("build/old"), "later\n").unwrap();
+        let (text, more) = undo.diff().unwrap();
+        assert!(!more);
+        assert!(text.contains("-before\n+after the turn\n"), "{text}");
+        assert!(text.contains("+++ b/build/out\n@@ -0,0 +1 @@\n+generated\n"));
+
+        // Names are taken literally; binary files count no lines; a large diff stops.
+        let before = snapshot(&root).unwrap();
+        std::fs::write(root.join("*"), "star\n").unwrap();
+        std::fs::write(root.join("blob"), [0, 1, 2, 10, 0]).unwrap();
+        let undo = finish(before, None).unwrap();
+        assert_eq!(undo.summary().unwrap(), "2 files +1 −0");
+        assert_eq!(undo.diff().unwrap().0.matches("diff --git").count(), 2);
+        let before = snapshot(&root).unwrap();
+        std::fs::write(root.join("large"), "line\n".repeat(400_000)).unwrap();
+        let undo = finish(before, None).unwrap();
+        let (text, more) = undo.diff().unwrap();
+        assert!(more && text.len() as u64 <= DIFF_BYTES + 3);
+        assert_eq!(undo.summary().unwrap(), "1 file +400000 −0");
+        let before = snapshot(&root).unwrap();
+        assert_eq!(finish(before, None).unwrap().summary(), None);
     }
 
     fn read(path: PathBuf) -> String {

@@ -84,7 +84,7 @@
       <div><dt>bash</dt><dd>Run a shell command and capture its output. The only tool in freehand mode.</dd></div>
     </dl>
     <p class="prose">In freehand mode the model also keeps short project notes that the next session loads, and can hand a self-contained subtask to a helper with <code>"$HARN" -q</code>: a fresh context, the same model, its cost counted in yours. While it works, type a line and press Enter to steer it. The terminal stays clear: tool calls run behind a spinner that names each action, failures print one red line, <code>/verbose</code> shows every call and <code>/clear</code> starts over on a clean screen.</p>
-    <p class="prose">Type <code>/</code> to list commands or <code>@</code> to find a project file. Alt+Enter adds a line. <code>!git status</code> runs a command yourself, and the model reads the output with your next prompt.</p>
+    <p class="prose">Type <code>/</code> to list commands or <code>@</code> to find a project file. Alt+Enter adds a line. <code>!git status</code> runs a command yourself, and the model reads the output with your next prompt. In a Git repository each turn ends with the files and lines it changed; <code>/diff</code> shows them and <code>/undo</code> reverts them.</p>
     <p class="prose">Native read-only batches can run in parallel and return in call order. Tool hooks or permission rules make calls sequential. Stable request prefixes and conversation cache keys let compatible providers reuse prompt tokens across turns.</p>
     <a href="https://github.com/maxgfr/harn#how-it-works">Read about the loop and JSON events</a>
   </section>

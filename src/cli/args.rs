@@ -111,7 +111,7 @@ With no prompt on a terminal, enter the REPL (/help for commands and editing key
 Up/Down recall prompts, Ctrl-R searches, /history lists recent prompts.
 /rename TITLE names the conversation, /resume opens the picker, /export [PATH] writes Markdown.
 A list completes /commands and @files while you type. !COMMAND runs a shell command yourself.
-/undo restores files changed by the last turn (git repositories).
+/diff shows and /undo restores files changed by the last turn (git repositories).
 @path.png (or .jpg, .gif, .webp) in a prompt attaches the image on native routes; quote a path
 with spaces: @\"my shot.png\".
 Piped stdin is combined with prompt arguments and never runs a / command (see --repl). Esc or Ctrl-C cancels a turn.

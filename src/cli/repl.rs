@@ -29,6 +29,7 @@ Model
 Project
   /notes [rm]            Show (or delete) the notes the model keeps for this project
   /undo                  Restore files changed by the last turn (git repositories)
+  /diff                  Show what the last turn changed (git repositories)
   !COMMAND               Run a shell command yourself; the model reads it with the next prompt
   /skills                List skills, scopes and paths (invoke with /name [args])
   /tools                 Show selected tools
@@ -284,6 +285,15 @@ pub(super) fn command(
                 )
                 .into());
             }
+        }
+        "/diff" => {
+            let undo = app
+                .undo
+                .as_ref()
+                .filter(|undo| !undo.is_empty())
+                .ok_or("no file changes from the last turn (needs a git repository)")?;
+            let (text, cut) = undo.diff()?;
+            eprint!("{}", super::ui::diff(&text, cut, super::ui::rich()));
         }
         "/compact" => {
             *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;

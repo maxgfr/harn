@@ -60,6 +60,51 @@ pub(super) fn failure(name: &str, label: &str, output: &str, width: usize) -> St
     format!("{RED}{shown}{RESET}")
 }
 
+/// Most lines `/diff` prints, and most characters of each.
+const DIFF_LINES: usize = 400;
+const DIFF_COLUMNS: usize = 400;
+
+/// A git diff for the terminal; `more` says that it was already cut.
+pub(super) fn diff(text: &str, more: bool, colour: bool) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines();
+    // The marks of a file header look like changed lines.
+    let mut header = false;
+    for line in lines.by_ref().take(DIFF_LINES) {
+        if line.starts_with("diff --git ") {
+            header = true;
+        } else if line.starts_with("@@") {
+            header = false;
+        }
+        let style = match line.as_bytes().first() {
+            _ if header => BOLD,
+            Some(b'+') => GREEN,
+            Some(b'-') => RED,
+            Some(b'@') => DIM,
+            _ => "",
+        };
+        let mut shown: String = line.chars().take(DIFF_COLUMNS).collect();
+        shown = harn::terminal::Filter::default().push(&shown);
+        if line.chars().nth(DIFF_COLUMNS).is_some() {
+            shown.push('…');
+        }
+        if colour && !style.is_empty() {
+            shown = format!("{style}{shown}{RESET}");
+        }
+        out.push_str(&shown);
+        out.push('\n');
+    }
+    let left = lines.count();
+    if left > 0 || more {
+        let rest = match more {
+            true => "the diff goes on".into(),
+            false => format!("{left} more lines"),
+        };
+        out.push_str(&format!("… {rest}\n"));
+    }
+    out
+}
+
 #[derive(Default)]
 struct SpinState {
     active: bool,
@@ -196,6 +241,22 @@ mod tests {
             "  \x1b[2m⎿ a (+2 lines)\x1b[0m"
         );
         assert_eq!(preview("", true, 80), "  \x1b[31m⎿ (no output)\x1b[0m");
+    }
+
+    #[test]
+    fn diffs_are_coloured_escaped_and_bounded() {
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\x1b[2J\n+new\n same\n";
+        assert_eq!(
+            diff(text, false, true),
+            "\x1b[1mdiff --git a/x b/x\x1b[0m\n\x1b[1m--- a/x\x1b[0m\n\x1b[1m+++ b/x\x1b[0m\n\
+             \x1b[2m@@ -1 +1 @@\x1b[0m\n\x1b[31m-old\x1b[0m\n\x1b[32m+new\x1b[0m\n same\n"
+        );
+        assert_eq!(diff("+a\x1b]0;t\x07b\n", false, false), "+ab\n");
+        let long = format!("+{}\n", "y".repeat(500)).repeat(410);
+        let shown = diff(&long, false, false);
+        assert_eq!(shown.lines().count(), 401);
+        assert!(shown.lines().all(|line| line.chars().count() <= 401));
+        assert!(shown.ends_with("… 10 more lines\n"));
     }
 
     #[test]

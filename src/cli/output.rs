@@ -298,11 +298,16 @@ impl TurnOutput {
         }
     }
 
-    pub fn finish(mut self, agent: &Agent, error: bool) -> Result<()> {
+    /// `changes` counts the files and lines the turn changed.
+    pub fn finish(mut self, agent: &Agent, error: bool, changes: Option<String>) -> Result<()> {
         let styled = self.spinner.take().is_some();
         self.end_text();
         if let Some(e) = self.write_error {
             return Err(e);
+        }
+        let changes = changes.filter(|_| styled && self.calls > 0);
+        if let Some(changes) = changes.as_ref().filter(|_| self.verbose) {
+            eprintln!("\x1b[2m· {changes}\x1b[0m");
         }
         if styled && !self.verbose && self.calls > 0 {
             let what = match (self.bash_only, self.calls) {
@@ -317,7 +322,8 @@ impl TurnOutput {
             } else {
                 format!("{secs}s")
             };
-            eprintln!("\x1b[2m· {} {what} · {time}\x1b[0m", self.calls);
+            let changes = changes.map(|c| format!(" · {c}")).unwrap_or_default();
+            eprintln!("\x1b[2m· {} {what} · {time}{changes}\x1b[0m", self.calls);
         }
         let text = self.done_text;
         if self.json {
