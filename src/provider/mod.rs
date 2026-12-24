@@ -129,7 +129,7 @@ pub struct ProviderError {
 }
 
 pub(crate) fn context_overflow(reason: &str) -> bool {
-    regex_lite::Regex::new(r"context[_ ](?:length|window)[_ ]exceeded|maximum context length|(?:context|prompt|input) (?:is )?too long|exceed(?:s|ed)? (?:the |your )?(?:model.s )?context window").unwrap().is_match(reason)
+    regex_lite::Regex::new(r"context[_ ](?:length|window)[_ ]exceeded|maximum context length|(?:context|prompt|input) (?:is )?too long|exceed(?:s|ed)? (?:the |your )?(?:model.s |available )?context (?:window|limit|size)|input token count.{0,40}exceeds the maximum|maximum prompt length").unwrap().is_match(reason)
 }
 
 impl ProviderError {

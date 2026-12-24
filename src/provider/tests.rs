@@ -82,3 +82,26 @@ fn retry_code_and_excessive_server_delay() {
     assert_eq!(attempts, 1);
     assert!(err.to_string().contains("86400"));
 }
+
+#[test]
+fn context_overflow_is_recognized_in_the_words_of_each_server() {
+    let refused = |message: &str| {
+        ProviderError::stream_error(&serde_json::json!({"message":message})).body
+            == Some("context_length_exceeded".into())
+    };
+    for message in [
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again",
+        "request (53463 tokens) exceeds the available context size (40960 tokens), try increasing it",
+        "The input token count (1189139) exceeds the maximum number of tokens allowed (1048575).",
+        "This model's maximum prompt length is 131072 but the request contains 537812 tokens.",
+    ] {
+        assert!(refused(message), "{message}");
+    }
+    for message in [
+        "max_tokens: 100000 > 8192, which is the maximum allowed number of output tokens",
+        "Rate limit reached: limit 200000 input tokens per minute",
+    ] {
+        assert!(!refused(message), "{message}");
+    }
+}
