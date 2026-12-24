@@ -1,3 +1,20 @@
+# [2.6.0](https://github.com/maxgfr/harn/compare/v2.5.3...v2.6.0) (2026-12-24)
+
+
+### Bug Fixes
+
+* **claude-code:** hand notes to a resumed conversation ([b17815b](https://github.com/maxgfr/harn/commit/b17815b2bb74d86d1346d7e335a383db5a0810df))
+
+
+### Features
+
+* **mcp:** serve harn as a tool to other agents ([8eb135f](https://github.com/maxgfr/harn/commit/8eb135fd1688cc785f44eae7633a666f223847d9))
+* **repl:** complete project files after @ ([070dc17](https://github.com/maxgfr/harn/commit/070dc1729327a54e9ca7ebef36ee6795fa93a5af))
+* **repl:** edit prompts of several lines in place ([c02882a](https://github.com/maxgfr/harn/commit/c02882a3fab531467256d6b64bae54f21db1b8ed))
+* **repl:** list slash commands while typing ([5095947](https://github.com/maxgfr/harn/commit/5095947753fb031ccf9463e7ff926f88dc41ed5f))
+* **repl:** run shell commands with ! ([aaed134](https://github.com/maxgfr/harn/commit/aaed1344e5501168ad9e87da1b64e52c1bf6c42b))
+* **repl:** show what a turn changed ([2407aac](https://github.com/maxgfr/harn/commit/2407aac3ddabba51f656e9500c005c774eae9994))
+
 ## [2.5.3](https://github.com/maxgfr/harn/compare/v2.5.2...v2.5.3) (2026-12-24)
 
 
