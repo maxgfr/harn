@@ -1,3 +1,13 @@
+## [2.5.3](https://github.com/maxgfr/harn/compare/v2.5.2...v2.5.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **budget:** stop before the next request when helpers used up the budget ([09b0aa4](https://github.com/maxgfr/harn/commit/09b0aa48901c48361f696a40497aabdba93e8199))
+* **undo:** keep files that were ignored before the turn ([67dcead](https://github.com/maxgfr/harn/commit/67dceaddd253ba5430ef94d3d633123644d4b256))
+* **undo:** leave the running conversation alone ([7722648](https://github.com/maxgfr/harn/commit/77226487111ce0a007097c8fbcee1f73b12124cc))
+* **usage:** keep the report when one session has a damaged timestamp ([4258382](https://github.com/maxgfr/harn/commit/4258382910d5d6b3a170f957b4b7001eb2403128))
+
 ## [2.5.2](https://github.com/maxgfr/harn/compare/v2.5.1...v2.5.2) (2026-12-22)
 
 
