@@ -250,7 +250,12 @@ impl Replay {
 
 /// Some chat servers parse historical arguments as JSON on every request.
 pub(crate) fn wire_arguments(message: &Message, id: &str, args: &Value) -> String {
-    if args.is_string() && message.stop_reason == Some(StopReason::Length) {
+    if args.is_string()
+        && matches!(
+            message.stop_reason,
+            Some(StopReason::Length | StopReason::Aborted)
+        )
+    {
         return "{}".into();
     }
     if let Some(raw) = message
@@ -299,6 +304,18 @@ mod tests {
         for key in ["-1", "unknown", "18446744073709551616"] {
             let map = MapDeserializer::<_, Error>::new([(key, "commentary")].into_iter());
             assert!(deserialize_phases(map).is_err(), "accepted index {key}");
+        }
+    }
+
+    #[test]
+    fn a_call_cut_short_is_sent_with_valid_arguments() {
+        let mut message = Message::assistant(&"test/model".parse().unwrap());
+        for stop in [StopReason::Length, StopReason::Aborted] {
+            message.stop_reason = Some(stop);
+            let cut = Value::String(r#"{"command":"#.into());
+            assert_eq!(wire_arguments(&message, "a", &cut), "{}", "{stop:?}");
+            let whole = serde_json::json!({"command":"ls"});
+            assert_eq!(wire_arguments(&message, "a", &whole), r#"{"command":"ls"}"#);
         }
     }
 
