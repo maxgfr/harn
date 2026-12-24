@@ -1016,7 +1016,7 @@ fn nested_commands_use_trust_import_precedence_and_exactly_one_submit() {
         let req = h.join().unwrap();
         let expanded = format!("{want} query parser at main");
         assert_eq!(req[0]["messages"][1]["content"], expanded);
-        assert_eq!(payloads(&p).as_slice().len(), 1);
+        assert_eq!(payloads(&p).len(), 1);
         assert_eq!(payloads(&p)[0]["prompt"], expanded);
         assert!(p.history().iter().all(|e| e["text"] == cmd));
         assert_eq!(p.history().last().unwrap()["text"], cmd);
