@@ -44,7 +44,7 @@ fn within(table: &[u32], c: char) -> bool {
 }
 
 /// Columns of a character, never less than what terminals use.
-pub(super) fn char_width(c: char) -> usize {
+pub(in crate::cli) fn char_width(c: char) -> usize {
     match c {
         ..'\u{300}' | '\u{fe0f}' => 1,
         c if within(ZERO, c) => 0,
@@ -74,7 +74,7 @@ pub(super) fn joined(text: &[char], at: usize) -> bool {
 }
 
 /// Cut `text` to `columns`, with an ellipsis when something is missing.
-pub(super) fn cut(text: &str, columns: usize) -> String {
+pub(in crate::cli) fn cut(text: &str, columns: usize) -> String {
     if text_width(text) <= columns {
         return text.to_owned();
     }

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub(super) use tty::{Tty, line_mode, terminal_width};
+pub(super) use view::{char_width, cut};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Input {

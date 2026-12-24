@@ -235,7 +235,8 @@ pub(super) fn visible(text: &str) -> usize {
                 !escape
             }
         })
-        .count()
+        .map(super::editor::char_width)
+        .sum()
 }
 
 /// Wrap styled text to `width` columns after `first`. Continuation lines start
@@ -442,6 +443,18 @@ mod tests {
             render(10, "| Name | Size |\n|---|---|\n"),
             "| Name | Size |\n|---|---|\n"
         );
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(
+            plain(&render(
+                80,
+                "| a | b |\n|---|---|\n| ✅ | x |\n| 失敗 | y |\n"
+            )),
+            "┌──────┬───┐\n│ a    │ b │\n├──────┼───┤\n│ ✅   │ x │\n│ 失敗 │ y │\n└──────┴───┘\n"
+        );
+        assert_eq!(plain(&render(10, "漢字 漢字 漢字\n")), "漢字 漢字\n漢字\n");
     }
 
     #[test]

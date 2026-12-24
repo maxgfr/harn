@@ -117,6 +117,11 @@ struct SpinState {
 
 type Shared = Arc<(Mutex<SpinState>, Condvar)>;
 
+/// Cut the spinner's line: a wrapped one could not be erased.
+fn one_row(line: &str, width: usize) -> String {
+    super::editor::cut(line, width.saturating_sub(1))
+}
+
 /// Background spinner on stderr. Pause it before writing anything else.
 pub(super) struct Spinner {
     state: Shared,
@@ -187,8 +192,7 @@ impl Spinner {
                         _ => "ctrl-c to interrupt".into(),
                     };
                     let line = format!("{frame} {}… {secs}s · {tail}", state.label);
-                    let width = super::editor::terminal_width(&io::stderr());
-                    let line: String = line.chars().take(width.saturating_sub(1)).collect();
+                    let line = one_row(&line, super::editor::terminal_width(&io::stderr()));
                     let mut err = io::stderr().lock();
                     let _ = write!(err, "\r\x1b[2K{DIM}{line}{RESET}");
                     let _ = err.flush();
@@ -241,6 +245,14 @@ mod tests {
             "  \x1b[2m⎿ a (+2 lines)\x1b[0m"
         );
         assert_eq!(preview("", true, 80), "  \x1b[31m⎿ (no output)\x1b[0m");
+    }
+
+    #[test]
+    fn the_spinner_keeps_to_one_row() {
+        assert_eq!(one_row("⠋ Thinking… 1s", 80), "⠋ Thinking… 1s");
+        let row = one_row(&"请先运行测试".repeat(10), 40);
+        let columns: usize = row.chars().map(super::super::editor::char_width).sum();
+        assert!(columns < 40, "{row}");
     }
 
     #[test]
