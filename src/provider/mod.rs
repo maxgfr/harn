@@ -128,7 +128,7 @@ pub struct ProviderError {
     no_retry: bool,
 }
 
-pub(crate) fn context_overflow(reason: &str) -> bool {
+fn context_overflow(reason: &str) -> bool {
     regex_lite::Regex::new(r"context[_ ](?:length|window)[_ ]exceeded|maximum context length|(?:context|prompt|input) (?:is )?too long|exceed(?:s|ed)? (?:the |your )?(?:model.s |available )?context (?:window|limit|size)|input token count.{0,40}exceeds the maximum|maximum prompt length").unwrap().is_match(reason)
 }
 
@@ -145,6 +145,12 @@ impl ProviderError {
             transient: false,
             no_retry: false,
         }
+    }
+
+    /// Whether the server refused the request because it exceeds the context window.
+    pub(crate) fn is_context_overflow(&self) -> bool {
+        let body = self.body.as_deref().unwrap_or("");
+        context_overflow(&format!("{self} {body}").to_ascii_lowercase())
     }
 
     pub fn retryable(&self) -> bool {

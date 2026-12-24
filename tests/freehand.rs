@@ -1139,3 +1139,28 @@ fn a_summary_request_fits_the_window_in_any_script() {
     a.prompt(text, &mut |_| {}).unwrap();
     assert_eq!(*summaries.borrow(), 1);
 }
+
+#[test]
+fn compact_works_on_a_conversation_the_server_refuses() {
+    for freehand in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = Rc::new(RefCell::new(vec![]));
+        let seen = sizes.clone();
+        let mut a = agent(dir.path(), move |req| {
+            if req.tools.is_empty() {
+                let size = history(req).len();
+                seen.borrow_mut().push(size);
+                if size > 20_000 {
+                    return Err(error("context_length_exceeded"));
+                }
+            }
+            Ok(done())
+        });
+        a.set_freehand(freehand).unwrap();
+        a.prompt("sample ".repeat(10_000), &mut |_| {}).unwrap();
+        a.compact("", &mut |_| {}).unwrap();
+        let left = serde_json::to_string(&a.messages).unwrap();
+        assert!(!left.contains("sample"));
+        assert_eq!(sizes.borrow().len(), 2, "{:?}", sizes.borrow());
+    }
+}

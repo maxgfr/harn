@@ -236,7 +236,7 @@ impl Agent {
                 Err(e) => e,
             };
             let reason = format!("{e} {}", e.body.as_deref().unwrap_or("")).to_ascii_lowercase();
-            overflow = crate::provider::context_overflow(&reason);
+            overflow = e.is_context_overflow();
             if overflow && !compacted {
                 continue;
             }

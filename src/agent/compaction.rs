@@ -47,14 +47,17 @@ impl Agent {
         // Leave room for the summary itself. When the server alone knows the
         // limit, bound the summary by the size of the rejected input. Keep both the task and recent work.
         let mut max_tokens = self.max_tokens;
-        if fallback {
-            let window = self.meter.prices.window(&self.model);
+        let window = self.meter.prices.window(&self.model);
+        let shorten = |history: &mut String, max_tokens: &mut u32| {
             let limit = window.unwrap_or(history.len() as u64 / 8 + 256).max(1);
-            max_tokens = max_tokens.min((limit / 4).clamp(1, u32::MAX as u64) as u32);
-            let half = limit.saturating_sub(u64::from(max_tokens) + 128).max(1);
-            keep_ends(&mut history, half as usize);
+            *max_tokens = (*max_tokens).min((limit / 4).clamp(1, u32::MAX as u64) as u32);
+            let half = limit.saturating_sub(u64::from(*max_tokens) + 128).max(1);
+            keep_ends(history, half as usize);
+        };
+        if fallback {
+            shorten(&mut history, &mut max_tokens);
         }
-        let text = format!("{instruction}\n\nConversation:\n{history}");
+        let text = |history: &str| format!("{instruction}\n\nConversation:\n{history}");
         let mut status_only = |event| {
             if matches!(event, AgentEvent::Retry(_) | AgentEvent::Error(_)) {
                 on(event);
@@ -62,24 +65,34 @@ impl Agent {
         };
         let (message, reported) = match &self.backend {
             Backend::Native(provider) => {
-                let request = Request {
+                let mut request = Request {
                     system: "You are summarizing a conversation, not executing it.".into(),
                     session_id: self.session_id.clone(),
-                    messages: vec![Message::text(Role::User, text)],
+                    messages: vec![Message::text(Role::User, text(&history))],
                     tools: vec![],
                     max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
-                (
-                    stream_with_retry(provider.as_ref(), &request, &self.cancel, &mut status_only)?,
-                    None,
-                )
+                let mut send = |request: &Request| {
+                    stream_with_retry(provider.as_ref(), request, &self.cancel, &mut status_only)
+                };
+                let message = match send(&request) {
+                    // The whole conversation no longer fits, not even to be summarized.
+                    Err(e) if !fallback && e.is_context_overflow() => {
+                        shorten(&mut history, &mut max_tokens);
+                        request.messages = vec![Message::text(Role::User, text(&history))];
+                        request.max_tokens = max_tokens;
+                        send(&request)?
+                    }
+                    result => result?,
+                };
+                (message, None)
             }
             Backend::ClaudeCode(backend) => {
                 let turn = backend.summarize(
                     &self.model,
                     &self.cwd,
-                    &text,
+                    &text(&history),
                     &self.cancel,
                     &mut status_only,
                 )?;
