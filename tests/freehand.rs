@@ -1187,3 +1187,44 @@ fn a_context_file_that_harn_wrote_before_it_was_stopped_is_not_an_edit() {
     assert!(!text.contains("loaded your edited context"), "{text}");
     assert_eq!(text.matches("first goal").count(), 1);
 }
+
+#[test]
+fn edited_arguments_of_a_call_reach_the_server() {
+    let call = |id: &str, args: &str| {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"bash","arguments":args}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!("[DONE]"),
+        ]
+    };
+    let end = vec![
+        json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+        json!("[DONE]"),
+    ];
+    let edit = json!({"description":"Shorten","command":"f=$(ls sessions/*/*.context.json); sed 's/\"true long text\"/\"true short\"/' $f > new && cat new > $f"});
+    let (url, server) = mock::server(vec![
+        call("a", r#"{ "command": "true long text" }"#),
+        call("b", r#"{ "command": "true untouched" }"#),
+        call("c", &edit.to_string()),
+        end,
+    ]);
+    let home = tempfile::tempdir().unwrap();
+    let config = json!({"default_model":"mock/test","providers":{"mock":{"api":"openai-chat","base_url":url}}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let out = cli(home.path())
+        .arg("go")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let last = server.join().unwrap().pop().unwrap();
+    assert!(last.to_string().contains("loaded your edited context"));
+    let sent = |id: &str| {
+        let messages = last["messages"].as_array().unwrap();
+        let mut calls = messages.iter().filter_map(|m| m["tool_calls"].as_array());
+        let call = calls.find(|c| c[0]["id"] == id).unwrap();
+        call[0]["function"]["arguments"].clone()
+    };
+    assert_eq!(sent("a"), r#"{"command":"true short"}"#);
+    assert_eq!(sent("b"), r#"{ "command": "true untouched" }"#);
+}

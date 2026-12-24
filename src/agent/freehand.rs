@@ -148,6 +148,7 @@ impl Agent {
                 // Written by harn, which was stopped before it could record the hash.
                 Ok(own) if own.len() >= length && messages.starts_with(&own) => {}
                 Ok(mut edited) => {
+                    drop_stale_arguments(&mut edited);
                     let count = edited.len();
                     edited.extend_from_slice(tail);
                     let note =
@@ -263,6 +264,24 @@ impl Agent {
         }
     }
 }
+/// The original spelling of the arguments is sent when there is one. Forget it
+/// where the arguments were edited, or the edit would never reach the server.
+fn drop_stale_arguments(messages: &mut [Message]) {
+    for message in messages {
+        let Some(replay) = &mut message.replay else {
+            continue;
+        };
+        for block in &message.content {
+            if let Block::ToolCall { id, arguments, .. } = block
+                && let Some(raw) = replay.raw_arguments.get(id)
+                && serde_json::from_str::<serde_json::Value>(raw).ok().as_ref() != Some(arguments)
+            {
+                replay.raw_arguments.remove(id);
+            }
+        }
+    }
+}
+
 fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
     serde_json::to_vec(value).unwrap().len().div_ceil(4) as u64
 }
