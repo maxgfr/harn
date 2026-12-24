@@ -1,4 +1,4 @@
-//! Styled drawing of the prompt: its lines, and the status lines below it.
+//! Styled drawing of the prompt: its lines, and a list or the status lines below it.
 
 /// Pairs of first and last characters that take two columns (Unicode 17).
 #[rustfmt::skip]

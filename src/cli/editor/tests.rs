@@ -305,6 +305,7 @@ fn glass(bytes: &[u8]) -> (Input, Glass) {
     let prompt = Prompt {
         history: strings(&["newest", "older\ntwo lines"]),
         commands: strings(&["/mode", "/model", "/models", "/new"]),
+        about: strings(&["Select the runtime mode", "Switch models"]),
         footer: strings(&["status line", "second"]),
         rich: true,
         ..Prompt::default()
@@ -315,6 +316,54 @@ fn glass(bytes: &[u8]) -> (Input, Glass) {
 fn screen(bytes: &[u8]) -> (String, (usize, usize)) {
     let (_, term) = glass(bytes);
     (term.text(), term.at)
+}
+
+#[test]
+fn the_command_list_opens_moves_and_runs() {
+    assert_eq!(screen(b"").0, "›\nstatus line\nsecond");
+    let (shown, at) = screen(b"/mo");
+    assert_eq!(
+        shown,
+        "› /mo\n❯ /mode    Select the runtim…\n  /model   Switch models\n  /models"
+    );
+    assert_eq!(at, (0, 5));
+    // Down and Up choose; Enter runs the chosen command and the scrollback shows it.
+    let (result, term) = glass(b"/mo\x1b[B\r");
+    assert_eq!(result, Input::Submit("/model".into()));
+    assert_eq!(term.text(), "› /model\n");
+    assert_eq!(glass(b"/mo\x1b[A\r").0, Input::Submit("/models".into()));
+    // A complete command goes as typed, unless another one was chosen.
+    assert_eq!(glass(b"/mode\r").0, Input::Submit("/mode".into()));
+    assert_eq!(glass(b"/model\r").0, Input::Submit("/model".into()));
+    // Tab inserts and leaves room for an argument.
+    assert_eq!(glass(b"/ne\tx\r").0, Input::Submit("/new x".into()));
+    assert_eq!(screen(b"/ne\t").0, "› /new\nstatus line\nsecond");
+    // Esc closes the list until another command starts; Enter then sends the text.
+    let closed = b"/mo\x1b\0d";
+    assert_eq!(screen(closed).0, "› /mod\nstatus line\nsecond");
+    assert_eq!(glass(b"/mo\x1b\0\r").0, Input::Submit("/mo".into()));
+    assert_eq!(screen(b"/mo\x1b\0\x15/n").0, "› /n\n❯ /new");
+    // Unknown names, arguments and other text get no list.
+    for text in ["/zz", "/mode x", "say /mo", "/usr/bin/env"] {
+        let (shown, _) = screen(text.as_bytes());
+        assert!(shown.ends_with("\nstatus line\nsecond"), "{shown}");
+        let sent = [text.as_bytes(), b"\r"].concat();
+        assert_eq!(glass(&sent).0, Input::Submit(text.into()));
+    }
+}
+
+#[test]
+fn history_recall_does_not_open_the_list() {
+    let mut term = glass(b"").1;
+    term.bytes = b"\x1b[A\x1b[A".iter().copied().collect();
+    let prompt = Prompt {
+        history: vec!["/mode tools".into(), "/mode".into(), "/new".into()],
+        commands: vec!["/mode".into()],
+        rich: true,
+        ..Prompt::default()
+    };
+    edit(&mut term, prompt).unwrap();
+    assert!(term.text().ends_with("› /mode"), "{}", term.text());
 }
 
 #[test]

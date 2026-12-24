@@ -228,6 +228,24 @@ fn text(text: &str) -> Vec<Value> {
 const MODE: &str = "⏵⏵ auto: the model decides (shift+tab to switch)";
 
 #[test]
+fn the_command_list_opens_under_the_prompt() {
+    let dir = project();
+    let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[]);
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+    session.keys("/und");
+    session.shows(&[
+        "› /und",
+        "❯ /undo  Restore files changed by the last turn (git repositories)",
+    ]);
+    // Esc puts the status lines back.
+    session.keys("\x1b");
+    session.shows(&["› /und", "anthropic/test · tools · ~/work", MODE]);
+    session.keys("\x15/too\r");
+    session.until(|s| s.last(9).contains(&"› /tools".into()), "› /tools");
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+}
+
+#[test]
 fn several_lines_are_drawn_edited_and_resized() {
     let dir = project();
     let (url, provider) = mock::server(vec![text("noted")]);
@@ -260,11 +278,12 @@ fn plain_terminals_draw_nothing_new() {
     for name in ["NO_COLOR", "HARN_PLAIN"] {
         let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[(name, "1")]);
         session.until(|s| s.raw.contains("› "), "the prompt");
-        session.keys("one");
-        session.until(|s| s.last(1) == ["› one"], "the typed text");
+        session.keys("/mo @edtty");
+        session.until(|s| s.last(1) == ["› /mo @edtty"], "the typed text");
         thread::sleep(Duration::from_millis(400));
-        session.keys(" two");
-        session.until(|s| s.last(1) == ["› one two"], "the typed text");
+        session.keys("!");
+        session.until(|s| s.last(1) == ["› /mo @edtty!"], "the typed text");
+        assert!(!session.screen.raw.contains('❯'));
         assert!(!session.screen.raw.contains("\x1b[2m"));
     }
 }

@@ -99,8 +99,9 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 | Ctrl-W | Erase the previous word. |
 | Up / Down | Move between the lines of the prompt, then recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
 | Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
-| Tab | Complete a slash command (built-ins, custom commands and skills). Press Tab again to cycle through matches. |
-| Esc | Cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
+| `/` and letters | List up to six commands (built-ins, custom commands and skills) under the prompt. Up / Down choose, Tab inserts, Enter runs, Esc closes the list. |
+| Tab | Without a list, complete a slash command. Press Tab again to cycle through matches. |
+| Esc | Close the list, or cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
 | Ctrl-C | Clear the line or cancel a running turn. At an empty prompt, a second Ctrl-C within two seconds exits. |
 | Ctrl-D | Exit on an empty line. |
 
@@ -142,7 +143,7 @@ A resumed session uses its original working directory, model and mode unless you
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
 
-Styled terminals show every line of the prompt; with `NO_COLOR` or `HARN_PLAIN` it stays on one row.
+The list appears in styled terminals; with `NO_COLOR` or `HARN_PLAIN` the prompt stays on one row.
 
 Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`.
 

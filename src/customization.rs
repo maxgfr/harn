@@ -315,6 +315,12 @@ impl Customization {
         self.commands.keys().map(String::as_str)
     }
 
+    /// Names with their one-line descriptions.
+    pub fn descriptions(&self) -> impl Iterator<Item = (&str, &str)> {
+        let entries = self.commands.iter();
+        entries.map(|(name, c)| (name.as_str(), c.description.as_str()))
+    }
+
     pub fn help(&self) -> Vec<String> {
         let mut lines = vec![];
         for (name, c) in &self.commands {

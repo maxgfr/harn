@@ -1,7 +1,9 @@
 //! Prompt editor: keys, history, completion and the full-screen picker. Styled terminals
 //! show every line of the prompt; plain ones keep a single-line viewport.
+mod menu;
 mod tty;
 mod view;
+use menu::Menu;
 use std::{
     io,
     time::{Duration, Instant},
@@ -160,12 +162,16 @@ struct Editor {
     commands: Vec<String>,
     /// Typed prefix and index of the command Tab last inserted.
     completion: Option<(String, usize)>,
-    /// Styled terminal: one screen row per line.
+    /// Styled terminal: lists under the prompt and one screen row per line.
     rich: bool,
     /// Columns for one row of the prompt.
     room: usize,
     /// Column that Up and Down keep over shorter lines.
     goal: Option<usize>,
+    about: Vec<String>,
+    menu: Option<Menu>,
+    /// Esc closed the list of this command.
+    dismissed: bool,
 }
 
 impl Editor {
@@ -200,6 +206,67 @@ impl Editor {
         }
         self.cursor = self.buffer.len();
         self.completion = (matches.len() > 1).then_some((prefix, index));
+    }
+
+    /// Open, update or close the list for a command being typed.
+    fn suggest(&mut self) {
+        self.menu = None;
+        if !self.rich || self.search.is_some() {
+            return;
+        }
+        if self.buffer.first() != Some(&'/') || self.buffer.iter().any(|c| c.is_whitespace()) {
+            self.dismissed = false;
+            return;
+        }
+        if self.dismissed {
+            return;
+        }
+        let typed: String = self.buffer.iter().collect();
+        let about = self.about.iter().map(String::as_str);
+        let about = about.chain(std::iter::repeat(""));
+        let all = self.commands.iter().zip(about);
+        let items: Vec<_> = all
+            .filter(|(name, _)| name.starts_with(&typed))
+            .map(|(name, about)| (name.clone(), about.to_owned()))
+            .collect();
+        self.menu = (!items.is_empty()).then_some(Menu {
+            items,
+            index: 0,
+            moved: false,
+        });
+    }
+
+    /// Put the chosen entry in the prompt.
+    fn accept(&mut self, menu: &Menu) {
+        self.buffer = menu.chosen().chars().collect();
+        self.cursor = self.buffer.len();
+    }
+
+    /// Keys the open list takes. `None` leaves the key to the editor.
+    fn menu_key(&mut self, key: &Key) -> Option<()> {
+        let mut menu = self.menu.take()?;
+        match key {
+            Key::Up | Key::Down => {
+                menu.step(matches!(key, Key::Down));
+                self.menu = Some(menu);
+            }
+            Key::Control(27) => self.dismissed = true,
+            Key::Control(9) => {
+                self.accept(&menu);
+                self.buffer.push(' ');
+                self.cursor += 1;
+            }
+            Key::Control(13) => {
+                let typed: String = self.buffer.iter().collect();
+                // A complete command goes as typed, unless another one was chosen.
+                if menu.moved || menu.items.iter().all(|(name, _)| *name != typed) {
+                    self.accept(&menu);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     /// Move by one character with its accents; plain terminals show them one by one.
@@ -318,9 +385,13 @@ impl Editor {
             self.cursor = 0;
             self.selected = None;
             self.search = None;
+            self.suggest();
             return None;
         }
         self.interrupt = None;
+        if self.menu_key(&key).is_some() {
+            return None;
+        }
         if matches!(key, Key::Control(9)) && self.search.is_none() {
             self.complete();
             return None;
@@ -333,7 +404,19 @@ impl Editor {
         if !matches!(key, Key::Up | Key::Down) {
             self.goal = None;
         }
-        self.edit_key(key)
+        let edits = matches!(
+            key,
+            Key::Text(_)
+                | Key::Paste(_)
+                | Key::Newline
+                | Key::Delete
+                | Key::Control(4 | 8 | 10 | 11 | 21 | 23 | 127)
+        );
+        let result = self.edit_key(key);
+        if edits {
+            self.suggest();
+        }
+        result
     }
 
     fn edit_key(&mut self, key: Key) -> Option<Input> {
@@ -448,18 +531,19 @@ impl Editor {
     }
 }
 
-/// What a prompt starts with: recall history, slash commands, dim status lines shown
-/// under the input, and text to keep editing. `rich` draws every line of the prompt.
+/// What a prompt starts with: recall history, commands and their descriptions, dim status
+/// lines shown under the input, and text to keep editing. `rich` draws lists and every line of the prompt.
 #[derive(Default)]
 pub(super) struct Prompt {
     pub history: Vec<String>,
     pub commands: Vec<String>,
+    pub about: Vec<String>,
     pub footer: Vec<String>,
     pub text: String,
     pub rich: bool,
 }
 
-/// Draws the prompt: every line on styled terminals, one row on plain ones.
+/// Draws the prompt: every line and a list on styled terminals, one row on plain ones.
 struct Painter {
     footer: Vec<String>,
     screen: view::Screen,
@@ -495,10 +579,14 @@ impl Painter {
             let row = self.screen.draw_line(&query, &format!("': {found}"), width);
             return term.write(&row);
         }
-        let lines = self.footer.iter();
-        let mut below: Vec<_> = lines
-            .map(|line| (view::cut(line, width.saturating_sub(1)), "\x1b[2m"))
-            .collect();
+        let mut below = match &editor.menu {
+            Some(menu) => menu.lines(width),
+            None => self
+                .footer
+                .iter()
+                .map(|line| (view::cut(line, width.saturating_sub(1)), "\x1b[2m"))
+                .collect(),
+        };
         below.truncate(height.saturating_sub(2));
         let block = self
             .screen
@@ -532,6 +620,7 @@ fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
     let mut editor = Editor {
         history: prompt.history,
         commands: prompt.commands,
+        about: prompt.about,
         buffer: prompt.text.chars().collect(),
         rich: prompt.rich,
         room: usize::MAX,

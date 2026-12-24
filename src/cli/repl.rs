@@ -40,7 +40,8 @@ Keys
   Up/Down move between lines, then recall prompts. Ctrl-R searches (Enter accepts, Esc cancels).
   Left/Right move, with Alt or Ctrl by word. Home/End or Ctrl-A/E move to either end of the line.
   Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
-  Tab completes slash commands. Shift+Tab switches approvals between auto (the model decides) and ask.
+  / lists commands: Up/Down choose, Tab inserts, Enter runs, Esc closes the list.
+  Shift+Tab switches approvals between auto (the model decides) and ask.
   @path.png (or .jpg, .gif, .webp) attaches an image.
   During a turn, type and press Enter to steer the model; Esc or Ctrl-C cancels the turn.
   Ctrl-C clears input; twice within two seconds at the prompt exits.";
@@ -465,24 +466,43 @@ fn welcome(app: &App) {
     eprintln!("\x1b[2m/help commands · /resume past conversations · ctrl-d exits\x1b[0m\n");
 }
 
-/// Slash commands for Tab: built-ins, loaded custom commands and skills.
-fn completions(app: &App) -> Vec<String> {
-    let mut names: Vec<String> = harn::customization::BUILTINS
+/// What `/help` says about a built-in command: its text starts at a fixed column.
+fn about(name: &str) -> &'static str {
+    HELP.lines()
+        .find(|line| {
+            line.strip_prefix("  ")
+                .and_then(|line| line.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+        .and_then(|line| line.get(25..))
+        .unwrap_or("")
+}
+
+/// Slash commands with their descriptions, in the order that wins a name: built-ins,
+/// loaded custom commands, skills.
+fn completions(app: &App) -> (Vec<String>, Vec<String>) {
+    let mut all: Vec<(String, String)> = harn::customization::BUILTINS
         .iter()
-        .map(|s| s.to_string())
+        .map(|name| (name.to_string(), about(name).to_owned()))
         .collect();
     let hooks = app.agent.as_ref().map(|a| &a.hooks);
+    let mut add = |name: &str, about: &str| {
+        let clean = harn::terminal::Filter::default().push(about);
+        let about = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        all.push((name.to_owned(), about));
+    };
     if let Some(set) = hooks.or(app.pending_hooks.as_ref()) {
-        names.extend(set.customization.names().map(String::from));
+        for (name, about) in set.customization.descriptions() {
+            add(name, about);
+        }
     }
-    names.extend(
-        harn::context::skills(&app.opts.cwd)
-            .into_iter()
-            .map(|s| format!("/{}", s.name)),
-    );
-    names.sort();
-    names.dedup();
-    names
+    for skill in harn::context::skills(&app.opts.cwd) {
+        add(&format!("/{}", skill.name), &skill.description);
+    }
+    // A stable sort keeps the entry that wins a name first.
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.dedup_by(|a, b| a.0 == b.0);
+    all.into_iter().unzip()
 }
 
 pub fn run(app: &mut App) -> Result<ExitCode> {
@@ -501,12 +521,14 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
             break;
         }
         let text = if let Some(tty) = &mut tty {
+            let (commands, about) = completions(app);
             let prompt = Prompt {
                 history: match &app.history {
                     Some(store) => store.recall(&app.opts.cwd)?,
                     None => Vec::new(),
                 },
-                commands: completions(app),
+                commands,
+                about,
                 footer: if rich { status_lines(app) } else { Vec::new() },
                 text: std::mem::take(&mut draft),
                 rich,
