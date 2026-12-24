@@ -200,6 +200,7 @@ impl Agent {
         self.context_history = accounting.context;
         self.frozen_system = accounting.system;
         self.meter.turns = accounting.turns;
+        self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
             accounting.claude_total
         } else {

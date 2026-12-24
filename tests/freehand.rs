@@ -1228,3 +1228,19 @@ fn edited_arguments_of_a_call_reach_the_server() {
     assert_eq!(sent("a"), r#"{"command":"true short"}"#);
     assert_eq!(sent("b"), r#"{ "command": "true untouched" }"#);
 }
+
+#[test]
+fn the_cost_of_a_prompt_starts_anew_with_another_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |id: &str| {
+        let path = dir.path().join(format!("{id}.jsonl"));
+        fs::write(&path,json!({"type":"session","version":1,"id":id,"cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+        Session::open(&path).unwrap()
+    };
+    let mut a = agent(dir.path(), |_| Ok(done()));
+    a.resume(open("first")).unwrap();
+    a.prompt("one", &mut |_| {}).unwrap();
+    a.prompt("two", &mut |_| {}).unwrap();
+    a.resume(open("second")).unwrap();
+    assert_eq!(a.meter.prompt_cost(), (None, None));
+}

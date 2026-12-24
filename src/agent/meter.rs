@@ -21,7 +21,7 @@ pub struct Meter {
     helpers_unknown: bool,
     pub(super) turns: Vec<TurnUsage>,
     pub(super) claude_total: f64,
-    prompt_start: usize,
+    pub(super) prompt_start: usize,
 }
 
 impl Meter {
