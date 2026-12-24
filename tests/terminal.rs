@@ -202,7 +202,20 @@ impl Drop for Session {
 
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("work")).unwrap();
+    std::fs::create_dir_all(dir.path().join("work/src/cli/editor")).unwrap();
+    for (path, text) in [
+        ("src/cli/editor/tty.rs", "a\nb\nc\n"),
+        ("my notes.md", "note\n"),
+        (".gitignore", "*.log\n"),
+        ("edtty.log", "ignored\n"),
+    ] {
+        std::fs::write(dir.path().join("work").join(path), text).unwrap();
+    }
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path().join("work"))
+        .status();
+    assert!(git.unwrap().success());
     dir
 }
 
@@ -243,6 +256,21 @@ fn the_command_list_opens_under_the_prompt() {
     session.keys("\x15/too\r");
     session.until(|s| s.last(9).contains(&"› /tools".into()), "› /tools");
     session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+}
+
+#[test]
+fn the_file_list_finds_scattered_letters() {
+    let dir = project();
+    let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[]);
+    session.shows(&["›", "anthropic/test · tools · ~/work", MODE]);
+    session.keys("see @edtty");
+    session.shows(&["› see @edtty", "❯ src/cli/editor/tty.rs"]);
+    session.keys("\t@notes\r");
+    session.shows(&[
+        "› see @src/cli/editor/tty.rs @\"my notes.md\"",
+        "anthropic/test · tools · ~/work",
+        MODE,
+    ]);
 }
 
 #[test]

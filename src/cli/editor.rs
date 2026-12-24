@@ -3,6 +3,7 @@
 mod menu;
 mod tty;
 mod view;
+pub(super) use menu::Files;
 use menu::Menu;
 use std::{
     io,
@@ -23,13 +24,15 @@ enum ReadEvent {
     Byte(u8),
     Escape,
     Interrupt,
-    /// Nothing typed for a moment: time to look at the window size.
+    /// Nothing typed for a moment: time to look at the window size and the file list.
     Idle,
     Eof,
 }
 
 trait Terminal {
     fn byte(&mut self, escape_pending: bool) -> io::Result<ReadEvent>;
+    /// Wake up often while something is about to be ready.
+    fn hurry(&mut self, _on: bool) {}
     fn width(&self) -> usize;
     fn height(&self) -> usize {
         24
@@ -169,9 +172,12 @@ struct Editor {
     /// Column that Up and Down keep over shorter lines.
     goal: Option<usize>,
     about: Vec<String>,
+    files: Files,
     menu: Option<Menu>,
-    /// Esc closed the list of this command.
-    dismissed: bool,
+    /// Start of the text whose list Esc closed.
+    dismissed: Option<usize>,
+    /// The file list is on its way.
+    waiting: bool,
 }
 
 impl Editor {
@@ -208,28 +214,50 @@ impl Editor {
         self.completion = (matches.len() > 1).then_some((prefix, index));
     }
 
-    /// Open, update or close the list for a command being typed.
+    /// The text a list can complete: where it starts and whether it names a file.
+    fn token(&self) -> Option<(usize, bool)> {
+        if self.buffer.first() == Some(&'/') && !self.buffer.iter().any(|c| c.is_whitespace()) {
+            return Some((0, false));
+        }
+        let before = &self.buffer[..self.cursor];
+        let start = before.iter().rposition(|c| c.is_whitespace());
+        let start = start.map_or(0, |i| i + 1);
+        (before.get(start) == Some(&'@') && self.cursor > start + 1).then_some((start, true))
+    }
+
+    /// Open, update or close the list for the text at the cursor.
     fn suggest(&mut self) {
         self.menu = None;
+        self.waiting = false;
         if !self.rich || self.search.is_some() {
             return;
         }
-        if self.buffer.first() != Some(&'/') || self.buffer.iter().any(|c| c.is_whitespace()) {
-            self.dismissed = false;
+        let Some((start, files)) = self.token() else {
+            self.dismissed = None;
+            return;
+        };
+        if self.dismissed == Some(start) {
             return;
         }
-        if self.dismissed {
-            return;
-        }
-        let typed: String = self.buffer.iter().collect();
-        let about = self.about.iter().map(String::as_str);
-        let about = about.chain(std::iter::repeat(""));
-        let all = self.commands.iter().zip(about);
-        let items: Vec<_> = all
-            .filter(|(name, _)| name.starts_with(&typed))
-            .map(|(name, about)| (name.clone(), about.to_owned()))
-            .collect();
+        let items: Vec<(String, String)> = if files {
+            let query: String = self.buffer[start + 1..self.cursor].iter().collect();
+            let Some(found) = self.files.search(&query) else {
+                self.waiting = true;
+                return;
+            };
+            found.into_iter().map(|p| (p, String::new())).collect()
+        } else {
+            let typed: String = self.buffer.iter().collect();
+            let about = self.about.iter().map(String::as_str);
+            let about = about.chain(std::iter::repeat(""));
+            let all = self.commands.iter().zip(about);
+            all.filter(|(name, _)| name.starts_with(&typed))
+                .map(|(name, about)| (name.clone(), about.to_owned()))
+                .collect()
+        };
         self.menu = (!items.is_empty()).then_some(Menu {
+            start,
+            files,
             items,
             index: 0,
             moved: false,
@@ -238,8 +266,23 @@ impl Editor {
 
     /// Put the chosen entry in the prompt.
     fn accept(&mut self, menu: &Menu) {
-        self.buffer = menu.chosen().chars().collect();
-        self.cursor = self.buffer.len();
+        let chosen = menu.chosen();
+        let mut end = self.buffer.len();
+        let mut text = chosen.to_owned();
+        if menu.files {
+            let rest = &self.buffer[self.cursor..];
+            end = self.cursor + rest.iter().take_while(|c| !c.is_whitespace()).count();
+            text = if chosen.contains(char::is_whitespace) {
+                format!("@\"{chosen}\"")
+            } else {
+                format!("@{chosen}")
+            };
+        }
+        if end == self.buffer.len() {
+            text.push(' ');
+        }
+        self.buffer.splice(menu.start..end, text.chars());
+        self.cursor = menu.start + text.chars().count();
     }
 
     /// Keys the open list takes. `None` leaves the key to the editor.
@@ -250,19 +293,27 @@ impl Editor {
                 menu.step(matches!(key, Key::Down));
                 self.menu = Some(menu);
             }
-            Key::Control(27) => self.dismissed = true,
-            Key::Control(9) => {
-                self.accept(&menu);
-                self.buffer.push(' ');
-                self.cursor += 1;
-            }
+            Key::Control(27) => self.dismissed = Some(menu.start),
+            Key::Control(9) => self.accept(&menu),
             Key::Control(13) => {
-                let typed: String = self.buffer.iter().collect();
-                // A complete command goes as typed, unless another one was chosen.
-                if menu.moved || menu.items.iter().all(|(name, _)| *name != typed) {
-                    self.accept(&menu);
+                let end = if menu.files {
+                    self.cursor
+                } else {
+                    self.buffer.len()
+                };
+                let from = menu.start + usize::from(menu.files);
+                let typed: String = self.buffer[from..end].iter().collect();
+                // What is already complete goes as typed, unless another entry was chosen.
+                if !menu.moved && menu.items.iter().any(|(name, _)| *name == typed) {
+                    return None;
                 }
-                return None;
+                if menu.files {
+                    self.accept(&menu);
+                } else {
+                    self.buffer = menu.chosen().chars().collect();
+                    self.cursor = self.buffer.len();
+                    return None;
+                }
             }
             _ => return None,
         }
@@ -415,6 +466,8 @@ impl Editor {
         let result = self.edit_key(key);
         if edits {
             self.suggest();
+        } else {
+            self.waiting = false;
         }
         result
     }
@@ -531,13 +584,15 @@ impl Editor {
     }
 }
 
-/// What a prompt starts with: recall history, commands and their descriptions, dim status
-/// lines shown under the input, and text to keep editing. `rich` draws lists and every line of the prompt.
+/// What a prompt starts with: recall history, commands and their descriptions,
+/// files to complete after `@`, dim status lines shown under the input, and text to
+/// keep editing. `rich` draws lists and every line of the prompt.
 #[derive(Default)]
 pub(super) struct Prompt {
     pub history: Vec<String>,
     pub commands: Vec<String>,
     pub about: Vec<String>,
+    pub files: Files,
     pub footer: Vec<String>,
     pub text: String,
     pub rich: bool,
@@ -573,6 +628,7 @@ impl Painter {
         self.size = (term.width(), term.height());
         let (width, height) = self.size;
         editor.room = view::room(width);
+        term.hurry(editor.waiting);
         if let Some(search) = &editor.search {
             let found = search.found.map_or("", |i| editor.history[i].as_str());
             let query = format!("(search)'{}", search.query);
@@ -594,9 +650,14 @@ impl Painter {
         term.write(&block)
     }
 
-    /// Follow a new window size.
+    /// Follow a new window size and the arrival of the file list.
     fn idle(&mut self, editor: &mut Editor, term: &mut impl Terminal) -> io::Result<()> {
-        if editor.rich && self.size != (term.width(), term.height()) {
+        let waited = editor.waiting;
+        if waited {
+            editor.suggest();
+        }
+        if editor.rich && (waited && !editor.waiting || self.size != (term.width(), term.height()))
+        {
             self.draw(editor, term)?;
         }
         Ok(())
@@ -621,6 +682,7 @@ fn edit(term: &mut impl Terminal, prompt: Prompt) -> io::Result<Input> {
         history: prompt.history,
         commands: prompt.commands,
         about: prompt.about,
+        files: prompt.files,
         buffer: prompt.text.chars().collect(),
         rich: prompt.rich,
         room: usize::MAX,

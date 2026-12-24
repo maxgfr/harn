@@ -239,7 +239,7 @@ impl Terminal for Glass {
     fn byte(&mut self, escape_pending: bool) -> io::Result<ReadEvent> {
         self.seen.push(self.text());
         Ok(match self.bytes.pop_front() {
-            // Stands for a pause: long enough for a lone Esc.
+            // Stands for a pause: long enough for a lone Esc or a finished file list.
             Some(0) if escape_pending => ReadEvent::Escape,
             Some(0) => ReadEvent::Idle,
             Some(b) => ReadEvent::Byte(b),
@@ -306,6 +306,7 @@ fn glass(bytes: &[u8]) -> (Input, Glass) {
         history: strings(&["newest", "older\ntwo lines"]),
         commands: strings(&["/mode", "/model", "/models", "/new"]),
         about: strings(&["Select the runtime mode", "Switch models"]),
+        files: Files::known(&["src/cli/editor/tty.rs", "my notes.md", "src/main.rs"]),
         footer: strings(&["status line", "second"]),
         rich: true,
         ..Prompt::default()
@@ -364,6 +365,28 @@ fn history_recall_does_not_open_the_list() {
     };
     edit(&mut term, prompt).unwrap();
     assert!(term.text().ends_with("› /mode"), "{}", term.text());
+}
+
+#[test]
+fn files_complete_after_an_at_sign() {
+    let (shown, _) = screen(b"see @edtty");
+    assert_eq!(shown, "› see @edtty\n❯ src/cli/editor/tty.rs");
+    for accept in [b"\r", b"\t"] {
+        let typed = [b"see @edtty".as_slice(), accept, b"now\r"].concat();
+        let sent = "see @src/cli/editor/tty.rs now";
+        assert_eq!(glass(&typed).0, Input::Submit(sent.into()));
+    }
+    // A path with spaces is quoted, a complete path is sent as typed.
+    let (result, _) = glass(b"@notes\r\r");
+    assert_eq!(result, Input::Submit("@\"my notes.md\" ".into()));
+    let (result, _) = glass(b"@src/main.rs\r");
+    assert_eq!(result, Input::Submit("@src/main.rs".into()));
+    // In the middle of a prompt the rest stays.
+    let (result, _) = glass(b"a @main b\x1b[D\x1b[D\x1b[D\x7fi\r\r");
+    assert_eq!(result, Input::Submit("a @src/main.rs b".into()));
+    for text in ["me@main", "@", "@ main", "@zzz"] {
+        assert!(screen(text.as_bytes()).0.contains("status line"), "{text}");
+    }
 }
 
 #[test]

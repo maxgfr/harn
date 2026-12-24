@@ -73,6 +73,8 @@ pub(in crate::cli) struct Tty {
     signals: Arc<Signals>,
     interrupts: usize,
     pending: VecDeque<u8>,
+    /// Poll faster: the prompt waits for its file list.
+    hurry: bool,
     output: Box<dyn Write>,
 }
 
@@ -83,6 +85,7 @@ impl Tty {
             signals,
             interrupts,
             pending: VecDeque::new(),
+            hurry: false,
             output: if io::stderr().is_terminal() {
                 Box::new(io::stderr())
             } else {
@@ -186,6 +189,7 @@ impl Tty {
 
     pub(in crate::cli) fn prompt(&mut self, prompt: Prompt) -> io::Result<Input> {
         self.typed_ahead();
+        self.hurry = false;
         let stdin = io::stdin();
         let saved = tcgetattr(&stdin)?;
         let mut raw = saved.clone();
@@ -294,7 +298,12 @@ impl Terminal for Raw<'_> {
             }
             // Also wake for a SIGINT delivered from outside the raw terminal.
             let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, if escape_pending { 40u16 } else { 200 }) {
+            let wait = match (escape_pending, self.tty.hurry) {
+                (true, _) => 40u16,
+                (_, true) => 10,
+                _ => 200,
+            };
+            match poll(&mut fds, wait) {
                 Ok(0) if escape_pending => return Ok(ReadEvent::Escape),
                 Ok(0) => return Ok(ReadEvent::Idle),
                 Err(Errno::EINTR) => continue,
@@ -309,6 +318,10 @@ impl Terminal for Raw<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    fn hurry(&mut self, on: bool) {
+        self.tty.hurry = on;
     }
 
     fn width(&self) -> usize {

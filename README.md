@@ -99,7 +99,7 @@ With no prompt on a terminal, harn starts the REPL. The editor runs when both st
 | Ctrl-W | Erase the previous word. |
 | Up / Down | Move between the lines of the prompt, then recall unique prompts, newest first in this directory, then from other directories. Down returns to the unfinished line. |
 | Ctrl-R | Search history as you type. Press Ctrl-R again for an older match, Enter to edit the match, or Esc / Ctrl-G to return to the draft. |
-| `/` and letters | List up to six commands (built-ins, custom commands and skills) under the prompt. Up / Down choose, Tab inserts, Enter runs, Esc closes the list. |
+| `/` or `@` and letters | List up to six commands (built-ins, custom commands and skills) or project files under the prompt. Up / Down choose, Tab inserts, Enter runs the command or inserts the file, Esc closes the list. |
 | Tab | Without a list, complete a slash command. Press Tab again to cycle through matches. |
 | Esc | Close the list, or cancel a running turn. Keys typed while the turn runs stay for the next prompt. |
 | Ctrl-C | Clear the line or cancel a running turn. At an empty prompt, a second Ctrl-C within two seconds exits. |
@@ -143,9 +143,9 @@ A resumed session uses its original working directory, model and mode unless you
 | `/help` | Show commands, skills and shadowed names. |
 | `/quit` | Exit. |
 
-The list appears in styled terminals; with `NO_COLOR` or `HARN_PLAIN` the prompt stays on one row.
+The file list holds what Git tracks or does not ignore. Outside Git it holds up to 20,000 files, without hidden folders. Letters may be scattered: `@edtty` finds `src/cli/editor/tty.rs`. harn inserts the path only, and the model opens the file if it needs it. The lists appear in styled terminals; with `NO_COLOR` or `HARN_PLAIN` the prompt stays on one row.
 
-Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`.
+Write `@path.png` (or `.jpg`, `.jpeg`, `.gif`, `.webp`) in a prompt to send that image with it, for example `harn "Why is the layout broken in @shot.png?"`. Paths are relative to the working directory or start with `~/`. Quote a path with spaces: `@"my shot.png"`.
 
 Pickers (`/model`, `/resume`, `harn model`, `harn resume`) take the whole screen: arrows move, typing filters, Enter chooses and Esc cancels. The conversation itself stays in the terminal's scrollback, so its own search (Cmd+F) works on it.
 

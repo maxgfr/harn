@@ -321,15 +321,35 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// Largest image file attached from a prompt; its base64 form stays under 5 MiB.
 const IMAGE_BYTES: u64 = 3 * 1024 * 1024 + 768 * 1024;
 
+/// Paths after an `@` that starts a word: `@shot.png`, or `@"my shot.png"` when it has spaces.
+fn mentions(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let quoted = rest
+            .strip_prefix("@\"")
+            .and_then(|path| path.split_once('"'))
+            .filter(|(path, _)| !path.is_empty() && !path.contains('\n'));
+        if let Some((path, after)) = quoted {
+            found.push(path);
+            rest = after;
+        }
+        let (word, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if quoted.is_none()
+            && let Some(path) = word.strip_prefix('@')
+        {
+            found.push(path.trim_end_matches([',', ';', ':', '.', ')', '!', '?']));
+        }
+        rest = after.trim_start();
+    }
+    found
+}
+
 /// Image blocks for each `@path` in the prompt that names a png, jpeg, gif or webp file.
 pub fn prompt_images(cwd: &Path, text: &str) -> std::io::Result<Vec<crate::message::Block>> {
     use base64::Engine;
     let mut blocks = Vec::new();
-    for word in text.split_whitespace() {
-        let Some(path) = word.strip_prefix('@') else {
-            continue;
-        };
-        let path = path.trim_end_matches([',', ';', ':', '.', ')', '!', '?']);
+    for path in mentions(text) {
         let Some((_, ext)) = path.rsplit_once('.') else {
             continue;
         };
@@ -364,6 +384,18 @@ pub fn prompt_images(cwd: &Path, text: &str) -> std::io::Result<Vec<crate::messa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_start_a_word_and_quotes_keep_spaces() {
+        assert_eq!(
+            mentions("@a.png, (@b) me@c.png\n@~/d.gif) @\"my shot.png\". @\"\" @\"open e.png @"),
+            ["a.png", "~/d.gif", "my shot.png", "\"\"", "\"open", ""]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("my shot.png"), "png").unwrap();
+        let images = prompt_images(dir.path(), "see @\"my shot.png\", not @my shot.png");
+        assert_eq!(images.unwrap().len(), 1);
+    }
 
     #[test]
     fn discovery_skips_links_oversize_and_incomplete_headers() {

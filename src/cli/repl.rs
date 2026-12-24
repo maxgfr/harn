@@ -1,7 +1,7 @@
 use super::{
     App,
     args::Result,
-    editor::{Input, Prompt, Tty},
+    editor::{Files, Input, Prompt, Tty},
     history, models, sessions,
 };
 use harn::auth::{self, Store};
@@ -40,9 +40,9 @@ Keys
   Up/Down move between lines, then recall prompts. Ctrl-R searches (Enter accepts, Esc cancels).
   Left/Right move, with Alt or Ctrl by word. Home/End or Ctrl-A/E move to either end of the line.
   Ctrl-U/K erase to the start/end, Ctrl-W erases the previous word. Paste preserves newlines.
-  / lists commands: Up/Down choose, Tab inserts, Enter runs, Esc closes the list.
+  / lists commands and @ project files: Up/Down choose, Tab inserts, Enter runs or inserts, Esc closes.
   Shift+Tab switches approvals between auto (the model decides) and ask.
-  @path.png (or .jpg, .gif, .webp) attaches an image.
+  @path.png (or .jpg, .gif, .webp) attaches an image; other files are named, not attached.
   During a turn, type and press Enter to steer the model; Esc or Ctrl-C cancels the turn.
   Ctrl-C clears input; twice within two seconds at the prompt exits.";
 
@@ -529,6 +529,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 },
                 commands,
                 about,
+                files: Files::new(app.opts.cwd.clone()),
                 footer: if rich { status_lines(app) } else { Vec::new() },
                 text: std::mem::take(&mut draft),
                 rich,
