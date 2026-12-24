@@ -602,7 +602,8 @@ impl Agent {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            self.meter.collect_helpers();
+            // Helpers of the last commands may have used up the budget.
+            self.meter.check()?;
             self.hooks
                 .check_trust()
                 .map_err(|e| ProviderError::new(e.to_string()))?;

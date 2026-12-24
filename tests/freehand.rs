@@ -873,6 +873,40 @@ fn helper_costs_join_the_session_cost_once() {
     assert_eq!(a.meter.session_cost(), None);
 }
 
+#[test]
+fn a_helper_that_uses_up_the_budget_stops_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("helpers.cost");
+    let requests = Rc::new(RefCell::new(0));
+    let (count, costs) = (requests.clone(), file.clone());
+    let mut a = agent(dir.path(), move |_| {
+        *count.borrow_mut() += 1;
+        if *count.borrow() == 1 {
+            return Ok(bash("a", &format!("echo 1.5 > '{}'", costs.display())));
+        }
+        Ok(done())
+    });
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    config.pricing.models.insert(
+        "test/model".into(),
+        serde_json::from_value(json!({"input":1,"output":1})).unwrap(),
+    );
+    a.meter.prices = Prices::new(&config, dir.path().into());
+    a.meter.max_cost_usd = Some(1.0);
+    a.meter.helpers_file = Some(file);
+    a.set_freehand(true).unwrap();
+    let e = a.prompt("go", &mut |_| {}).unwrap_err();
+    assert!(e.to_string().contains("reached --max-cost"), "{e}");
+    assert!(a.meter.budget_stopped);
+    assert_eq!(*requests.borrow(), 1);
+    // The helper's answer stays in the conversation.
+    assert!(a.messages.iter().any(|m| matches!(
+        &m.content[0],
+        Block::ToolResult { call_id, is_error: false, .. } if call_id == "a"
+    )));
+}
+
 fn chat_reply(text: &str) -> Vec<Value> {
     vec![
         json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}),
