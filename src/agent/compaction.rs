@@ -52,7 +52,7 @@ impl Agent {
             let limit = window.unwrap_or(history.len() as u64 / 8 + 256).max(1);
             max_tokens = max_tokens.min((limit / 4).clamp(1, u32::MAX as u64) as u32);
             let half = limit.saturating_sub(u64::from(max_tokens) + 128).max(1);
-            crate::tools::bash::limit_preview(&mut history, half as usize);
+            keep_ends(&mut history, half as usize);
         }
         let text = format!("{instruction}\n\nConversation:\n{history}");
         let mut status_only = |event| {
@@ -147,4 +147,20 @@ impl Agent {
         }
         Ok(())
     }
+}
+
+/// Keep the first and last `half` bytes. Bytes follow tokens more closely than
+/// characters do: a Chinese character takes three bytes and about one token.
+fn keep_ends(text: &mut String, half: usize) {
+    if text.len() <= half.saturating_mul(2) {
+        return;
+    }
+    let (mut head, mut tail) = (half, text.len() - half);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    text.replace_range(head..tail, "\n…[truncated]…\n");
 }

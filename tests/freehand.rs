@@ -1111,3 +1111,31 @@ fn bash_drops_the_oldest_outputs_when_the_spools_are_full() {
     assert!(!left(1) && !left(2) && left(3) && left(11));
     assert!(spools.join("notes.txt").exists());
 }
+
+#[test]
+fn a_summary_request_fits_the_window_in_any_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = json!({"source":"catalogs","fetched_at":0,"models":{"test/model":{"window":2000,"rates":{"input":1,"output":1},"source":"fixture"}}});
+    fs::write(dir.path().join("prices.json"), cache.to_string()).unwrap();
+    let summaries = Rc::new(RefCell::new(0));
+    let seen = summaries.clone();
+    let mut a = agent(dir.path(), move |req| {
+        if req.tools.is_empty() {
+            *seen.borrow_mut() += 1;
+            // Such scripts take about one token per character.
+            let text = history(req);
+            let wide = text.chars().filter(|c| !c.is_ascii()).count();
+            let size = wide + (text.chars().count() - wide) / 4;
+            assert!(size < 2000, "{size} tokens");
+            assert!(text.contains("最初") && text.contains("最後"));
+        }
+        Ok(done())
+    });
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    a.meter.prices = Prices::new(&config, dir.path().into());
+    a.set_freehand(true).unwrap();
+    let text = format!("最初{}最後", "漢字".repeat(3000));
+    a.prompt(text, &mut |_| {}).unwrap();
+    assert_eq!(*summaries.borrow(), 1);
+}
