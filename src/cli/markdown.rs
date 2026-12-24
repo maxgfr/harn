@@ -332,7 +332,7 @@ fn inline(text: &str, base: &str) -> String {
             out.push_str(&rest[1..end]);
             out.push_str(&restore(bold, italic, strike));
             used = end + 1;
-        } else if let Some((label, url, len)) = link(rest).filter(|_| c == '[') {
+        } else if let Some((label, url, len)) = (c == '[').then(|| link(rest)).flatten() {
             let after = restore(bold, italic, strike);
             out.push_str(&format!("{UNDERLINE}{label}{after}"));
             if url != label {
@@ -454,6 +454,15 @@ mod tests {
         assert!(out.contains("\x1b[3mem\x1b[0m"), "{out:?}");
         assert_eq!(plain(&out), "an em and snake_case_name, 2 * 3 * 4, *lit*\n");
         assert!(render(0, "~~old~~\n").contains("\x1b[9mold"));
+    }
+
+    #[test]
+    fn text_before_a_link_may_start_with_any_character() {
+        assert_eq!(
+            plain(&render(0, "Voilà : [le guide](https://x.dev)\n")),
+            "Voilà : le guide (https://x.dev)\n"
+        );
+        assert_eq!(plain(&render(0, "](()(\n")), "](()(\n");
     }
 
     #[test]
