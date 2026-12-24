@@ -145,6 +145,8 @@ impl Agent {
             && let Some(bytes) = f.edited(hash)?
         {
             match parse(&bytes) {
+                // Written by harn, which was stopped before it could record the hash.
+                Ok(own) if own.len() >= length && messages.starts_with(&own) => {}
                 Ok(mut edited) => {
                     let count = edited.len();
                     edited.extend_from_slice(tail);

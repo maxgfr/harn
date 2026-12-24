@@ -1164,3 +1164,26 @@ fn compact_works_on_a_conversation_the_server_refuses() {
         assert_eq!(sizes.borrow().len(), 2, "{:?}", sizes.borrow());
     }
 }
+
+#[test]
+fn a_context_file_that_harn_wrote_before_it_was_stopped_is_not_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let run = |prompt: &str| {
+        let mut a = agent(dir.path(), |_| Ok(done()));
+        a.resume(Session::open(&path).unwrap()).unwrap();
+        a.set_freehand(true).unwrap();
+        a.prompt(prompt, &mut |_| {}).unwrap();
+        a.messages
+    };
+    run("first goal");
+    // Stopped after writing the context file, before recording it.
+    let transcript = fs::read_to_string(&path).unwrap();
+    let (kept, last) = transcript.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains(r#""saved""#), "{last}");
+    fs::write(&path, format!("{kept}\n")).unwrap();
+    let text = serde_json::to_string(&run("second goal")).unwrap();
+    assert!(!text.contains("loaded your edited context"), "{text}");
+    assert_eq!(text.matches("first goal").count(), 1);
+}
