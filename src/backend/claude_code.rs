@@ -20,6 +20,12 @@ pub struct ClaudeCode {
     config: ClaudeCodeConfig,
     strip_api_key: bool,
     pub session_id: Option<String>,
+    /// Effort level for `--effort`; Claude Code chooses when unset.
+    pub effort: Option<String>,
+    /// What the next prompt may cost, for `--max-budget-usd`.
+    pub budget_usd: Option<f64>,
+    /// What a failed prompt used and answered before it failed.
+    pub(crate) failed: Option<Box<Turn>>,
     warned: bool,
 }
 
@@ -48,6 +54,9 @@ impl ClaudeCode {
             config,
             strip_api_key,
             session_id: None,
+            effort: None,
+            budget_usd: None,
+            failed: None,
             warned: false,
         }
     }
@@ -74,6 +83,8 @@ impl ClaudeCode {
             self.strip_api_key,
         )
         .with_bin(self.bin.clone());
+        backend.effort = self.effort.clone();
+        backend.budget_usd = self.budget_usd;
         backend.prompt(model, cwd, text, cancel, on)
     }
 
@@ -85,11 +96,16 @@ impl ClaudeCode {
         cancel: &AtomicBool,
         on: &mut dyn FnMut(AgentEvent),
     ) -> Result<Turn, ProviderError> {
-        if !self.warned && !self.strip_api_key && std::env::var_os("ANTHROPIC_API_KEY").is_some() {
-            eprintln!(
-                "Warning: claude may bill ANTHROPIC_API_KEY instead of your subscription; use --claude-strip-api-key to remove it from the child environment."
-            );
-            self.warned = true;
+        self.failed = None;
+        if !std::mem::replace(&mut self.warned, true) {
+            if !self.strip_api_key && std::env::var_os("ANTHROPIC_API_KEY").is_some() {
+                eprintln!(
+                    "Warning: claude may bill ANTHROPIC_API_KEY instead of your subscription; use --claude-strip-api-key to remove it from the child environment."
+                );
+            }
+            if redirected() {
+                eprintln!("Warning: {REDIRECTED}.");
+            }
         }
         for arg in &self.config.args {
             let name = arg.split('=').next().unwrap_or(arg);
@@ -129,15 +145,25 @@ impl ClaudeCode {
             &model.model,
             "--permission-mode",
             &self.config.permission_mode,
-        ])
-        .args(&self.config.args)
-        .current_dir(cwd)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        ]);
+        if let Some(level) = &self.effort {
+            let level = match level.as_str() {
+                "none" | "minimal" => "low",
+                level => level,
+            };
+            cmd.args(["--effort", level]);
+        }
+        cmd.args(&self.config.args)
+            .current_dir(cwd)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(id) = &self.session_id {
             cmd.args(["--resume", id]);
+        }
+        if let Some(usd) = self.budget_usd {
+            cmd.args(["--max-budget-usd", &usd.to_string()]);
         }
         if self.strip_api_key {
             cmd.env_remove("ANTHROPIC_API_KEY");
@@ -164,23 +190,41 @@ impl ClaudeCode {
         let status = child
             .wait()
             .map_err(|_| error("could not wait for claude"))?;
-        let tail = result?;
-        if !cancel.load(Ordering::Relaxed) && (!status.success() || !state.completed) {
-            return Err(error(format!(
-                "claude CLI exited without a successful result: {}",
-                String::from_utf8_lossy(&tail).trim()
-            )));
-        }
+        let cancelled = cancel.load(Ordering::Relaxed);
+        let failure = match result {
+            Err(e) => Some(e),
+            Ok(tail) if !cancelled && (!status.success() || !state.completed) => {
+                Some(error(format!(
+                    "claude CLI exited without a successful result: {}",
+                    String::from_utf8_lossy(&tail).trim()
+                )))
+            }
+            Ok(_) => None,
+        };
         let mut message = Message::assistant(model);
-        if !state.text.is_empty() {
-            message.content.push(Block::Text { text: state.text });
+        state.answers.push(state.text);
+        state.answers.retain(|text| !text.is_empty());
+        if !state.answers.is_empty() {
+            let text = state.answers.join("\n\n");
+            message.content.push(Block::Text { text });
         }
         message.usage = state.usage;
-        message.stop_reason = Some(if cancel.load(Ordering::Relaxed) {
+        message.stop_reason = Some(if failure.is_some() {
+            StopReason::Error
+        } else if cancelled {
             StopReason::Aborted
         } else {
             StopReason::Stop
         });
+        if let Some(e) = failure {
+            self.failed = state.cost.filter(|n| *n > 0.0).map(|cost| {
+                Box::new(Turn {
+                    message,
+                    cost: Some(cost),
+                })
+            });
+            return Err(e);
+        }
         on(AgentEvent::Provider(Event::Done(message.clone())));
         Ok(Turn {
             message,
@@ -189,8 +233,23 @@ impl ClaudeCode {
     }
 }
 
+pub const REDIRECTED: &str = "ANTHROPIC_BASE_URL is set, so claude sends its requests there instead of using your Claude plan";
+
+/// Whether the environment sends Claude Code to another server.
+pub fn redirected() -> bool {
+    std::env::var("ANTHROPIC_BASE_URL").is_ok_and(|url| {
+        let url = url.trim().trim_end_matches('/');
+        !url.is_empty() && url != "https://api.anthropic.com"
+    })
+}
+
 #[derive(Default)]
 struct Stream {
+    /// Answers of the turns before the current one. Background work that ends
+    /// after an answer starts another turn.
+    answers: Vec<String>,
+    /// The next text belongs to another answer than the text shown before.
+    separate: bool,
     text: String,
     live_text: String,
     partial: HashMap<String, HashSet<u64>>,
@@ -202,6 +261,9 @@ struct Stream {
 
 impl Stream {
     fn text(&mut self, text: &str, on: &mut dyn FnMut(AgentEvent)) {
+        if std::mem::take(&mut self.separate) {
+            on(AgentEvent::Provider(Event::TextDelta("\n\n".into())));
+        }
         on(AgentEvent::Provider(Event::TextDelta(text.into())));
     }
 
@@ -285,6 +347,16 @@ impl Stream {
                 }
             }
             Some("result") if parent.is_empty() => {
+                // Usage is for one turn, the cost for the whole conversation.
+                let u = &v["usage"];
+                let usage = self.usage.get_or_insert_default();
+                *usage += Usage {
+                    input: u["input_tokens"].as_u64().unwrap_or(0),
+                    output: u["output_tokens"].as_u64().unwrap_or(0),
+                    cache_read: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+                    cache_write: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+                };
+                self.cost = v["total_cost_usd"].as_f64().or(self.cost);
                 if v["is_error"] == true || v["subtype"] != "success" {
                     let msg = v["errors"]
                         .as_array()
@@ -294,14 +366,6 @@ impl Stream {
                         .unwrap_or("claude CLI reported an error");
                     return Err(error(msg));
                 }
-                let u = &v["usage"];
-                self.usage = Some(Usage {
-                    input: u["input_tokens"].as_u64().unwrap_or(0),
-                    output: u["output_tokens"].as_u64().unwrap_or(0),
-                    cache_read: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
-                    cache_write: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-                });
-                self.cost = v["total_cost_usd"].as_f64();
                 if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) {
                     if self.text != text && self.live_text != text {
                         self.text(text, on);
@@ -310,6 +374,9 @@ impl Stream {
                 } else if !self.live_text.is_empty() {
                     self.text = std::mem::take(&mut self.live_text);
                 }
+                self.live_text.clear();
+                self.separate = !self.text.is_empty();
+                self.answers.push(std::mem::take(&mut self.text));
                 self.completed = true;
             }
             Some("error") => {

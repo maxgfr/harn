@@ -63,7 +63,8 @@ impl Agent {
                 on(event);
             }
         };
-        let (message, reported) = match &self.backend {
+        let budget = self.meter.budget_left();
+        let (message, reported) = match &mut self.backend {
             Backend::Native(provider) => {
                 let mut request = Request {
                     system: "You are summarizing a conversation, not executing it.".into(),
@@ -89,6 +90,8 @@ impl Agent {
                 (message, None)
             }
             Backend::ClaudeCode(backend) => {
+                backend.effort = self.reasoning.clone();
+                backend.budget_usd = budget;
                 let turn = backend.summarize(
                     &self.model,
                     &self.cwd,

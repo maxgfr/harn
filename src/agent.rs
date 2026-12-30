@@ -493,15 +493,20 @@ impl Agent {
                     parts.insert(at, &text);
                     parts.join("\n\n")
                 };
+                backend.effort = self.reasoning.clone();
+                backend.budget_usd = self.meter.budget_left();
                 let result = backend.prompt(&self.model, &self.cwd, &prompt, &self.cancel, on);
+                let failed = backend.failed.take();
                 if backend.session_id != previous
                     && let (Some(session), Some(id)) = (&self.session, &backend.session_id)
                 {
                     session.append_claude_session(id).map_err(storage_error)?;
                 }
-                let turn = match result {
-                    Ok(turn) => turn,
-                    Err(e) => {
+                // A failed prompt was paid for too.
+                let (turn, failure) = match (result, failed) {
+                    (Ok(turn), _) => (turn, None),
+                    (Err(e), Some(turn)) => (*turn, Some(e)),
+                    (Err(e), None) => {
                         on(AgentEvent::Error(e.to_string()));
                         return Err(e);
                     }
@@ -518,7 +523,12 @@ impl Agent {
                     compact(usage.cache_read),
                     compact(usage.output)
                 );
-                return self.end_turn(1, usage, None, status, on);
+                self.end_turn(1, usage, None, status, on)?;
+                if let Some(e) = failure {
+                    on(AgentEvent::Error(e.to_string()));
+                    return Err(e);
+                }
+                return Ok(());
             }
         };
         let result = self.native_turns(on);

@@ -75,6 +75,12 @@ impl Meter {
             .sum::<f64>();
     }
 
+    /// What the session may still cost, when it has a limit.
+    pub(super) fn budget_left(&self) -> Option<f64> {
+        let spent = self.session_cost()?;
+        self.max_cost_usd.map(|limit| (limit - spent).max(0.0))
+    }
+
     /// Session usage so far, the last request's prompt tokens and the model's
     /// context window when known.
     pub fn context(&self, model: &ModelRef) -> (Usage, u64, Option<u64>) {

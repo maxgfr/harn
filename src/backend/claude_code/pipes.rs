@@ -34,6 +34,12 @@ fn ready(result: io::Result<usize>) -> Result<Option<usize>, ProviderError> {
     }
 }
 
+/// Longest silence while Claude works. It reports on a running tool every 30 seconds.
+const SILENCE: Duration = Duration::from_secs(300);
+/// Longest silence after an answer: Claude stays, without a word, until the work it
+/// left in the background ends, and enforces its own limits on that work.
+const BACKGROUND: Duration = Duration::from_secs(3 * 60 * 60);
+
 pub(super) fn run(
     child: &mut Child,
     prompt: &str,
@@ -52,13 +58,14 @@ pub(super) fn run(
     let mut total = 0usize;
     let mut records = 0usize;
     let mut last = Instant::now();
-    let mut finished = None;
+    let mut answered = false;
+    let mut exit = None;
     let mut chunk = [0; 16384];
     loop {
         if cancel.load(Ordering::Acquire) {
             return Ok(tail);
         }
-        if last.elapsed() > Duration::from_secs(300) {
+        if last.elapsed() > if answered { BACKGROUND } else { SILENCE } {
             return Err(error("claude CLI idle timeout"));
         }
         let exited = child
@@ -83,10 +90,6 @@ pub(super) fn run(
         }
         let read = ready(output.read(&mut chunk))?;
         if let Some(n) = read.filter(|n| *n > 0) {
-            total += n;
-            if total > 32 * 1024 * 1024 {
-                return Err(error("claude response exceeds 32 MiB"));
-            }
             progress = true;
             for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
                 if line.len() + part.len() > 8 * 1024 * 1024 {
@@ -96,14 +99,20 @@ pub(super) fn run(
                 if line.ends_with(b"\n") {
                     if !line.iter().all(u8::is_ascii_whitespace) {
                         records += 1;
+                        total += line.len();
+                        if total > 32 * 1024 * 1024 {
+                            return Err(error("claude response exceeds 32 MiB"));
+                        }
                         if records > 100_000 {
                             return Err(error("too many claude response records"));
                         }
-                        let v = serde_json::from_slice(&line)
+                        let v: Value = serde_json::from_slice(&line)
                             .map_err(|_| error("invalid claude stream-json event"))?;
-                        if event(&v)? {
-                            finished.get_or_insert_with(Instant::now);
+                        // The limits are for one message. A run has any number of them.
+                        if v["type"] != "stream_event" {
+                            (total, records) = (0, 0);
                         }
+                        answered = event(&v)?;
                     }
                     line.clear();
                 }
@@ -116,9 +125,10 @@ pub(super) fn run(
                 }
                 return Ok(tail);
             }
-            finished.get_or_insert_with(Instant::now);
+            exit.get_or_insert_with(Instant::now);
         }
-        if finished.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+        // Something the CLI started may hold its pipes open.
+        if exit.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
             return Err(error("claude CLI did not finish promptly"));
         }
         if progress {

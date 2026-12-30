@@ -228,7 +228,6 @@ struct App {
     config: Config,
     model: ModelRef,
     reasoning: Option<String>,
-    warned_claude_reasoning: bool,
     warned_claude_freehand: bool,
     warned_claude_sandbox: bool,
     sandbox: SandboxMode,
@@ -518,12 +517,6 @@ impl App {
 
     fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
         if self.model.provider == "claude-code" {
-            if self.reasoning.is_some() && !self.warned_claude_reasoning {
-                eprintln!(
-                    "Note: Claude Code manages its own thinking; ignoring harn's reasoning setting."
-                );
-                self.warned_claude_reasoning = true;
-            }
             if self.sandbox != SandboxMode::Off && !self.warned_claude_sandbox {
                 output::status(
                     "[harn] Claude Code manages its own sandbox. harn's sandbox and network flags apply only to native tools.",
@@ -941,7 +934,6 @@ pub fn run() -> Result<ExitCode> {
         config,
         model,
         reasoning,
-        warned_claude_reasoning: false,
         warned_claude_freehand: false,
         warned_claude_sandbox: false,
         sandbox,
