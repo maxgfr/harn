@@ -27,7 +27,6 @@ use harn::{
 };
 use std::{
     io::{self, IsTerminal, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     process::ExitCode,
     sync::{
@@ -228,7 +227,6 @@ struct App {
     config: Config,
     model: ModelRef,
     reasoning: Option<String>,
-    warned_claude_reasoning: bool,
     warned_claude_freehand: bool,
     warned_claude_sandbox: bool,
     sandbox: SandboxMode,
@@ -252,6 +250,8 @@ struct App {
     depth: usize,
     /// Lines typed during a turn, shared with every agent of this session.
     steer: Arc<Mutex<Vec<String>>>,
+    /// Text the next prompt starts with.
+    draft: String,
 }
 
 /// Deepest helper run: a helper may start helpers, theirs may not.
@@ -335,6 +335,7 @@ impl App {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
             }
             agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
+            agent.meter.report_file = std::env::var_os("HARN_COST_FILE").map(Into::into);
             agent.steer = self.steer.clone();
             if matches!(agent.backend, Backend::Native(_)) {
                 self.helper_env(&mut agent);
@@ -402,7 +403,10 @@ impl App {
         }
         session.claim()?;
         let (_, messages, model, _) = session.load()?;
-        if let Some(mode) = session_mode(&session)? {
+        // Like at startup, an explicit tool list wins over the recorded mode.
+        if self.opts.tools.is_none()
+            && let Some(mode) = session_mode(&session)?
+        {
             self.opts.freehand = mode;
         }
         if let Some(agent) = &mut self.agent {
@@ -432,7 +436,10 @@ impl App {
         let mut env = vec![("HARN_DEPTH".to_string(), (self.depth + 1).to_string())];
         // The first helper to finish creates the spool directory.
         let spool = &agent.tool_ctx.spool_dir;
-        let room = self.depth < MAX_DEPTH && spool.is_absolute();
+        // The sandbox of the shell keeps a helper from harn's home, and maybe from
+        // the network. It could not start there.
+        let room =
+            self.depth < MAX_DEPTH && spool.is_absolute() && agent.tool_ctx.sandbox.is_none();
         if let (true, Ok(exe)) = (room, std::env::current_exe()) {
             let file = spool.join("helpers.cost");
             env.push(("HARN".into(), exe.to_string_lossy().into_owned()));
@@ -487,6 +494,20 @@ impl App {
         Ok(())
     }
 
+    /// Select the native runtime mode and record it, so a resume without another
+    /// prompt keeps it too.
+    fn set_mode(&mut self, freehand: bool) -> Result<()> {
+        if self.opts.freehand != freehand
+            && self.model.provider != "claude-code"
+            && let Some(session) = self.session()
+            && !session.load()?.1.is_empty()
+        {
+            session.append_mode(freehand)?;
+        }
+        self.opts.freehand = freehand;
+        Ok(())
+    }
+
     fn set_reasoning(&mut self, level: &str) -> Result<()> {
         harn::config::validate_reasoning(level)?;
         self.reasoning = Some(level.into());
@@ -516,14 +537,33 @@ impl App {
         Ok(())
     }
 
+    /// Run a turn while the terminal watches for Esc and typed lines.
+    fn watched_turn(
+        &mut self,
+        tty: Option<&mut editor::Tty>,
+        text: &str,
+        compact: bool,
+    ) -> Result<ExitCode> {
+        let Some(tty) = tty else {
+            return self.turn(text, compact);
+        };
+        let steerable = !compact
+            && self
+                .agent
+                .as_ref()
+                .map_or(self.model.provider != "claude-code", |a| a.steerable());
+        let steer = self.steer.clone();
+        let turn = tty.watch(steerable.then_some(&*steer), || self.turn(text, compact));
+        // Lines the model never read return to the prompt.
+        let unread = std::mem::take(&mut *steer.lock().unwrap_or_else(|e| e.into_inner()));
+        if !unread.is_empty() {
+            self.draft = unread.join("\n");
+        }
+        turn
+    }
+
     fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
         if self.model.provider == "claude-code" {
-            if self.reasoning.is_some() && !self.warned_claude_reasoning {
-                eprintln!(
-                    "Note: Claude Code manages its own thinking; ignoring harn's reasoning setting."
-                );
-                self.warned_claude_reasoning = true;
-            }
             if self.sandbox != SandboxMode::Off && !self.warned_claude_sandbox {
                 output::status(
                     "[harn] Claude Code manages its own sandbox. harn's sandbox and network flags apply only to native tools.",
@@ -537,14 +577,15 @@ impl App {
                 self.warned_claude_freehand = true;
             }
         }
+        let signals = self.signals.clone();
+        // From here on Esc and Ctrl-C cancel the turn, during the snapshot too.
+        signals.begin();
         let before = (self.interactive && !compact)
             .then(|| undo::snapshot(&self.opts.cwd))
             .flatten();
         let json = self.opts.json;
         let quiet = self.opts.quiet;
         let clear = self.clear;
-        let signals = self.signals.clone();
-        signals.begin();
         let agent = match self.ensure_agent() {
             Ok(agent) => agent,
             Err(e) => {
@@ -570,7 +611,7 @@ impl App {
             eprintln!("harn: turn cancelled");
         }
         agent.meter.prices.poll(false);
-        agent.meter.collect_helpers();
+        let _ = agent.collect_helpers();
         let undo = before.and_then(|before| {
             let home = harn::config::harn_home().ok();
             undo::finish(before, home.as_deref())
@@ -593,6 +634,28 @@ impl App {
             ExitCode::SUCCESS
         })
     }
+}
+
+/// Read standard input to its end. Next to a prompt it is optional, and some callers
+/// leave it open without ever writing to it.
+fn read_piped(prompted: bool) -> Result<String> {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    let mut stdin = io::stdin();
+    if prompted && !editor::ready(&stdin, 3_000) {
+        let file = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
+        // Agents and editors start commands on a socket. A shell pipe has a program at
+        // the other end, which can take its time.
+        if file.metadata()?.file_type().is_socket() {
+            output::status(
+                "[harn] standard input is open but empty; going on without it (add </dev/null to skip this wait)",
+            )?;
+            return Ok(String::new());
+        }
+        output::status("[harn] waiting for piped input (add </dev/null when there is none)")?;
+    }
+    let mut piped = String::new();
+    stdin.read_to_string(&mut piped)?;
+    Ok(piped)
 }
 
 fn hook_status(event: AgentEvent) {
@@ -853,8 +916,7 @@ pub fn run() -> Result<ExitCode> {
         .map(str::to_owned);
     let mut has_piped = false;
     if !repl && !io::stdin().is_terminal() {
-        let mut piped = String::new();
-        io::stdin().read_to_string(&mut piped)?;
+        let piped = read_piped(!text.trim().is_empty())?;
         if !piped.trim().is_empty() {
             has_piped = true;
             if !text.is_empty() {
@@ -941,7 +1003,6 @@ pub fn run() -> Result<ExitCode> {
         config,
         model,
         reasoning,
-        warned_claude_reasoning: false,
         warned_claude_freehand: false,
         warned_claude_sandbox: false,
         sandbox,
@@ -955,10 +1016,14 @@ pub fn run() -> Result<ExitCode> {
         clear: true,
         depth,
         steer: Default::default(),
+        draft: String::new(),
     };
     app.clear = app.config.display.as_deref() != Some("verbose");
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;
+    let mut tty = (repl && repl::use_editor())
+        .then(|| editor::Tty::new(app.signals.clone()))
+        .transpose()?;
     if let Some(name) = builtin.filter(|_| app.model.provider != "claude-code") {
         // /compact hands its text to the model. Others would act on it, as a path for instance.
         if has_piped && name != "/compact" {
@@ -967,15 +1032,15 @@ pub fn run() -> Result<ExitCode> {
             );
         }
         let mut failed = false;
-        keep_reading = repl::command(&mut app, &text, &mut failed, None)?;
+        keep_reading = repl::command(&mut app, &text, &mut failed, tty.as_mut())?;
         if failed {
             code = ExitCode::FAILURE;
         }
     } else if !text.trim().is_empty() {
-        code = app.turn(&text, false)?;
+        code = app.watched_turn(tty.as_mut(), &text, false)?;
     }
     if repl && keep_reading && !app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
-        let repl_code = repl::run(&mut app)?;
+        let repl_code = repl::run(&mut app, tty)?;
         if code == ExitCode::SUCCESS {
             code = repl_code;
         }
@@ -986,29 +1051,8 @@ pub fn run() -> Result<ExitCode> {
             &mut hook_status,
         );
         // A helper reports its cost, its own helpers' included, to its parent.
-        if let Some(path) = std::env::var_os("HARN_COST_FILE") {
-            agent.meter.collect_helpers();
-            let cost = agent.meter.session_cost();
-            if cost != Some(0.0) {
-                let cost = cost.map_or(harn::agent::UNKNOWN_COST.into(), |n| n.to_string());
-                use std::io::Write as _;
-                let path = std::path::PathBuf::from(path);
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(dir);
-                }
-                let file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .open(path);
-                if let Ok(mut file) = file {
-                    let _ = writeln!(file, "{cost}");
-                }
-            }
-        }
+        agent.collect_helpers()?;
+        agent.meter.report(true);
     }
     Ok(code)
 }

@@ -117,6 +117,31 @@ fn reports_error_and_cancels_group() {
 }
 
 #[test]
+fn another_server_behind_the_claude_route_is_announced() {
+    let bin =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    for (url, warned) in [
+        ("https://user:secret@example.com/anthropic", true),
+        ("https://api.anthropic.com/", false),
+        ("", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_harn"))
+            .env("HARN_HOME", dir.path().join("harn"))
+            .env("HARN_CLAUDE_BIN", &bin)
+            .env("ANTHROPIC_BASE_URL", url)
+            .current_dir(dir.path())
+            .args(["-m", "claude-code/sonnet", "--no-session", "hello"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.contains("ANTHROPIC_BASE_URL is set"), warned);
+        assert!(!stderr.contains("secret"));
+    }
+}
+
+#[test]
 fn cli_config_permission_override_and_api_key_flag() {
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
@@ -292,7 +317,7 @@ fn repl_interrupt_resets_cancel_flag() {
 }
 
 #[test]
-fn cli_reasoning_is_ignored_with_one_note_across_turns() {
+fn cli_reasoning_becomes_the_effort_level_of_each_turn() {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -342,16 +367,147 @@ fn cli_reasoning_is_ignored_with_one_note_across_turns() {
             .count(),
         1
     );
-    assert_eq!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .matches("Claude Code manages its own thinking")
-            .count(),
-        1
-    );
+    let args = fs::read_to_string(dir.path().join("all-args.txt")).unwrap();
+    let levels: Vec<_> = args.split("--effort\n").skip(1).collect();
+    assert_eq!(levels.len(), 2, "{args}");
+    assert!(levels[0].starts_with("high\n") && levels[1].starts_with("low\n"));
+}
+
+#[test]
+fn background_work_may_end_after_the_first_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let mut shown = String::new();
+    let mut total = Usage::default();
+    agent
+        .prompt("background", &mut |event| match event {
+            AgentEvent::Provider(Event::TextDelta(text)) => shown.push_str(&text),
+            AgentEvent::TurnEnd { usage, .. } => total = usage,
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(shown, "Started.\n\nFinished.");
+    let text = shown;
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    assert_eq!((total.input, total.output), (15, 3));
+    // The CLI reports a running total.
+    assert!((agent.meter.session_cost().unwrap() - 0.015).abs() < 1e-9);
+}
+
+#[test]
+fn a_long_run_may_stream_more_than_one_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.prompt("long-run", &mut |_| {}).unwrap();
+    let text = "Read it all.".into();
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+}
+
+#[test]
+fn effort_and_the_budget_left_reach_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let args = || fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    agent.prompt("first", &mut |_| {}).unwrap();
+    assert!(!args().contains("--effort") && !args().contains("--max-budget-usd"));
+    agent.reasoning = Some("xhigh".into());
+    agent.meter.max_cost_usd = Some(0.0223);
+    agent.prompt("second", &mut |_| {}).unwrap();
+    assert!(args().contains("--effort\nxhigh\n"));
+    let args = args();
+    let left = args.split("--max-budget-usd\n").nth(1).unwrap();
+    let left: f64 = left.lines().next().unwrap().parse().unwrap();
+    assert!((left - 0.01).abs() < 1e-9, "{left}");
+}
+
+#[test]
+fn a_failed_prompt_still_counts_what_it_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.meter.max_cost_usd = Some(0.025);
+    let mut done = String::new();
+    let error = agent
+        .prompt("budget", &mut |event| {
+            if let AgentEvent::Provider(Event::Done(message)) = event {
+                done = format!("{:?}", message.content);
+            }
+        })
+        .unwrap_err();
+    // The reason of the CLI, not the limit harn reached because of it.
+    assert!(error.to_string().contains("maximum budget"));
+    assert!(done.contains("Half done."), "{done}");
     let args = fs::read_to_string(dir.path().join("args.txt")).unwrap();
-    assert!(!args.contains("reasoning"));
-    assert!(!args.contains("thinking"));
+    assert!(args.contains("--max-budget-usd\n0.025\n"), "{args}");
+    assert!((agent.meter.session_cost().unwrap() - 0.03).abs() < 1e-9);
+    let text = "Half done.".into();
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    fs::remove_file(dir.path().join("args.txt")).unwrap();
+    let error = agent.prompt("more", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("--max-cost"), "{error}");
+    assert!(!dir.path().join("args.txt").exists());
+}
+
+#[test]
+fn a_failed_summary_still_counts_what_it_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.prompt("first", &mut |_| {}).unwrap();
+    let before = agent.messages.clone();
+    let error = agent.compact("fail", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("maximum budget"), "{error}");
+    assert_eq!(agent.messages, before);
+    assert!((agent.meter.session_cost().unwrap() - 0.0323).abs() < 1e-9);
+}
+
+#[test]
+fn a_turn_after_the_first_answer_needs_its_own_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let mut shown = String::new();
+    let error = agent
+        .prompt("background-lost", &mut |event| {
+            if let AgentEvent::Provider(Event::TextDelta(text)) = event {
+                shown.push_str(&text);
+            }
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("without a successful result"));
+    // The empty answer in between does not glue the texts together.
+    assert_eq!(shown, "Started.\n\nFinish");
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text: shown }]);
+}
+
+#[test]
+fn a_process_that_closed_its_output_is_not_awaited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let start = std::time::Instant::now();
+    let error = agent.prompt("closed-output", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("did not finish promptly"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn a_cancelled_prompt_keeps_its_text_and_the_known_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.meter.max_cost_usd = Some(1.0);
+    let cancel = agent.cancel.clone();
+    agent
+        .prompt("slow-text", &mut |event| {
+            if matches!(event, AgentEvent::Provider(Event::TextDelta(_))) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+    let text = "Partial".into();
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    agent
+        .cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // A limit used to end the session here, with an unknown cost.
+    agent.prompt("next", &mut |_| {}).unwrap();
+    assert!((agent.meter.session_cost().unwrap() - 0.0123).abs() < 1e-9);
 }
 
 #[test]

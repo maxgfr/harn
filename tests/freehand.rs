@@ -267,6 +267,42 @@ fn compacts_once_above_catalog_window_or_on_provider_overflow() {
 }
 
 #[test]
+fn automatic_compaction_keeps_the_request_word_for_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let seen = sent.clone();
+    let mut a = agent(dir.path(), move |req| {
+        let mut sent = seen.borrow_mut();
+        sent.push(history(req));
+        // The second and third prompts do not fit, whatever came before.
+        let turns = sent.iter().filter(|h| !h.contains("handoff")).count();
+        match req.tools.is_empty() || !matches!(turns, 2 | 4) {
+            true => Ok(done()),
+            false => Err(error("context_length_exceeded")),
+        }
+    });
+    a.set_freehand(true).unwrap();
+    a.prompt("sample ".repeat(20_000), &mut |_| {}).unwrap();
+    let request = "Rename only foo, and leave bar alone.";
+    a.prompt(request, &mut |_| {}).unwrap();
+    let last = "Now rename bar too.";
+    a.prompt(last, &mut |_| {}).unwrap();
+    let sent = sent.borrow();
+    for (at, request) in [(2, request), (5, last)] {
+        assert!(
+            sent[at].contains(&format!("not finished yet:\\n{request}")),
+            "{}",
+            sent[at]
+        );
+        let compacted = format!(
+            "compacted context at the model window limit. The user's current request, word for word:\\n{request}"
+        );
+        assert!(sent[at + 1].contains(&compacted), "{}", sent[at + 1]);
+        assert_eq!(sent[at + 1].matches(request).count(), 1);
+    }
+}
+
+#[test]
 fn wire_prefix_and_default_mode_roundtrip() {
     let tool = |id| {
         vec![
@@ -874,6 +910,92 @@ fn helper_costs_join_the_session_cost_once() {
 }
 
 #[test]
+fn helper_totals_survive_a_kill_and_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path,json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"}).to_string()+"\n").unwrap();
+    let open = || {
+        let mut a = agent(dir.path(), |_| Ok(done()));
+        a.meter.helpers_file = Some(dir.path().join("helpers.cost"));
+        a.resume(Session::open(&path).unwrap()).unwrap();
+        a
+    };
+    let mut a = open();
+    // Each line replaces the last total of the same helper. `b` was killed.
+    for lines in ["a 0.1\nb 0.2\n", "a 0.3\n"] {
+        fs::write(dir.path().join("helpers.cost"), lines).unwrap();
+        a.collect_helpers().unwrap();
+    }
+    assert_eq!(a.meter.session_cost(), Some(0.5));
+    drop(a);
+    let mut a = open();
+    assert_eq!(a.meter.session_cost(), Some(0.5));
+    fs::write(dir.path().join("helpers.cost"), "c unknown\n").unwrap();
+    a.collect_helpers().unwrap();
+    drop(a);
+    assert_eq!(open().meter.session_cost(), None);
+    let usage = Session::open(&path).unwrap().usage().unwrap();
+    assert_eq!(usage.len(), 3);
+    assert_eq!(usage[0].model.to_string(), "harn/helper");
+}
+
+#[test]
+fn a_helper_gets_what_is_left_of_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = 0;
+    let mut a = agent(dir.path(), move |req| {
+        turn += 1;
+        match turn {
+            1 => Ok(bash("a", "echo left=$HARN_MAX_COST")),
+            _ => {
+                let text = history(req);
+                assert!(text.contains("left=0.99989"), "{text}");
+                Ok(done())
+            }
+        }
+    });
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    config.pricing.models.insert(
+        "test/model".into(),
+        serde_json::from_value(json!({"input":1,"output":1})).unwrap(),
+    );
+    a.meter.prices = Prices::new(&config, dir.path().into());
+    a.meter.max_cost_usd = Some(1.0);
+    a.tool_ctx.extra_env = vec![("HARN_MAX_COST".into(), "1".into())];
+    a.set_freehand(true).unwrap();
+    a.prompt("go", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn a_cancelled_answer_keeps_the_session_cost_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = 0;
+    let mut a = agent(dir.path(), move |_| {
+        turn += 1;
+        let mut message = done();
+        if turn == 2 {
+            message.usage = None;
+            message.stop_reason = Some(StopReason::Aborted);
+        }
+        Ok(message)
+    });
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    config.pricing.models.insert(
+        "test/model".into(),
+        serde_json::from_value(json!({"input":1,"output":1})).unwrap(),
+    );
+    a.meter.prices = Prices::new(&config, dir.path().into());
+    a.meter.max_cost_usd = Some(1.0);
+    for prompt in ["one", "two", "three"] {
+        let before = a.meter.session_cost().unwrap();
+        a.prompt(prompt, &mut |_| {}).unwrap();
+        assert!(a.meter.session_cost().unwrap() > before, "{prompt}");
+    }
+}
+
+#[test]
 fn a_helper_that_uses_up_the_budget_stops_the_next_request() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("helpers.cost");
@@ -976,6 +1098,42 @@ fn project_notes_load_from_harn_home_and_are_capped() {
 }
 
 #[test]
+fn a_resumed_session_keeps_the_prompt_it_started_with() {
+    let home = tempfile::tempdir().unwrap();
+    let out = cli(home.path()).arg("notes").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let path = PathBuf::from(stderr.trim().rsplit_once(" at ").unwrap().1);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for before in ["", "build with make"] {
+        let (url, server) = mock::server(vec![
+            chat_reply("one"),
+            chat_reply("two"),
+            chat_reply("three"),
+        ]);
+        mock_config(home.path(), &url);
+        for (notes, args) in [
+            (before, &["-q", "hi"][..]),
+            ("build with cargo", &["-q", "-c", "again"]),
+            ("build with cargo", &["-q", "new session"]),
+        ] {
+            fs::write(&path, notes).unwrap();
+            fs::write(
+                home.path().join("APPEND_SYSTEM.md"),
+                format!("rule: {notes}"),
+            )
+            .unwrap();
+            let out = cli(home.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let prompts: Vec<_> = server.join().unwrap().iter().map(system).collect();
+        assert_eq!(prompts[0].contains("build with make"), !before.is_empty());
+        // The same bytes keep the provider's cache and Claude's thinking valid.
+        assert_eq!(prompts[0], prompts[1]);
+        assert!(prompts[2].contains("build with cargo"));
+    }
+}
+
+#[test]
 fn bash_can_start_helpers_up_to_two_levels_and_they_report_cost() {
     let home = tempfile::tempdir().unwrap();
     let probe = r#"printf 'depth=%s harn=%s model=%s file=%s' "$HARN_DEPTH" "${HARN:+set}" "$HARN_MODEL" "${HARN_COST_FILE:+set}"; printf ' home=%s' "${HARN_HOME:+set}""#;
@@ -1017,8 +1175,17 @@ fn bash_can_start_helpers_up_to_two_levels_and_they_report_cost() {
         assert!(result.contains(want), "{result}");
         if depth.is_some() {
             // The helper appended its own cost for its parent.
-            let reported: f64 = fs::read_to_string(&cost).unwrap().trim().parse().unwrap();
-            assert!(reported > 0.0);
+            // It says so after each turn, in case it is killed.
+            let report = fs::read_to_string(&cost).unwrap();
+            let totals: Vec<(&str, f64)> = report
+                .lines()
+                .map(|line| line.split_once(' ').unwrap())
+                .map(|(name, total)| (name, total.parse().unwrap()))
+                .collect();
+            assert_eq!(totals.len(), 3);
+            assert!(totals.iter().all(|(name, _)| *name == totals[0].0));
+            assert!(totals[0].1 > 0.0 && totals[1].1 > totals[0].1);
+            assert_eq!(totals[1].1, totals[2].1);
         }
     }
     let out = cli(home.path())

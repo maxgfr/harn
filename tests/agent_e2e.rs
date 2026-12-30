@@ -186,7 +186,7 @@ fn retry_after_partial_output_persists_only_success() {
         text_response("accepted"),
     ]);
     let output = cli(&dir, &url).args(["--json", "hello"]).output().unwrap();
-    assert!(String::from_utf8_lossy(&output.stderr).contains("[harn] retrying…"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("[harn] retrying ("));
     let events = json_events(output);
     assert_eq!(events.iter().filter(|e| e["type"] == "retry").count(), 1);
     assert_eq!(events.last().unwrap()["data"]["text"], "accepted");

@@ -842,3 +842,24 @@ fn hooks_screen_user_commands_and_their_output() {
     assert!(note.contains("withheld"), "{note}");
     assert!(!dir.path().join("spool").exists());
 }
+
+#[test]
+fn the_size_of_the_history_counts_only_what_is_sent() {
+    let model: ModelRef = "test/model".parse().unwrap();
+    let mut answer = Message::assistant(&model);
+    answer.content = vec![Block::Text {
+        text: "a".repeat(400),
+    }];
+    let size = freehand::history_tokens(std::slice::from_ref(&answer), &model);
+    assert!((100..130).contains(&size), "{size}");
+    // harn's own records about the answer are not sent.
+    answer.usage = Some(Usage::default());
+    answer.replay = Some(crate::message::Replay {
+        api: "x".repeat(4_000),
+        ..Default::default()
+    });
+    assert_eq!(
+        freehand::history_tokens(std::slice::from_ref(&answer), &model),
+        size
+    );
+}

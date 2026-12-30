@@ -18,10 +18,19 @@ pub struct Meter {
     /// Cost reported by helper runs so far, part of the session cost.
     pub helpers_usd: f64,
     /// A helper could not price its own work, so the session cost is unknown.
-    helpers_unknown: bool,
+    pub(super) helpers_unknown: bool,
+    /// The last total each helper reported.
+    helpers: std::collections::BTreeMap<String, f64>,
+    /// Helper costs the session file does not have yet.
+    unsaved_helpers: Vec<Option<f64>>,
+    /// Where this run reports its own cost, when another run started it.
+    pub report_file: Option<std::path::PathBuf>,
+    report_name: String,
     pub(super) turns: Vec<TurnUsage>,
     pub(super) claude_total: f64,
     pub(super) prompt_start: usize,
+    /// `helpers_usd` before the current prompt.
+    helpers_start: f64,
 }
 
 impl Meter {
@@ -45,7 +54,10 @@ impl Meter {
         if self.turns.len() == self.prompt_start {
             return (None, None);
         }
-        self.total(&self.turns[self.prompt_start..])
+        let (usd, source) = self.total(&self.turns[self.prompt_start..]);
+        let helpers = self.helpers_usd - self.helpers_start;
+        let usd = usd.filter(|_| !self.helpers_unknown);
+        (usd.map(|n| n + helpers), source.filter(|_| usd.is_some()))
     }
 
     pub fn session_cost(&self) -> Option<f64> {
@@ -55,7 +67,8 @@ impl Meter {
             .map(|n| n + self.helpers_usd)
     }
 
-    /// Add the costs helper runs reported since the last call.
+    /// Add the costs helper runs reported since the last call: a plain cost, or
+    /// the name of a helper and its total so far, repeated while it works.
     pub fn collect_helpers(&mut self) {
         let Some(path) = &self.helpers_file else {
             return;
@@ -67,12 +80,72 @@ impl Meter {
         }
         let text = std::fs::read_to_string(&taken).unwrap_or_default();
         let _ = std::fs::remove_file(&taken);
-        self.helpers_unknown |= text.lines().any(|line| line.trim() == UNKNOWN_COST);
-        self.helpers_usd += text
-            .lines()
-            .filter_map(|line| line.trim().parse::<f64>().ok())
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .sum::<f64>();
+        let (mut added, mut unknown) = (0.0, false);
+        for line in text.lines() {
+            let (name, cost) = line.trim().rsplit_once(' ').unwrap_or(("", line.trim()));
+            if cost == UNKNOWN_COST {
+                unknown = true;
+            } else if let Some(n) = cost
+                .parse()
+                .ok()
+                .filter(|n: &f64| n.is_finite() && *n >= 0.0)
+            {
+                let before = match name {
+                    "" => 0.0,
+                    name => self.helpers.insert(name.into(), n).unwrap_or(0.0),
+                };
+                added += (n - before).max(0.0);
+            }
+        }
+        self.helpers_usd += added;
+        self.helpers_unknown |= unknown;
+        if added > 0.0 {
+            self.unsaved_helpers.push(Some(added));
+        }
+        if unknown {
+            self.unsaved_helpers.push(None);
+        }
+    }
+
+    /// Tell the run that started this one what it cost so far, so that nothing is
+    /// lost if it is killed. Only the last word may be that the cost is unknown.
+    pub fn report(&mut self, finished: bool) {
+        let cost = self.session_cost();
+        let Some(path) = &self.report_file else {
+            return;
+        };
+        if cost == Some(0.0) || (cost.is_none() && !finished) {
+            return;
+        }
+        if self.report_name.is_empty() {
+            self.report_name = crate::session::run_id();
+        }
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir);
+        }
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path);
+        if let Ok(mut file) = file {
+            let cost = cost.map_or(UNKNOWN_COST.into(), |n| n.to_string());
+            // One write, so lines of several helpers never mix.
+            let _ = std::io::Write::write_all(
+                &mut file,
+                format!("{} {cost}\n", self.report_name).as_bytes(),
+            );
+        }
+    }
+
+    /// What the session may still cost, when it has a limit.
+    pub(super) fn budget_left(&self) -> Option<f64> {
+        let spent = self.session_cost()?;
+        self.max_cost_usd.map(|limit| (limit - spent).max(0.0))
     }
 
     /// Session usage so far, the last request's prompt tokens and the model's
@@ -112,6 +185,7 @@ impl Meter {
 impl Agent {
     pub(super) fn begin_meter(&mut self) -> Result<(), ProviderError> {
         self.meter.prompt_start = self.meter.turns.len();
+        self.meter.helpers_start = self.meter.helpers_usd;
         self.meter.budget_stopped = false;
         self.flush_pending_results()?;
         self.meter.prices.prepare(&self.model);
@@ -119,7 +193,57 @@ impl Agent {
             self.meter.prices.prepare(&t.model);
         }
         self.meter.prices.poll(false);
-        self.meter.check()
+        self.check_budget()
+    }
+
+    pub(super) fn check_budget(&mut self) -> Result<(), ProviderError> {
+        let checked = self.meter.check();
+        self.save_helpers()?;
+        checked
+    }
+
+    /// A helper started now may use what is left, not the whole budget again.
+    pub(super) fn share_budget(&mut self) {
+        if let Some(left) = self.meter.budget_left() {
+            let env = self.tool_ctx.extra_env.iter_mut();
+            for (_, value) in env.filter(|(name, _)| name == "HARN_MAX_COST") {
+                *value = left.to_string();
+            }
+        }
+    }
+
+    /// Add what helpers cost since the last call to the session.
+    pub fn collect_helpers(&mut self) -> Result<(), ProviderError> {
+        self.meter.collect_helpers();
+        self.save_helpers()
+    }
+
+    fn save_helpers(&mut self) -> Result<(), ProviderError> {
+        for usd in std::mem::take(&mut self.meter.unsaved_helpers) {
+            if let Some(s) = &self.session {
+                s.append_helper(usd).map_err(storage_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The server only reports usage at the end of an answer. Estimate that of a
+    /// cancelled one, or the session cost would be unknown from then on.
+    pub(super) fn interrupted_usage(&self, req: &Request, answer: &Message) -> Usage {
+        let prefix = req.system.len().div_ceil(4) as u64 + freehand::tokens(&req.tools);
+        let input = prefix + freehand::history_tokens(&self.messages, &self.model);
+        let last = self.meter.turns.last();
+        let cached = last
+            .filter(|t| t.model == self.model)
+            .and_then(|t| t.usage)
+            .map_or(0, Usage::total_input)
+            .min(input);
+        Usage {
+            input: input - cached,
+            cache_read: cached,
+            output: freehand::history_tokens(std::slice::from_ref(answer), &self.model),
+            ..Default::default()
+        }
     }
 
     fn usage_record(&self, usage: Option<Usage>, reported_usd: Option<f64>) -> TurnUsage {
@@ -216,7 +340,9 @@ impl Agent {
             cost_source: cost.map(|(_, s)| s.to_owned()),
             session_cost_usd,
         });
-        if let Err(error) = self.meter.check() {
+        let checked = self.check_budget();
+        self.meter.report(false);
+        if let Err(error) = checked {
             self.flush_pending_results()?;
             return Err(error);
         }

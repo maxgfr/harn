@@ -28,8 +28,12 @@ type Result<T> = std::result::Result<T, ProviderError>;
 fn error(msg: impl Into<String>) -> ProviderError {
     ProviderError::new(msg)
 }
-fn disk(_: io::Error) -> ProviderError {
-    error("could not access harn credential storage")
+fn disk(e: io::Error) -> ProviderError {
+    // The kind says why, and never quotes the file.
+    error(format!(
+        "could not access harn credential storage: {}",
+        e.kind()
+    ))
 }
 fn need_login() -> ProviderError {
     error("ChatGPT sign-in required; run harn login chatgpt")
@@ -399,6 +403,15 @@ impl ChatGptSession {
                     account.clear();
                     self.store.save(&data)?;
                     return Err(need_login());
+                }
+                // The token is renewed five minutes early. Until it really
+                // expires, a failed renewal is no reason to stop.
+                Err(_)
+                    if !account.access_token.is_empty()
+                        && account.expires_at > now().saturating_add(30)
+                        && rejected != Some(account.access_token.as_str()) =>
+                {
+                    return Ok(account.access_token.clone());
                 }
                 Err(e) => return Err(e.into_provider("ChatGPT refresh failed")),
             }

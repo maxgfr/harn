@@ -32,12 +32,24 @@ pub(super) fn token_endpoint() -> String {
 pub(super) struct Failure {
     pub status: Option<u16>,
     pub terminal: bool,
+    pub retry_after: Option<Duration>,
 }
 
 impl Failure {
+    fn new(status: Option<u16>) -> Self {
+        Self {
+            status,
+            terminal: false,
+            retry_after: None,
+        }
+    }
+
     pub fn into_provider(self, message: &str) -> ProviderError {
         let mut e = ProviderError::new(message);
         e.status = self.status;
+        e.retry_after = self.retry_after;
+        // Without a status the server was never reached.
+        e.set_transient(self.status.is_none());
         e
     }
 }
@@ -50,8 +62,8 @@ pub(super) fn agent() -> ureq::Agent {
     builder
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_resolve(Some(Duration::from_secs(3)))
-        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into()
@@ -60,15 +72,17 @@ pub(super) fn agent() -> ureq::Agent {
 fn response(
     result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Value, Failure> {
-    let mut res = result.map_err(|_| Failure {
-        status: None,
-        terminal: false,
-    })?;
+    let mut res = result.map_err(|_| Failure::new(None))?;
     let status = res.status().as_u16();
-    let body = res.body_mut().read_to_string().map_err(|_| Failure {
-        status: Some(status),
-        terminal: false,
-    })?;
+    let retry_after = res
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| crate::provider::retry_delay(v, std::time::SystemTime::now()));
+    let body = res
+        .body_mut()
+        .read_to_string()
+        .map_err(|_| Failure::new(Some(status)))?;
     let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     if (200..300).contains(&status) {
         return Ok(json);
@@ -89,6 +103,7 @@ fn response(
     Err(Failure {
         status: Some(status),
         terminal,
+        retry_after,
     })
 }
 
@@ -125,16 +140,12 @@ pub(super) fn revoke(account: &Account) -> bool {
             None,
         )
         .and_then(|v| {
-            let endpoint = v["revocation_endpoint"].as_str().ok_or(Failure {
-                status: Some(400),
-                terminal: false,
-            })?;
+            let endpoint = v["revocation_endpoint"]
+                .as_str()
+                .ok_or(Failure::new(Some(400)))?;
             // Do not send credentials to an unrelated origin from discovery.
             if !endpoint.starts_with(&format!("{}/", auth_base())) {
-                return Err(Failure {
-                    status: Some(400),
-                    terminal: false,
-                });
+                return Err(Failure::new(Some(400)));
             }
             post(
                 endpoint,

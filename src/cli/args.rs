@@ -88,9 +88,9 @@ Examples:
   harn -c
   harn -m chatgpt/gpt-6.2-sol --reasoning high 'Explain this project'
   harn -m openai/gpt-6.2-sol 'Explain this project'
-  harn -m anthropic/claude-sonnet-5-5 'Explain this project'
-  harn -m anthropic/claude-opus-5-5 'Explain this project'
-  harn -m openrouter/anthropic/claude-sonnet-5.5 'Explain this project'
+  harn -m anthropic/claude-sonnet-5-6 'Explain this project'
+  harn -m anthropic/claude-opus-5-6 'Explain this project'
+  harn -m openrouter/anthropic/claude-sonnet-5.6 'Explain this project'
   harn -m claude-code/sonnet 'Explain this project'
   harn -m ollama/qwen3 'Explain this project'
   cat task.txt | harn --json
@@ -117,7 +117,8 @@ A list completes /commands and @files while you type. !COMMAND runs a shell comm
 /diff shows and /undo restores files changed by the last turn (git repositories).
 @path.png (or .jpg, .gif, .webp) in a prompt attaches the image on native routes; quote a path
 with spaces: @\"my shot.png\".
-Piped stdin is combined with prompt arguments and never runs a / command (see --repl). Esc or Ctrl-C cancels a turn.
+Piped stdin is combined with prompt arguments and never runs a / command (see --repl). Scripts
+that pass a prompt should close it with </dev/null. Esc or Ctrl-C cancels a turn.
 Claude Code manages its own tools, permissions and configuration.";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

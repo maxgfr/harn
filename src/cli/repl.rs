@@ -55,7 +55,7 @@ pub(super) fn command(
     tty: Option<&mut Tty>,
 ) -> Result<bool> {
     // Full-screen pickers need the interactive editor and styled output.
-    let picker = tty.filter(|_| super::ui::rich());
+    let rich = super::ui::rich();
     let (name, arg) = text
         .split_once(char::is_whitespace)
         .map(|(a, b)| (a, b.trim()))
@@ -111,12 +111,12 @@ pub(super) fn command(
                 if freehand && !app.opts.tool_list().split(',').any(|t| t.trim() == "bash") {
                     return Err("freehand mode requires bash in --tools".into());
                 }
-                app.opts.freehand = freehand;
+                app.set_mode(freehand)?;
                 eprintln!("Mode: {}", if freehand { "freehand" } else { "tools" });
             }
         }
         "/model" if !arg.is_empty() => app.switch_model(arg)?,
-        "/model" => match picker {
+        "/model" => match tty.filter(|_| rich) {
             Some(tty) => {
                 let current = app.model.to_string();
                 let list = models::available(&app.config, &current, app.opts.account.as_deref());
@@ -163,7 +163,7 @@ pub(super) fn command(
         "/new" => app.new_session()?,
         "/clear" => {
             // Off a terminal there is nothing to clear: same as /new.
-            if picker.is_some() {
+            if rich && tty.is_some() {
                 eprint!("\x1b[H\x1b[2J\x1b[3J");
             }
             app.new_session()?;
@@ -192,7 +192,7 @@ pub(super) fn command(
         }
         "/resume" => {
             let picked = if arg.is_empty() {
-                sessions::pick(&app.opts.cwd, app.session_id(), picker)?
+                sessions::pick(&app.opts.cwd, app.session_id(), tty.filter(|_| rich))?
             } else {
                 Some(harn::session::Session::open(arg)?)
             };
@@ -296,7 +296,7 @@ pub(super) fn command(
             eprint!("{}", super::ui::diff(&text, cut, super::ui::rich()));
         }
         "/compact" => {
-            *failed |= app.turn(arg, true)? != ExitCode::SUCCESS;
+            *failed |= app.watched_turn(tty, arg, true)? != ExitCode::SUCCESS;
         }
         "/tools" => {
             let list = if app.opts.freehand && app.model.provider != "claude-code" {
@@ -323,7 +323,7 @@ pub(super) fn command(
                 .iter()
                 .any(|s| name.strip_prefix('/') == Some(&s.name)) =>
         {
-            *failed |= app.turn(text, false)? != ExitCode::SUCCESS;
+            *failed |= app.watched_turn(tty, text, false)? != ExitCode::SUCCESS;
         }
         _ => return Err("Unknown command. Type /help for commands.".into()),
     }
@@ -497,12 +497,17 @@ fn completions(app: &App) -> (Vec<String>, Vec<String>) {
         .map(|name| (name.to_string(), about(name).to_owned()))
         .collect();
     let hooks = app.agent.as_ref().map(|a| &a.hooks);
+    let hooks = hooks.or(app.pending_hooks.as_ref());
+    // Before the first turn nothing is loaded yet. Look without asking about trust.
+    let found = (hooks.is_none() && app.model.provider != "claude-code")
+        .then(|| harn::hooks::Hooks::discover(&app.hook_root, &app.config).ok())
+        .flatten();
     let mut add = |name: &str, about: &str| {
         let clean = harn::terminal::Filter::default().push(about);
         let about = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         all.push((name.to_owned(), about));
     };
-    if let Some(set) = hooks.or(app.pending_hooks.as_ref()) {
+    if let Some(set) = hooks.or(found.as_ref()) {
         for (name, about) in set.customization.descriptions() {
             add(name, about);
         }
@@ -516,17 +521,13 @@ fn completions(app: &App) -> (Vec<String>, Vec<String>) {
     all.into_iter().unzip()
 }
 
-pub fn run(app: &mut App) -> Result<ExitCode> {
-    let mut tty = use_editor()
-        .then(|| Tty::new(app.signals.clone()))
-        .transpose()?;
+pub fn run(app: &mut App, mut tty: Option<Tty>) -> Result<ExitCode> {
     if tty.is_some() && super::ui::rich() {
         welcome(app);
     }
     let mut failed = false;
     let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
     let rich = tty.is_some() && super::ui::rich();
-    let mut draft = String::new();
     loop {
         if app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
             break;
@@ -542,7 +543,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 about,
                 files: Files::new(app.opts.cwd.clone()),
                 footer: if rich { status_lines(app) } else { Vec::new() },
-                text: std::mem::take(&mut draft),
+                text: std::mem::take(&mut app.draft),
                 rich,
             };
             match tty.prompt(prompt)? {
@@ -552,7 +553,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                     if let Some(agent) = &mut app.agent {
                         agent.ask_all = app.ask_all;
                     }
-                    draft = text;
+                    app.draft = text;
                     continue;
                 }
                 Input::Eof => break,
@@ -585,21 +586,7 @@ pub fn run(app: &mut App) -> Result<ExitCode> {
                 }
             }
         } else {
-            let steer = app.steer.clone();
-            let steerable = app
-                .agent
-                .as_ref()
-                .map_or(app.model.provider != "claude-code", |a| a.steerable());
-            let turn = match &mut tty {
-                Some(tty) => tty.watch(steerable.then_some(&*steer), || app.turn(&text, false)),
-                None => app.turn(&text, false),
-            };
-            // Lines the model never read return to the prompt.
-            let unread = std::mem::take(&mut *steer.lock().unwrap_or_else(|e| e.into_inner()));
-            if !unread.is_empty() {
-                draft = unread.join(" ");
-            }
-            match turn {
+            match app.watched_turn(tty.as_mut(), &text, false) {
                 Ok(code) => failed |= code != ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("harn: {}", harn::terminal::stderr(&e.to_string()));

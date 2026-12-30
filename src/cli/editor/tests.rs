@@ -59,7 +59,7 @@ fn tab_completes_and_cycles_slash_commands() {
 fn utf8_arrows_deletion_and_cursor_position() {
     let (result, screen) = run("a界e\u{301}\x1b[D\x1b[DX\x1b[C\x1b[3~\r".as_bytes());
     assert_eq!(result, Input::Submit("a界Xe".into()));
-    assert!(screen.contains("› a界Xe\u{301}\r\x1b[5C"));
+    assert!(screen.contains("› a界Xe\u{301}\r\x1b[6C"));
     let (result, _) = run(b"ab\x1b[HX\x1b[FY\x01\x1b[C\x15\x05\x7f\r");
     assert_eq!(result, Input::Submit("ab".into()));
     assert_eq!(
@@ -151,7 +151,7 @@ fn footer_lines_sit_under_the_input_and_shift_tab_keeps_the_text() {
     );
     assert!(term.output.starts_with(&format!(
         "\r\n\x1b[2K\x1b[2mmodel · tools\x1b[0m\r\n\x1b[2K\x1b[2m{}\x1b[0m\x1b[2A",
-        "a".repeat(23)
+        "a".repeat(22) + "…"
     )));
     assert!(term.output.ends_with("\r\x1b[J"));
     let mut term = MockTerminal {
@@ -180,6 +180,31 @@ fn pick(bytes: &[u8], current: Option<usize>) -> (Option<usize>, String) {
     .map(String::from);
     let picked = select(&mut term, "Switch model", &items, current).unwrap();
     (picked, term.output)
+}
+
+#[test]
+fn plain_prompts_and_pickers_count_columns() {
+    // Nine columns: the start scrolls away until the cursor fits.
+    let editor = Editor {
+        buffer: "失敗失敗失敗".chars().collect(),
+        cursor: 6,
+        ..Editor::default()
+    };
+    assert_eq!(editor.render(10), "\r\x1b[2K失敗失敗\r\x1b[8C");
+    let editor = Editor {
+        buffer: "失敗失敗失敗".chars().collect(),
+        ..Editor::default()
+    };
+    assert_eq!(editor.render(10), "\r\x1b[2K› 失敗失\r\x1b[2C");
+    let mut term = MockTerminal {
+        bytes: b"\r".iter().copied().collect(),
+        output: String::new(),
+    };
+    let items = ["失敗".repeat(40)];
+    select(&mut term, "Resume", &items, None).unwrap();
+    let row = term.output.split("\x1b[7m").nth(1).unwrap();
+    let row = row.split("\x1b[0m").next().unwrap();
+    assert!(view::text_width(row) <= 79, "{row}");
 }
 
 #[test]

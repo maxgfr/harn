@@ -2,10 +2,14 @@ use super::{Input, Prompt, ReadEvent, Terminal, edit, select};
 use crate::cli::Signals;
 use nix::{
     errno::Errno,
+    libc,
     poll::{PollFd, PollFlags, poll},
-    sys::termios::{
-        InputFlags, LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw,
-        tcgetattr, tcsetattr,
+    sys::{
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
+        termios::{
+            InputFlags, LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw,
+            tcgetattr, tcsetattr,
+        },
     },
 };
 use std::{
@@ -14,7 +18,7 @@ use std::{
     os::fd::{AsFd, AsRawFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
 
@@ -23,7 +27,44 @@ static WATCHING: Mutex<Option<Termios>> = Mutex::new(None);
 /// Set while a prompt waits for the keyboard; the watcher yields instead of relocking.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-fn ready(fd: &impl AsFd, millis: u16) -> bool {
+/// The settings to put back when SIGTERM ends harn, and whether a picker is open.
+static ORIGINAL: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
+static PICKING: AtomicBool = AtomicBool::new(false);
+
+/// Give the shell its terminal back, then end as the signal asks.
+extern "C" fn terminated(signal: libc::c_int) {
+    let restore: &[u8] = if PICKING.load(Ordering::SeqCst) {
+        b"\x1b[?1049l\x1b[?2004l\x1b[?25h"
+    } else {
+        b"\r\n\x1b[?2004l\x1b[?25h"
+    };
+    // SAFETY: tcsetattr, write and raise are async-signal-safe. ORIGINAL is set before
+    // this handler and never freed. SA_RESETHAND restored the default action.
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, ORIGINAL.load(Ordering::SeqCst));
+        libc::write(1, restore.as_ptr().cast(), restore.len());
+        libc::raise(signal);
+    }
+}
+
+fn restore_on_sigterm() {
+    let Ok(saved) = tcgetattr(io::stdin()) else {
+        return;
+    };
+    if !ORIGINAL.load(Ordering::SeqCst).is_null() {
+        return;
+    }
+    ORIGINAL.store(Box::into_raw(Box::new(saved.into())), Ordering::SeqCst);
+    let action = SigAction::new(
+        SigHandler::Handler(terminated),
+        SaFlags::SA_RESETHAND,
+        SigSet::empty(),
+    );
+    // SAFETY: the handler only makes async-signal-safe calls.
+    let _ = unsafe { sigaction(Signal::SIGTERM, &action) };
+}
+
+pub(in crate::cli) fn ready(fd: &impl AsFd, millis: u16) -> bool {
     let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
     matches!(poll(&mut fds, millis), Ok(n) if n > 0)
 }
@@ -81,6 +122,7 @@ pub(in crate::cli) struct Tty {
 impl Tty {
     pub(in crate::cli) fn new(signals: Arc<Signals>) -> io::Result<Self> {
         let interrupts = signals.prompt_interrupts.load(Ordering::SeqCst);
+        restore_on_sigterm();
         Ok(Self {
             signals,
             interrupts,
@@ -96,7 +138,6 @@ impl Tty {
         })
     }
 
-    /// Run a turn where a lone Esc cancels it; other keys wait for the next prompt.
     /// Run `turn` while reading keys: a lone Esc cancels it. With `steer`, typed
     /// lines go to the queue on Enter; otherwise keys wait for the next prompt.
     pub(in crate::cli) fn watch<T>(
@@ -149,7 +190,15 @@ impl Tty {
                         Err(_) => {}
                     }
                 }
-                // An unsent line becomes the start of the next prompt.
+                // An unsent line becomes the start of the next prompt, on its own line
+                // after those the model did not read.
+                if !line.text.is_empty()
+                    && steer.is_some_and(|queue| {
+                        !queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    })
+                {
+                    typed.push(b'\n');
+                }
                 typed.extend_from_slice(line.text.as_bytes());
                 typed
             });
@@ -215,7 +264,10 @@ impl Tty {
         cfmakeraw(&mut raw);
         tcsetattr(&stdin, TCSANOW, &raw)?;
         let mut term = Raw { tty: self, saved };
-        select(&mut term, title, items, current)
+        PICKING.store(true, Ordering::SeqCst);
+        let picked = select(&mut term, title, items, current);
+        PICKING.store(false, Ordering::SeqCst);
+        picked
     }
 }
 

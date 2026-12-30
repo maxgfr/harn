@@ -23,6 +23,8 @@ struct Screen {
     column: usize,
     pending: Vec<u8>,
     raw: String,
+    /// What the alternate screen hides.
+    main: Option<(Vec<Vec<char>>, usize, usize)>,
 }
 
 impl Screen {
@@ -66,6 +68,25 @@ impl Screen {
     }
 
     fn escape(&mut self, code: &str, end: u8) {
+        match (code, end) {
+            ("?1049", b'h') => {
+                self.main = Some((std::mem::take(&mut self.rows), self.row, self.column));
+                (self.row, self.column) = (0, 0);
+                return;
+            }
+            ("?1049", b'l') => {
+                (self.rows, self.row, self.column) = self.main.take().unwrap();
+                return;
+            }
+            (at, b'H') => {
+                let row = at.split(';').next().unwrap().parse().unwrap_or(1);
+                (self.row, self.column) = (row - 1, 0);
+                return;
+            }
+            ("2" | "3", b'J') => return self.rows.clear(),
+            _ => {}
+        }
+        self.rows.resize(self.rows.len().max(self.row + 1), vec![]);
         let row = &mut self.rows[self.row];
         match end {
             b'A' => self.row -= code.parse::<usize>().unwrap(),
@@ -115,12 +136,17 @@ fn resize(terminal: &File, columns: u16) {
 
 impl Session {
     fn start(dir: &Path, url: &str, env: &[(&str, &str)]) -> Self {
+        Self::with(dir, url, env, &[])
+    }
+
+    fn with(dir: &Path, url: &str, env: &[(&str, &str)], args: &[&str]) -> Self {
         let pty = nix::pty::openpty(None, None).unwrap();
         let (terminal, slave) = (File::from(pty.master), File::from(pty.slave));
         resize(&terminal, 80);
         let dir = dir.canonicalize().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_harn"));
         command
+            .args(args)
             .env("HARN_HOME", dir.join("harn"))
             .env("HOME", &dir)
             .env("TERM", "xterm-256color")
@@ -416,4 +442,325 @@ fn plain_terminals_draw_nothing_new() {
         assert!(!session.screen.raw.contains('❯'));
         assert!(!session.screen.raw.contains("\x1b[2m"));
     }
+}
+
+const STATUS: &str = "anthropic/test · tools · ~/work";
+
+/// Text that streams in two parts with a pause in between.
+fn slow(first: &str, ms: u64, second: &str) -> Vec<Value> {
+    let mut events = text(first);
+    let delta =
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":second}});
+    events.splice(3..3, [json!({"sleep":ms}), delta]);
+    events
+}
+
+fn skill(dir: &Path) {
+    let skill = dir.join("work/.agents/skills/tidy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: tidy\ndescription: Tidy the project\n---\nTidy.\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn esc_cancels_prompts_skills_and_compaction() {
+    let dir = project();
+    skill(dir.path());
+    let wait = || slow("starting\n", 20_000, "never");
+    let (url, provider) = mock::server(vec![text("ready"), wait(), wait(), wait()]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("hello\r");
+    session.shows(&["in 100 · out 2 · cache 0%", MODE]);
+    for (index, prompt) in ["work", "/tidy now", "/compact"].into_iter().enumerate() {
+        session.keys(&format!("{prompt}\r"));
+        session.until(
+            |s| s.raw.matches("esc to interrupt").count() + s.raw.matches("ctrl-c to").count() > 0,
+            "the spinner",
+        );
+        // The answer started, except for a summary: it stays hidden.
+        if prompt == "/compact" {
+            thread::sleep(Duration::from_millis(500));
+        } else {
+            session.until(|s| s.raw.matches("starting").count() > index, "the answer");
+        }
+        session.keys("\x1b");
+        session.until(
+            |s| s.raw.matches("harn: turn cancelled").count() == index + 1,
+            "turn cancelled",
+        );
+
+        session.until(|s| s.last(1) == [MODE], "the prompt");
+    }
+    assert_eq!(provider.join().unwrap().len(), 4);
+}
+
+#[test]
+fn typed_lines_show_during_the_answer_and_unread_ones_return() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![
+        bash("sleep 1"),
+        slow("first line\nsecond ", 2_000, "half\n"),
+        slow("waiting\n", 20_000, "never"),
+    ]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("start\r");
+    session.until(|s| s.raw.contains("sleep 1…"), "the running command");
+    session.keys("check the tests\r");
+    session.until(|s| s.raw.contains("↳ sent"), "the queued line");
+    // The answer has begun; the unfinished line and new keys share the last row.
+    session.until(|s| s.last(2)[0] == "first line", "the first line");
+    session.keys("more");
+    session.until(
+        |s| {
+            let last = s.last(2);
+            last[0] == "first line" && last[1].contains("second…") && last[1].ends_with("› more")
+        },
+        "the typed text under the answer",
+    );
+    session.keys("\x15");
+    session.until(|s| s.last(1) == [MODE], "the prompt");
+    assert!(session.screen.last(8).contains(&"second half".into()));
+    session.keys("again\r");
+    session.until(|s| s.raw.contains("waiting"), "waiting");
+    session.keys("one\r");
+    thread::sleep(Duration::from_millis(100));
+    session.keys("two\r");
+    thread::sleep(Duration::from_millis(100));
+    session.keys("thr");
+    session.until(|s| s.raw.contains("› thr"), "the typed text");
+    session.keys("\x1b");
+    session.until(
+        |s| s.last(6)[..3] == ["› one", "  two", "  thr"],
+        "the unread lines",
+    );
+    let requests = provider.join().unwrap();
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("check the tests")
+    );
+}
+
+#[test]
+fn approvals_ask_on_their_own_line() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![
+        bash("echo yes > asked; sleep 1"),
+        bash("echo no > refused"),
+        text("done"),
+    ]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("\x1b[Z");
+    let ask = "⏵⏵ ask: approve each tool call (shift+tab to switch)";
+    session.shows(&["›", STATUS, ask]);
+    session.keys("go\r");
+    let asked = |s: &Screen, command: &str| {
+        let last = s.last(1).concat();
+        last.starts_with("[harn] allow bash") && last.contains(command) && last.ends_with("[y/N]")
+    };
+    session.until(|s| asked(s, "asked"), "the first question");
+    session.keys("y\r");
+    session.until(
+        |s| s.last(1).concat().contains("asked; sleep 1…"),
+        "the spinner after the answer",
+    );
+    session.until(|s| asked(s, "refused"), "the second question");
+    session.keys("n\r");
+    session.until(|s| s.last(1) == [ask], "the prompt");
+    assert!(dir.path().join("work/asked").exists());
+    assert!(!dir.path().join("work/refused").exists());
+    provider.join().unwrap();
+}
+
+#[test]
+fn undo_restores_the_files_of_the_last_turn() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![
+        bash("echo changed > 'my notes.md'; echo new > extra.txt"),
+        text("done"),
+    ]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("change it\r");
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    session.keys("/undo\r");
+    session.until(
+        |s| s.raw.contains("Restored files changed by the last turn"),
+        "the restored files",
+    );
+    let work = dir.path().join("work");
+    assert_eq!(
+        std::fs::read_to_string(work.join("my notes.md")).unwrap(),
+        "note\n"
+    );
+    assert!(!work.join("extra.txt").exists());
+    provider.join().unwrap();
+}
+
+#[test]
+fn pickers_filter_and_give_the_screen_back() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![text("hello"), text("again")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("/model\r");
+    session.until(
+        |s| s.last(40).first().is_some_and(|row| row == "Switch model"),
+        "the picker",
+    );
+    session.keys("nothing like it");
+    session.until(|s| s.last(40).contains(&"   no match".into()), "no match");
+    session.keys("\x1b");
+    session.shows(&["›", STATUS, MODE]);
+    assert!(session.screen.main.is_none());
+    session.keys("first conversation\r");
+    session.shows(&["in 100 · out 2 · cache 0%", MODE]);
+    session.keys("/new\r");
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("/resume\r");
+    session.until(
+        |s| s.main.is_some() && s.last(40).iter().any(|r| r.contains("first conversation")),
+        "the conversation",
+    );
+    session.keys("\r");
+    session.until(|s| s.raw.contains("Resumed "), "the resumed conversation");
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("go on\r");
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    let requests = provider.join().unwrap();
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("first conversation")
+    );
+}
+
+#[test]
+fn a_mode_switch_is_kept_without_another_prompt() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![text("hello")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("hi\r");
+    session.shows(&["in 100 · out 2 · cache 0%", MODE]);
+    provider.join().unwrap();
+    session.keys("/mode freehand\r/new\r/mode tools\r/resume\r");
+    session.until(|s| s.main.is_some(), "the picker");
+    session.keys("\r");
+    session.until(|s| s.raw.contains(", freehand mode)"), "the recorded mode");
+}
+
+#[test]
+fn custom_commands_complete_before_the_first_prompt() {
+    let dir = project();
+    let commands = dir.path().join("harn/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(
+        commands.join("shipit.md"),
+        "---\ndescription: Ship the work\n---\nShip it.\n",
+    )
+    .unwrap();
+    let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("/ship");
+    session.shows(&["› /ship", "❯ /shipit  Ship the work"]);
+}
+
+#[test]
+fn sigterm_gives_the_terminal_back() {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    let dir = project();
+    let (url, _provider) = mock::server(vec![slow("waiting\n", 20_000, "never")]);
+    for prompt in ["", "wait\r"] {
+        let mut session = Session::start(dir.path(), &url, &[]);
+        let before = tcgetattr(&session.terminal).unwrap().local_flags;
+        assert!(before.contains(LocalFlags::ICANON | LocalFlags::ECHO));
+        session.shows(&["›", STATUS, MODE]);
+        session.keys(prompt);
+        if !prompt.is_empty() {
+            session.until(|s| s.raw.contains("waiting"), "waiting");
+        }
+        let during = tcgetattr(&session.terminal).unwrap().local_flags;
+        assert!(!during.contains(LocalFlags::ICANON));
+        let pid = nix::unistd::Pid::from_raw(session.child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        session.until(
+            |s| s.raw.ends_with("\x1b[?2004l\x1b[?25h"),
+            "the restored screen",
+        );
+        let after = tcgetattr(&session.terminal).unwrap().local_flags;
+        // The kernel sets this one while unread input waits.
+        let after = after.difference(LocalFlags::PENDIN);
+        assert_eq!(after, before);
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(session.child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
+}
+
+#[test]
+fn the_prompt_of_the_command_line_can_be_cancelled_and_steered() {
+    let dir = project();
+    let (url, _provider) = mock::server(vec![slow("waiting\n", 20_000, "never")]);
+    let mut session = Session::with(dir.path(), &url, &[], &["--repl", "start"]);
+    session.until(|s| s.raw.contains("waiting"), "waiting");
+    session.keys("later\r");
+    session.until(|s| s.raw.contains("↳ sent"), "the queued line");
+    session.keys("\x1b");
+    session.until(|s| s.raw.contains("harn: turn cancelled"), "turn cancelled");
+    session.shows(&["› later", STATUS, MODE]);
+}
+
+#[test]
+fn failures_of_calls_that_run_together_name_their_own_file() {
+    let dir = project();
+    let mut both = Vec::new();
+    for (index, path) in ["first.txt", "second.txt"].into_iter().enumerate() {
+        let input = json!({"path":path}).to_string();
+        both.extend([
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":path,"name":"read","input":{}}}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input}}),
+            json!({"type":"content_block_stop","index":index}),
+        ]);
+    }
+    let mut events = bash("");
+    events.splice(1..4, both);
+    let (url, provider) = mock::server(vec![events, text("done")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("read them\r");
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    for path in ["first.txt", "second.txt"] {
+        assert!(
+            session.screen.raw.contains(&format!("✗ read: {path} — ")),
+            "{path}"
+        );
+    }
+    provider.join().unwrap();
+}
+
+#[test]
+fn resuming_keeps_an_explicit_tool_list() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![text("hello")]);
+    let mut session = Session::start(dir.path(), &url, &[("HARN_MODE", "freehand")]);
+    session.shows(&["›", "anthropic/test · freehand · ~/work", MODE]);
+    session.keys("hi\r");
+    session.until(
+        |s| s.raw.contains("out 2 · cache 0%"),
+        "the end of the turn",
+    );
+    provider.join().unwrap();
+    drop(session);
+    let mut session = Session::with(dir.path(), &url, &[], &["--tools", "read"]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("/resume\r");
+    session.until(|s| s.main.is_some(), "the picker");
+    session.keys("\r");
+    session.until(|s| s.raw.contains(", tools mode)"), "the tools mode");
 }

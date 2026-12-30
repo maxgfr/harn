@@ -27,9 +27,15 @@ impl Agent {
         } else {
             focus.into()
         };
-        let instruction = format!(
+        let mut instruction = format!(
             "Summarize the earlier conversation into a concise handoff note. Include goals, decisions, progress, files, and remaining work. Do not perform tasks or use tools. Focus: {focus}"
         );
+        // The shortened conversation can miss the request in progress.
+        if fallback && let Some(request) = self.current_request() {
+            instruction.push_str(&format!(
+                "\n\nThe user's current request, not finished yet:\n{request}"
+            ));
+        }
         // Render history as data, not protocol tool calls (which some providers
         // reject when the request intentionally has no tool definitions).
         let mut history = self.messages.clone();
@@ -63,7 +69,8 @@ impl Agent {
                 on(event);
             }
         };
-        let (message, reported) = match &self.backend {
+        let budget = self.meter.budget_left();
+        let (message, reported) = match &mut self.backend {
             Backend::Native(provider) => {
                 let mut request = Request {
                     system: "You are summarizing a conversation, not executing it.".into(),
@@ -82,21 +89,48 @@ impl Agent {
                         shorten(&mut history, &mut max_tokens);
                         request.messages = vec![Message::text(Role::User, text(&history))];
                         request.max_tokens = max_tokens;
-                        send(&request)?
+                        send(&request)
                     }
-                    result => result?,
+                    result => result,
                 };
+                let mut message = match message {
+                    // The cancellation closed the connection before any answer.
+                    Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
+                    message => message?,
+                };
+                if message.stop_reason == Some(StopReason::Aborted) && message.usage.is_none() {
+                    // Like a cancelled turn: an estimate, or the session cost is lost.
+                    message.usage = Some(Usage {
+                        input: freehand::history_tokens(&request.messages, &self.model),
+                        output: freehand::history_tokens(
+                            std::slice::from_ref(&message),
+                            &self.model,
+                        ),
+                        ..Default::default()
+                    });
+                }
                 (message, None)
             }
             Backend::ClaudeCode(backend) => {
-                let turn = backend.summarize(
+                backend.effort = self.reasoning.clone();
+                backend.budget_usd = budget;
+                let result = backend.summarize(
                     &self.model,
                     &self.cwd,
                     &text(&history),
                     &self.cancel,
                     &mut status_only,
-                )?;
-                (turn.message, turn.cost)
+                );
+                match (result, backend.failed.take()) {
+                    (Ok(turn), _) => (turn.message, turn.cost),
+                    (Err(e), failed) => {
+                        // A failed summary was paid for too.
+                        if let Some(turn) = failed {
+                            self.record_summary_usage(&turn.message, turn.cost)?;
+                        }
+                        return Err(e);
+                    }
+                }
             }
         };
         self.record_summary_usage(&message, reported)?;
@@ -164,7 +198,7 @@ impl Agent {
 
 /// Keep the first and last `half` bytes. Bytes follow tokens more closely than
 /// characters do: a Chinese character takes three bytes and about one token.
-fn keep_ends(text: &mut String, half: usize) {
+pub(super) fn keep_ends(text: &mut String, half: usize) {
     if text.len() <= half.saturating_mul(2) {
         return;
     }

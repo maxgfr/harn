@@ -12,7 +12,7 @@ pub mod sse;
 
 use crate::{
     config::Config,
-    message::{Message, StopReason},
+    message::{Message, StopReason, Usage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -122,10 +122,14 @@ pub struct ProviderError {
     pub retry_after: Option<Duration>,
     pub request_id: Option<String>,
     message: String,
-    detail: Option<String>,
+    detail: Option<Box<str>>,
     pub(crate) io_kind: Option<std::io::ErrorKind>,
     transient: bool,
+    /// The request never reached the server, as when the network drops.
+    unreachable: bool,
     no_retry: bool,
+    /// What the server charged for an answer that ended in this error.
+    pub(crate) usage: Option<Box<Usage>>,
 }
 
 fn context_overflow(reason: &str) -> bool {
@@ -143,7 +147,9 @@ impl ProviderError {
             detail: None,
             io_kind: None,
             transient: false,
+            unreachable: false,
             no_retry: false,
+            usage: None,
         }
     }
 
@@ -153,8 +159,20 @@ impl ProviderError {
         context_overflow(&format!("{self} {body}").to_ascii_lowercase())
     }
 
+    pub(crate) fn set_transient(&mut self, transient: bool) {
+        self.transient = transient;
+    }
+
+    pub(crate) fn with_usage(mut self, usage: Option<Usage>) -> Self {
+        self.usage = usage.map(Box::new);
+        self
+    }
+
     pub fn retryable(&self) -> bool {
-        !self.no_retry && (self.transient || matches!(self.status, Some(429 | 500..=599)))
+        !self.no_retry
+            && (self.transient || matches!(self.status, Some(429 | 500..=599)))
+            // The same request would be too long again.
+            && !self.is_context_overflow()
     }
 
     pub(crate) fn stream_error(value: &Value) -> Self {
@@ -183,7 +201,20 @@ impl ProviderError {
                 | "timeout_error"
                 | "server_error"
                 | "rate_limit_exceeded"
+                | "server_is_overloaded"
+                | "slow_down"
         );
+        e.detail = value["message"]
+            .as_str()
+            .map(|s| {
+                http::redact(s, &[])
+                    .trim()
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .map(Into::into);
         e
     }
 
@@ -250,10 +281,15 @@ pub fn with_retry<T>(
     cancel: &AtomicBool,
     mut attempt: impl FnMut() -> Result<T, ProviderError>,
 ) -> Result<T, ProviderError> {
-    for n in 0..=4 {
+    for n in 0.. {
         let result = attempt();
         match result {
-            Err(e) if n < 4 && e.retryable() && !cancel.load(Ordering::Relaxed) => {
+            // About 15 seconds for a server in trouble, a minute for a lost network.
+            Err(e)
+                if n < if e.unreachable { 6 } else { 4 }
+                    && e.retryable()
+                    && !cancel.load(Ordering::Relaxed) =>
+            {
                 let delay = e.retry_after.unwrap_or(Duration::from_secs(1 << n));
                 if delay > Duration::from_secs(60) {
                     return Err(e);
@@ -289,7 +325,7 @@ pub(crate) fn finish(
 }
 
 // Retry-After accepts either delay-seconds or an HTTP date (IMF-fixdate).
-fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
+pub(crate) fn retry_delay(value: &str, now: SystemTime) -> Option<Duration> {
     if let Ok(secs) = value.trim().parse() {
         return Some(Duration::from_secs(secs));
     }

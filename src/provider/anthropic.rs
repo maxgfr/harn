@@ -43,6 +43,14 @@ fn adaptive(model: &str) -> bool {
                 .is_some_and(|suffix| suffix.starts_with('-'))
     })
 }
+
+/// Whether `id` is this very model, dated or not, and not a later version of it.
+fn is(id: &str, model: &str) -> bool {
+    id.strip_prefix(model).is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix('-').is_some_and(|date| date.len() == 8)
+    })
+}
+
 fn legacy(model: &str) -> bool {
     let id = model.strip_prefix("claude-").unwrap_or(model);
     if id.starts_with("3-") || id.starts_with("2-") || id.starts_with("2.") {
@@ -126,33 +134,40 @@ impl Anthropic {
         let model = &self.model.model;
         let effort = req.reasoning.as_deref();
         if adaptive(model) {
-            if effort == Some("none") {
-                let id = model.strip_prefix("claude-").unwrap_or(model);
-                if id.starts_with("sonnet-5-5") {
-                    body["thinking"] = json!({"type":"between_tools"});
-                } else if ["opus-5-5", "fable-5", "mythos-"]
+            let id = model.strip_prefix("claude-").unwrap_or(model);
+            let off = effort == Some("none");
+            if off && is(id, "sonnet-5-5") {
+                body["thinking"] = json!({"type":"between_tools"});
+            } else if off
+                && ["opus-5", "sonnet-5", "haiku-5-5"]
                     .iter()
-                    .any(|prefix| id.starts_with(prefix))
-                {
-                    body["output_config"] = json!({"effort":"low"});
-                } else if ["opus-5", "sonnet-5", "haiku-5-5"]
-                    .iter()
-                    .any(|prefix| id.starts_with(prefix))
-                {
-                    // These run adaptive thinking when the field is omitted.
-                    body["thinking"] = json!({"type":"disabled"});
-                    if id.starts_with("opus-5") {
-                        // Disabled thinking is rejected above high effort.
-                        body["output_config"] = json!({"effort":"high"});
-                    }
+                    .any(|m| is(id, m))
+            {
+                // These run adaptive thinking when the field is omitted.
+                body["thinking"] = json!({"type":"disabled"});
+                if is(id, "opus-5") {
+                    // Disabled thinking is rejected above high effort.
+                    body["output_config"] = json!({"effort":"high"});
                 }
+            } else if off && ["opus-4-", "sonnet-4-"].iter().any(|m| id.starts_with(m)) {
+                // These do not think when the field is omitted.
             } else {
                 body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-                if let Some(level @ ("minimal" | "low" | "medium" | "high" | "xhigh" | "max")) =
-                    effort
-                {
-                    body["output_config"] =
-                        json!({"effort": if level == "minimal" { "low" } else { level }});
+                if self.base_url.starts_with("https://api.anthropic.com") {
+                    // A thinking block is valid only after the exact prompt and
+                    // messages that led to it, and harn lets the context be
+                    // edited. Let the API leave out the blocks that no longer
+                    // match instead of refusing the request.
+                    body["thinking"]["block_binding"] =
+                        json!({"prefix_mismatch_behavior":"drop_block"});
+                }
+                match effort {
+                    // Every other model always thinks: ask for the least.
+                    Some("none" | "minimal") => body["output_config"] = json!({"effort":"low"}),
+                    Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+                        body["output_config"] = json!({"effort":level});
+                    }
+                    _ => {}
                 }
             }
         } else if legacy(model)
@@ -185,16 +200,17 @@ fn string(v: &Value) -> String {
     v.as_str().unwrap_or("").to_owned()
 }
 
-fn update_usage(usage: &mut Usage, value: &Value) {
-    for (target, name) in [
-        (&mut usage.input, "input_tokens"),
-        (&mut usage.output, "output_tokens"),
-        (&mut usage.cache_read, "cache_read_input_tokens"),
-        (&mut usage.cache_write, "cache_creation_input_tokens"),
-    ] {
-        if let Some(n) = value[name].as_u64() {
-            *target = n;
-        }
+/// Usage stays unknown, not zero, with a server that never reports it.
+fn update_usage(usage: &mut Option<Usage>, value: &Value) {
+    let field = |name| value[name].as_u64();
+    let update = |target: &mut u64, n: Option<u64>| *target = n.unwrap_or(*target);
+    let (input, output) = (field("input_tokens"), field("output_tokens"));
+    if input.is_some() || output.is_some() {
+        let usage = usage.get_or_insert_default();
+        update(&mut usage.input, input);
+        update(&mut usage.output, output);
+        update(&mut usage.cache_read, field("cache_read_input_tokens"));
+        update(&mut usage.cache_write, field("cache_creation_input_tokens"));
     }
 }
 
@@ -250,14 +266,18 @@ impl Provider for Anthropic {
             if self.bearer {
                 headers.push(("authorization", &bearer));
             }
-            let body = http_post(agent, &url, &headers, &self.payload(req).to_string())?;
+            let payload = self.payload(req);
+            if !payload["thinking"]["block_binding"].is_null() {
+                headers.push(("anthropic-beta", "thinking-binding-controls-2026-08-01"));
+            }
+            let body = http_post(agent, &url, &headers, &payload.to_string())?;
             let mut sse = Sse::new(BufReader::new(body.into_reader()));
             message.replay = Some(Replay {
                 api: "anthropic".into(),
                 ..Default::default()
             });
             let mut blocks = BTreeMap::<u64, Pending>::new();
-            let mut usage = Usage::default();
+            let mut usage = None;
             let mut completed = false;
             while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
                 if frame.data == "[DONE]" {
@@ -367,12 +387,14 @@ impl Provider for Anthropic {
                                             .as_str()
                                             .map(|s| format!(": {s}"))
                                             .unwrap_or_default()
-                                    )));
+                                    ))
+                                    .with_usage(usage));
                                 }
                                 reason => {
                                     return Err(ProviderError::new(format!(
                                         "Anthropic stopped: {reason}"
-                                    )));
+                                    ))
+                                    .with_usage(usage));
                                 }
                             });
                     }
@@ -388,6 +410,9 @@ impl Provider for Anthropic {
                 return Err(ProviderError::io(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
                 )));
+            }
+            if completed {
+                sse.finish();
             }
             message.content = blocks
                 .into_values()
@@ -414,7 +439,7 @@ impl Provider for Anthropic {
                     p.block
                 })
                 .collect();
-            message.usage = Some(usage);
+            message.usage = usage;
             if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
                 return Err(ProviderError::new("missing Anthropic stop reason"));
             }
@@ -450,10 +475,13 @@ mod tests {
             "opus-4-7",
             "opus-4-8",
             "opus-5",
+            "opus-5-20260601",
             "opus-5-5",
+            "opus-5-6",
             "sonnet-4-6",
             "sonnet-5",
             "sonnet-5-5",
+            "sonnet-5-6",
             "haiku-5-5",
             "fable-5-v2",
             "mythos-preview",
@@ -473,15 +501,17 @@ mod tests {
             assert_eq!(body["output_config"]["effort"], "low");
             req.reasoning = Some("none".into());
             let body = p.payload(&req);
-            let always = family == "opus-5-5"
-                || family.starts_with("fable-5")
-                || family.starts_with("mythos-");
-            let disabled = matches!(family, "opus-5" | "sonnet-5" | "haiku-5-5");
+            let always = matches!(
+                family,
+                "opus-5-5" | "opus-5-6" | "sonnet-5-6" | "fable-5-v2" | "mythos-preview"
+            );
+            let opus_5 = matches!(family, "opus-5" | "opus-5-20260601");
+            let disabled = opus_5 || matches!(family, "sonnet-5" | "haiku-5-5");
             assert_eq!(
                 body["output_config"]["effort"],
                 if always {
                     json!("low")
-                } else if family == "opus-5" {
+                } else if opus_5 {
                     json!("high")
                 } else {
                     Value::Null
@@ -493,11 +523,43 @@ mod tests {
                     json!({"type":"between_tools"})
                 } else if disabled {
                     json!({"type":"disabled"})
+                } else if always {
+                    json!({"type":"adaptive","display":"summarized"})
                 } else {
                     Value::Null
                 }
             );
         }
+    }
+
+    #[test]
+    fn stale_thinking_is_dropped_by_the_official_api() {
+        let req = |level: Option<&str>| Request {
+            system: String::new(),
+            session_id: String::new(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 8192,
+            reasoning: level.map(str::to_owned),
+        };
+        let binding = |model: &str, base: &str, level| {
+            let p = Anthropic::new(format!("anthropic/{model}").parse().unwrap(), base, "");
+            p.payload(&req(level))["thinking"]["block_binding"].clone()
+        };
+        let official = "https://api.anthropic.com";
+        for level in [None, Some("none"), Some("high")] {
+            assert_eq!(
+                binding("claude-opus-5-6", official, level),
+                json!({"prefix_mismatch_behavior":"drop_block"})
+            );
+        }
+        // The field is refused without adaptive thinking.
+        for model in ["claude-sonnet-5-5", "claude-opus-5", "claude-opus-4-8"] {
+            assert!(binding(model, official, Some("none")).is_null());
+        }
+        assert!(binding("claude-haiku-4-5", official, Some("high")).is_null());
+        // Compatible servers may not know it.
+        assert!(binding("claude-opus-5-6", "https://gateway.example", None).is_null());
     }
 
     #[test]

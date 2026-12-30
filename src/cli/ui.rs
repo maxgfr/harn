@@ -122,6 +122,15 @@ fn one_row(line: &str, width: usize) -> String {
     super::editor::cut(line, width.saturating_sub(1))
 }
 
+/// The end of a line that is still being written, at most `max` characters of it.
+pub(super) fn tail(line: &str, max: usize) -> String {
+    let line = line.trim().replace('\t', " ");
+    match line.chars().count().saturating_sub(max) {
+        0 => line,
+        cut => format!("…{}", line.chars().skip(cut).collect::<String>()),
+    }
+}
+
 /// Background spinner on stderr. Pause it before writing anything else.
 pub(super) struct Spinner {
     state: Shared,
@@ -137,10 +146,15 @@ pub(super) fn steering(on: bool) {
     STEERING.store(on, Ordering::Relaxed);
 }
 
-pub(super) fn pause_current() {
-    if let Some(state) = CURRENT.lock().unwrap().as_ref() {
-        pause(state);
+/// Hide the running spinner while `f` talks to the user.
+pub(super) fn hidden<T>(f: impl FnOnce() -> T) -> T {
+    let state = CURRENT.lock().unwrap().clone();
+    let active = state.as_ref().is_some_and(pause);
+    let result = f();
+    if let Some(state) = state.filter(|_| active) {
+        state.0.lock().unwrap().active = true;
     }
+    result
 }
 
 /// Replace the spinner's hint with steering feedback; `None` restores it.
@@ -151,14 +165,16 @@ pub(super) fn set_typing(text: Option<String>) {
     }
 }
 
-fn pause(state: &Shared) {
+/// Erase the spinner until it resumes; returns whether it was running.
+fn pause(state: &Shared) -> bool {
     let mut state = state.0.lock().unwrap();
-    state.active = false;
+    let active = std::mem::take(&mut state.active);
     if state.shown {
         let _ = write!(io::stderr(), "\r\x1b[2K");
         let _ = io::stderr().flush();
         state.shown = false;
     }
+    active
 }
 
 impl Spinner {

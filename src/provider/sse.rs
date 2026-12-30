@@ -33,6 +33,18 @@ impl<R: BufRead> Sse<R> {
         }
     }
 
+    /// Read what follows the last event, which is only the end of the response.
+    /// The connection goes back to the pool once that is read, so the next
+    /// request needs no new one. Never wait for it: a server may keep it open.
+    pub fn finish(self)
+    where
+        R: Send + 'static,
+    {
+        let _ = std::thread::Builder::new()
+            .name("harn-drain".into())
+            .spawn(move || io::copy(&mut self.reader.take(64 * 1024), &mut io::sink()));
+    }
+
     pub fn next_frame(&mut self, cancel: &AtomicBool) -> io::Result<Option<Frame>> {
         if self.done {
             return Ok(None);

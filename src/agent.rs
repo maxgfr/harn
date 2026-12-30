@@ -64,8 +64,9 @@ pub struct Agent {
     hook_turn: String,
     start_context: String,
     pending_results: Option<Message>,
-    // The project-notes block, read once so the prompt prefix stays cached.
-    notes: Option<String>,
+    // The start of the freehand prompt and the context path in it, kept with the
+    // session so the prefix stays cached, also when the session is resumed.
+    freehand_prompt: Option<(String, PathBuf)>,
 }
 
 fn compact(n: u64) -> String {
@@ -108,7 +109,7 @@ fn stream_with_retry(
         if let Err(e) = &result {
             retry = Some(match e.io_kind {
                 Some(kind) => format!("[harn] retrying ({kind})…"),
-                None => "[harn] retrying…".into(),
+                None => format!("[harn] retrying ({e})…"),
             });
         }
         result
@@ -151,6 +152,9 @@ fn publish_result(
 fn storage_error(e: std::io::Error) -> ProviderError {
     ProviderError::new(format!("could not persist session: {e}"))
 }
+
+/// Marks the lines typed during a turn.
+const STEERED: &str = "[user, while you work] ";
 
 fn append_user(
     messages: &mut Vec<Message>,
@@ -199,7 +203,9 @@ impl Agent {
         self.recorded_mode = accounting.freehand;
         self.context_history = accounting.context;
         self.frozen_system = accounting.system;
+        self.freehand_prompt = accounting.freehand_prompt;
         self.meter.turns = accounting.turns;
+        (self.meter.helpers_usd, self.meter.helpers_unknown) = accounting.helpers;
         self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
             accounting.claude_total
@@ -336,7 +342,7 @@ impl Agent {
             hook_turn: String::new(),
             start_context: String::new(),
             pending_results: None,
-            notes: None,
+            freehand_prompt: None,
         }
     }
 
@@ -416,7 +422,7 @@ impl Agent {
         }
         let lines = std::mem::take(&mut *self.steer.lock().unwrap_or_else(|e| e.into_inner()));
         for line in lines {
-            self.append_user(format!("[user, while you work] {line}"))?;
+            self.append_user(format!("{STEERED}{line}"))?;
         }
         Ok(())
     }
@@ -493,15 +499,20 @@ impl Agent {
                     parts.insert(at, &text);
                     parts.join("\n\n")
                 };
+                backend.effort = self.reasoning.clone();
+                backend.budget_usd = self.meter.budget_left();
                 let result = backend.prompt(&self.model, &self.cwd, &prompt, &self.cancel, on);
+                let failed = backend.failed.take();
                 if backend.session_id != previous
                     && let (Some(session), Some(id)) = (&self.session, &backend.session_id)
                 {
                     session.append_claude_session(id).map_err(storage_error)?;
                 }
-                let turn = match result {
-                    Ok(turn) => turn,
-                    Err(e) => {
+                // A failed prompt was paid for too.
+                let (turn, failure) = match (result, failed) {
+                    (Ok(turn), _) => (turn, None),
+                    (Err(e), Some(turn)) => (*turn, Some(e)),
+                    (Err(e), None) => {
                         on(AgentEvent::Error(e.to_string()));
                         return Err(e);
                     }
@@ -510,7 +521,12 @@ impl Agent {
                 if previous != backend.session_id {
                     self.meter.claude_total = 0.0;
                 }
-                self.save_assistant(turn.message, turn.cost)?;
+                // A cancelled prompt reports no total. The next one includes its cost.
+                let cancelled = turn.message.stop_reason == Some(StopReason::Aborted);
+                let cost = turn
+                    .cost
+                    .or_else(|| cancelled.then_some(self.meter.claude_total));
+                self.save_assistant(turn.message, cost)?;
                 let input = usage.total_input();
                 let status = format!(
                     "turn 1 · top-level in {} (cache {}) · out {}",
@@ -518,7 +534,12 @@ impl Agent {
                     compact(usage.cache_read),
                     compact(usage.output)
                 );
-                return self.end_turn(1, usage, None, status, on);
+                let metered = self.end_turn(1, usage, None, status, on);
+                if let Some(e) = failure {
+                    on(AgentEvent::Error(e.to_string()));
+                    return Err(e);
+                }
+                return metered;
             }
         };
         let result = self.native_turns(on);
@@ -544,7 +565,40 @@ impl Agent {
         if native_filter {
             self.messages = std::mem::take(&mut req.messages);
         }
+        if let Err(e) = &result
+            && let Some(usage) = e.usage.as_deref()
+        {
+            // The answer is refused, its cost is not.
+            let mut refused = Message::assistant(&self.model);
+            refused.usage = Some(*usage);
+            self.record_summary_usage(&refused, None)?;
+        }
         result
+    }
+
+    /// The runtime prompt replaces the default base; SYSTEM.md still replaces it
+    /// and APPEND_SYSTEM.md parts still follow it.
+    fn freehand_text(&self, context_path: &std::path::Path) -> String {
+        let notes_path = context::notes_path(&self.cwd).ok();
+        let notes = notes_path.as_deref().map(context::notes_block);
+        let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
+            p.to_string_lossy().into_owned()
+        });
+        // Helpers are offered only when the embedder exports `HARN`.
+        let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
+            HELPERS
+        } else {
+            ""
+        };
+        let custom = &self.hooks.customization;
+        let base = match &custom.system {
+            Some(text) => text.clone(),
+            None => include_str!("prompt_freehand.md")
+                .replace("{context_path}", &context_path.to_string_lossy())
+                .replace("{notes_path}", &notes_path)
+                .replace("{helpers}", helpers),
+        };
+        format!("{base}{}{}", custom.append, notes.unwrap_or_default())
     }
 
     fn native_turns(&mut self, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
@@ -574,37 +628,26 @@ impl Agent {
                     " The Linux PID sandbox ends background jobs when the command exits.",
                 );
             }
-            // The runtime prompt replaces the default base; SYSTEM.md still replaces
-            // it and APPEND_SYSTEM.md parts still follow it.
-            let notes_path = context::notes_path(&self.cwd).ok();
-            let notes = self
-                .notes
-                .get_or_insert_with(|| {
-                    notes_path
-                        .as_deref()
-                        .map(context::notes_block)
-                        .unwrap_or_default()
-                })
-                .clone();
-            let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
-                p.to_string_lossy().into_owned()
-            });
-            // Helpers are offered only when the embedder exports `HARN`.
-            let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
-                HELPERS
-            } else {
-                ""
-            };
-            let custom = &self.hooks.customization;
-            let base = match &custom.system {
-                Some(text) => text.clone(),
-                None => include_str!("prompt_freehand.md")
-                    .replace("{context_path}", &f.paths[0].to_string_lossy())
-                    .replace("{notes_path}", &notes_path)
-                    .replace("{helpers}", helpers),
+            let path = &f.paths[0];
+            let text = match &self.freehand_prompt {
+                // Another path only after a sandboxed session was resumed.
+                Some((text, old)) if old != path => {
+                    text.replacen(&*old.to_string_lossy(), &path.to_string_lossy(), 1)
+                }
+                Some((text, _)) => text.clone(),
+                None => {
+                    let text = self.freehand_text(path);
+                    if let Some(session) = &self.session {
+                        session
+                            .append_freehand_prompt(&text, path)
+                            .map_err(storage_error)?;
+                    }
+                    self.freehand_prompt = Some((text.clone(), path.clone()));
+                    text
+                }
             };
             let end = system.find("\n<skills>\n").unwrap_or(system.len());
-            system.replace_range(..end, &format!("{base}{}{notes}", custom.append));
+            system.replace_range(..end, &text);
         }
         let mut req = Request {
             system,
@@ -619,7 +662,7 @@ impl Agent {
                 return Ok(());
             }
             // Helpers of the last commands may have used up the budget.
-            self.meter.check()?;
+            self.check_budget()?;
             self.hooks
                 .check_trust()
                 .map_err(|e| ProviderError::new(e.to_string()))?;
@@ -629,7 +672,12 @@ impl Agent {
                 cumulative += summary.usage.unwrap_or_default();
             }
             let assistant = match result {
-                Ok(m) => m,
+                Ok(mut m) => {
+                    if m.stop_reason == Some(StopReason::Aborted) && m.usage.is_none() {
+                        m.usage = Some(self.interrupted_usage(&req, &m));
+                    }
+                    m
+                }
                 Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
                 Err(e) => {
                     on(AgentEvent::Error(e.to_string()));
@@ -765,6 +813,7 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
+            self.share_budget();
             if self.ask_all
                 || !self.hooks.rules.is_empty()
                 || self.hooks.has(HookEvent::PreToolUse)

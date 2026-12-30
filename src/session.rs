@@ -40,6 +40,11 @@ enum Entry {
     SystemPrompt {
         text: String,
     },
+    /// The start of the freehand prompt, with the path of the context file in it.
+    FreehandPrompt {
+        text: String,
+        context: PathBuf,
+    },
     Usage {
         turn: crate::pricing::TurnUsage,
     },
@@ -302,6 +307,7 @@ fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Res
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
             Entry::ToolStarted { .. }
             | Entry::SystemPrompt { .. }
+            | Entry::FreehandPrompt { .. }
             | Entry::Usage { .. }
             | Entry::Title { .. }
             | Entry::Mode { .. } => {}

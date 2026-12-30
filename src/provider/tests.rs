@@ -25,7 +25,7 @@ fn retry_status_and_header() {
 fn streaming_timeouts_are_idle_not_total() {
     let agent = streaming_agent(false);
     let config = agent.config();
-    assert_eq!(config.timeouts().connect, Some(Duration::from_secs(3)));
+    assert_eq!(config.timeouts().connect, Some(Duration::from_secs(10)));
     assert_eq!(config.timeout_per_read(), Some(Duration::from_secs(300)));
     assert_eq!(config.timeouts().global, None);
     assert_eq!(config.timeouts().recv_body, None);
@@ -104,4 +104,41 @@ fn context_overflow_is_recognized_in_the_words_of_each_server() {
     ] {
         assert!(!refused(message), "{message}");
     }
+}
+
+#[test]
+fn an_unreachable_server_is_named_and_retried_unless_it_is_local() {
+    use ureq::Error;
+    let remote = "https://api.example.com/v1/messages";
+    for (error, reason) in [
+        (Error::HostNotFound, "host not found"),
+        (Error::Timeout(ureq::Timeout::Connect), "timed out"),
+        (
+            Error::Io(std::io::ErrorKind::ConnectionRefused.into()),
+            "connection refused",
+        ),
+    ] {
+        let e = http::send_error(error, remote);
+        assert_eq!(
+            e.to_string(),
+            format!("could not reach api.example.com: {reason}")
+        );
+        assert!(e.retryable() && e.unreachable);
+    }
+    let refused = || Error::Io(std::io::ErrorKind::ConnectionRefused.into());
+    for local in ["http://localhost:11434/v1", "http://[::1]:1/v1"] {
+        assert!(!http::send_error(refused(), local).retryable());
+    }
+}
+
+#[test]
+fn an_overflow_is_never_sent_again_unchanged() {
+    let error = |value| ProviderError::stream_error(&value);
+    let busy = error(serde_json::json!({"code":"server_is_overloaded","message":"Try later"}));
+    assert!(busy.retryable());
+    assert!(busy.to_string().ends_with(": Try later"), "{busy}");
+    let long = error(
+        serde_json::json!({"type":"server_error","message":"maximum context length exceeded"}),
+    );
+    assert!(long.is_context_overflow() && !long.retryable());
 }

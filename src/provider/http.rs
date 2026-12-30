@@ -14,8 +14,10 @@ pub(super) fn streaming_agent(loopback: bool) -> ureq::Agent {
     builder
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_resolve(Some(Duration::from_secs(3)))
-        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        // Tools often run longer than the default of 15 seconds between requests.
+        .max_idle_age(Duration::from_secs(60))
         .timeout_per_read(Some(Duration::from_secs(300)))
         .timeout_per_write(Some(Duration::from_secs(300)))
         .build()
@@ -113,15 +115,7 @@ pub(crate) fn http_post(
         super::debug_requests::write(std::path::Path::new(&dir), body, headers, names)
             .map_err(|e| ProviderError::new(format!("could not write request dump: {e}")))?;
     }
-    let mut response = request.send(body).map_err(|err| match err {
-        ureq::Error::Io(e) => ProviderError::io(e),
-        ureq::Error::ConnectionFailed | ureq::Error::Timeout(_) => {
-            let mut e = ProviderError::new("provider connection failed");
-            e.transient = true;
-            e
-        }
-        _ => ProviderError::new("provider request failed"),
-    })?;
+    let mut response = request.send(body).map_err(|e| send_error(e, url))?;
     if !response.status().is_success() {
         let mut err = ProviderError::new("provider request failed");
         err.status = Some(response.status().as_u16());
@@ -161,9 +155,51 @@ pub(crate) fn http_post(
     Ok(response.into_body())
 }
 
+pub(super) fn send_error(err: ureq::Error, url: &str) -> ProviderError {
+    use std::io::ErrorKind;
+    use ureq::{Error, Timeout};
+    let uri = url.parse::<ureq::http::Uri>().ok();
+    let host = uri.as_ref().and_then(|u| u.host()).unwrap_or("the server");
+    let reason = match &err {
+        Error::HostNotFound => "host not found",
+        Error::Timeout(Timeout::Resolve | Timeout::Connect) => "timed out",
+        Error::ConnectionFailed => "connection failed",
+        Error::Io(e) => match e.kind() {
+            ErrorKind::ConnectionRefused => "connection refused",
+            ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::AddrNotAvailable => "network unreachable",
+            _ => "",
+        },
+        _ => "",
+    };
+    if reason.is_empty() {
+        return match err {
+            Error::Io(e) => ProviderError::io(e),
+            Error::Timeout(_) => {
+                let mut e = ProviderError::new(format!("timed out waiting for {host}"));
+                e.transient = true;
+                e
+            }
+            _ => ProviderError::new("provider request failed"),
+        };
+    }
+    let mut e = ProviderError::new(format!("could not reach {host}: {reason}"));
+    // A local server that is not running will not start by itself.
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    e.transient = !local;
+    e.unreachable = !local;
+    e
+}
+
 // Scrub the actual credentials as well as common credential formats in diagnostics
 // forwarded by gateways. Redact before taking a display-length prefix.
-fn redact(text: &str, headers: &[(&str, &str)]) -> String {
+pub(super) fn redact(text: &str, headers: &[(&str, &str)]) -> String {
     let mut clean = text.to_owned();
     for &(name, value) in headers {
         if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key") {

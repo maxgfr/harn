@@ -285,3 +285,98 @@ fn chat_keeps_parallel_calls_apart_under_one_index() {
     }
     server.join().unwrap();
 }
+
+/// Serve every request on one connection, the end of each response a little late.
+fn one_connection(responses: Vec<Vec<Value>>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for response in responses {
+            mock::read_request(&mut stream);
+            let events: String = response
+                .iter()
+                .map(|v| match v.as_str() {
+                    Some(text) => format!("data: {text}\n\n"),
+                    None => format!("data: {v}\n\n"),
+                })
+                .collect();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{events}\r\n", events.len()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            write!(stream, "0\r\n\r\n").unwrap();
+        }
+    });
+    (url, server)
+}
+
+#[test]
+fn the_next_request_reuses_the_connection() {
+    let run = |provider: &dyn Provider| {
+        for _ in 0..3 {
+            provider
+                .stream(&request(), &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+            // Tools run between two requests.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    };
+    let (url, server) = one_connection(vec![
+        vec![
+            json!({"type":"response.completed","response":{"output":[]}})
+        ];
+        3
+    ]);
+    run(&OpenAiResponses::new(
+        "openai/a".parse().unwrap(),
+        url,
+        None,
+    ));
+    server.join().unwrap();
+    let (url, server) = one_connection(vec![
+        vec![
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!("[DONE]")
+        ];
+        3
+    ]);
+    run(&OpenAiChat::new("openrouter/a".parse().unwrap(), url, None));
+    server.join().unwrap();
+    let (url, server) = one_connection(vec![
+        vec![
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"})
+        ];
+        3
+    ]);
+    run(&Anthropic::new("anthropic/a".parse().unwrap(), url, ""));
+    server.join().unwrap();
+}
+
+#[test]
+fn refused_answers_report_their_usage() {
+    let (url, server) = mock::server(vec![
+        vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":100}}),
+        ],
+        vec![
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ],
+    ]);
+    let model: harn::provider::ModelRef = "anthropic/a".parse().unwrap();
+    let mut agent = harn::agent::Agent::new(
+        Box::new(Anthropic::new(model.clone(), &url, "")),
+        model,
+        vec![],
+        std::env::temp_dir(),
+    );
+    agent.prompt("go", &mut |_| {}).unwrap_err();
+    let (total, last, _) = agent.meter.context(&agent.model);
+    assert_eq!((total.input, total.output, last), (1000, 100, 1000));
+    // A server that reports nothing leaves the usage unknown, not zero.
+    agent.prompt("go", &mut |_| {}).unwrap();
+    assert_eq!(agent.messages.last().unwrap().usage, None);
+    server.join().unwrap();
+}

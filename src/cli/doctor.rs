@@ -95,7 +95,7 @@ pub fn default_model(config: &Config) -> String {
     } else if keyed("openai") {
         "openai/gpt-6.2-sol"
     } else if keyed("openrouter") {
-        "openrouter/anthropic/claude-sonnet-5-5"
+        "openrouter/anthropic/claude-sonnet-5-6"
     } else if executable(&claude) {
         "claude-code/sonnet"
     } else if let Some((name, _, _, model)) = PRESETS.iter().find(|p| keyed(p.0)) {
@@ -197,6 +197,9 @@ pub fn run(config: &Config, account: Option<&str>) -> bool {
     }
     if key_present("ANTHROPIC_API_KEY") {
         println!("– Warning: claude may bill ANTHROPIC_API_KEY instead of your subscription");
+    }
+    if harn::backend::claude_code::redirected() {
+        println!("– Warning: {}", harn::backend::claude_code::REDIRECTED);
     }
     let ollama = config.providers.get("ollama");
     let base = ollama.map_or(harn::provider::ollama::DEFAULT_BASE, |p| &p.base_url);

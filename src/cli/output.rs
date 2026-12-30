@@ -11,6 +11,8 @@ use super::{args::Result, markdown::Markdown, ui};
 pub(super) const PRICE_NOTE: &str =
     "[harn] pricing refresh unavailable. Using saved prices where available.";
 
+const THINKING: &str = "Thinking";
+
 pub fn status(line: &str) -> Result<()> {
     let line = harn::terminal::stderr(line);
     let mut err = io::stderr().lock();
@@ -72,8 +74,10 @@ pub struct TurnOutput {
     // Styled terminals only: show every tool call and meter line (verbose)
     // or only failures and a closing summary (clear).
     verbose: bool,
-    // The running tool's name and label, the number of calls and the start.
-    tool: (String, String),
+    // What the spinner says, the running calls (id, name, label), the number of
+    // calls and the start.
+    label: String,
+    running: Vec<(String, String, String)>,
     calls: usize,
     bash_only: bool,
     started: std::time::Instant,
@@ -99,7 +103,8 @@ impl TurnOutput {
             markdown: None,
             spinner: None,
             verbose: true,
-            tool: Default::default(),
+            label: THINKING.into(),
+            running: Vec::new(),
             calls: 0,
             bash_only: true,
             started: std::time::Instant::now(),
@@ -117,7 +122,7 @@ impl TurnOutput {
         if rich {
             let width = super::editor::terminal_width(&io::stdout());
             self.markdown = Some(Markdown::new(width.saturating_sub(1)));
-            self.spinner = Some(ui::Spinner::start("Thinking"));
+            self.spinner = Some(ui::Spinner::start(THINKING));
         }
         self
     }
@@ -155,8 +160,7 @@ impl TurnOutput {
 
     pub fn event(&mut self, event: AgentEvent) {
         let visible = match &event {
-            AgentEvent::Provider(Event::TextDelta(text)) => !text.is_empty(),
-            AgentEvent::Provider(_) => false,
+            AgentEvent::Provider(event) => matches!(event, Event::Done(_)),
             _ => true,
         };
         if visible && let Some(spinner) = &self.spinner {
@@ -177,8 +181,14 @@ impl TurnOutput {
                 if !self.continuation {
                     self.done_text.clear();
                 }
-                for block in &message.content {
-                    if let Block::Text { text } = block {
+                // Some models label the text before a tool call or an answer. When
+                // there is an answer, the rest is not part of it.
+                let phases = message.replay.as_ref().map(|r| &r.phases);
+                let phases = phases.filter(|p| p.values().any(|p| p == "final_answer"));
+                for (index, block) in message.content.iter().enumerate() {
+                    if let Block::Text { text } = block
+                        && phases.is_none_or(|p| p.get(&index).is_none_or(|p| p == "final_answer"))
+                    {
                         self.done_text.push_str(text);
                     }
                 }
@@ -187,7 +197,14 @@ impl TurnOutput {
                         .content
                         .iter()
                         .any(|block| matches!(block, Block::ToolCall { .. }));
+                // An open code block goes on only in an answer cut at the output limit.
+                if !self.continuation
+                    && let Some(md) = &mut self.markdown
+                {
+                    md.close();
+                }
                 self.usage += message.usage.unwrap_or_default();
+                self.label = THINKING.into();
             }
             AgentEvent::TurnEnd { cumulative, .. } => self.usage = *cumulative,
             AgentEvent::Provider(Event::TextDelta(text)) if !text.is_empty() => {
@@ -204,6 +221,9 @@ impl TurnOutput {
                 if self.write_error.is_none() =>
             {
                 self.write_error = status(line).err();
+                if let (AgentEvent::Retry(_), Some(md)) = (&event, &mut self.markdown) {
+                    md.close();
+                }
             }
             _ => {}
         }
@@ -219,12 +239,23 @@ impl TurnOutput {
                             text
                         };
                         let text = match &mut self.markdown {
-                            Some(md) => md.push(&text),
+                            Some(md) => {
+                                let ready = md.push(&text);
+                                // Text waits for the end of its line; show how it grows.
+                                self.label = match md.pending() {
+                                    "" => "Writing".into(),
+                                    line => ui::tail(line, 40),
+                                };
+                                ready
+                            }
                             None => text,
                         };
+                        if let Some(spinner) = self.spinner.as_ref().filter(|_| !text.is_empty()) {
+                            spinner.pause();
+                        }
                         self.print(&text);
                     }
-                    AgentEvent::ToolStart { name, args, .. } => {
+                    AgentEvent::ToolStart { id, name, args } => {
                         let bash = name.eq_ignore_ascii_case("bash");
                         let detail = if bash {
                             args["description"].as_str()
@@ -235,7 +266,7 @@ impl TurnOutput {
                         .lines()
                         .next()
                         .unwrap_or("");
-                        if let Some(spinner) = &self.spinner {
+                        if self.spinner.is_some() {
                             self.calls += 1;
                             self.bash_only &= bash;
                             if self.verbose {
@@ -244,7 +275,7 @@ impl TurnOutput {
                                     &harn::terminal::stderr(detail),
                                 );
                                 eprintln!("{line}");
-                                spinner.resume(&format!("Running {name}"));
+                                self.label = format!("Running {name}");
                             } else {
                                 // Clear display: the spinner names the action.
                                 let label = match detail {
@@ -257,9 +288,10 @@ impl TurnOutput {
                                 };
                                 let label: String = label.chars().take(60).collect();
                                 let label = harn::terminal::stderr(&label);
-                                spinner.resume(&label);
-                                self.tool = (harn::terminal::stderr(&name), label);
+                                self.label = label;
                             }
+                            let name = harn::terminal::stderr(&name);
+                            self.running.push((id, name, self.label.clone()));
                         } else {
                             let separator = if bash { ": " } else { " " };
                             self.write_error =
@@ -267,30 +299,43 @@ impl TurnOutput {
                         }
                     }
                     AgentEvent::ToolEnd {
-                        output, is_error, ..
+                        id,
+                        output,
+                        is_error,
                     } if self.spinner.is_some() => {
                         let width = super::editor::terminal_width(&io::stderr());
                         let text = harn::terminal::stderr(&output);
+                        // Several calls can run at once.
+                        let call = self.running.iter().position(|(run, ..)| *run == id);
+                        let (_, name, label) =
+                            call.map(|i| self.running.remove(i)).unwrap_or_default();
                         if self.verbose {
                             eprintln!("{}", ui::preview(&text, is_error, width));
                         } else if is_error {
-                            let (name, label) = &self.tool;
-                            eprintln!("{}", ui::failure(name, label, &text, width));
+                            eprintln!("{}", ui::failure(&name, &label, &text, width));
                         }
-                        self.spinner.as_ref().unwrap().resume("Thinking");
+                        self.label = match self.running.last() {
+                            Some((.., label)) => label.clone(),
+                            None => THINKING.into(),
+                        };
                     }
                     AgentEvent::TurnEnd { status: line, .. } => {
                         // Clear display: the status lines under the prompt show usage.
                         if self.verbose || self.spinner.is_none() {
                             self.write_error = status(&line).err();
                         }
-                        if let Some(spinner) = &self.spinner {
-                            spinner.resume("Thinking");
-                        }
+                        self.running.clear();
+                        self.label = THINKING.into();
                     }
+                    AgentEvent::Retry(_) => self.label = THINKING.into(),
                     _ => {}
                 }
             }
+        }
+        // Everything above ends its line, so the spinner can have the next one. The
+        // caller prints after an error.
+        if let Some(spinner) = self.spinner.as_ref().filter(|_| !self.error_seen) {
+            spinner.resume(&self.label);
         }
         if self.write_error.is_some() {
             self.cancel
@@ -346,5 +391,34 @@ impl TurnOutput {
             out.flush()?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harn::message::{Message, Replay};
+
+    #[test]
+    fn the_final_text_leaves_out_what_was_said_on_the_way() {
+        let mut message = Message::assistant(&"test/model".parse().unwrap());
+        message.content = ["Looking at the tests.", "Fixed."]
+            .map(|text| Block::Text { text: text.into() })
+            .into();
+        let run = |phases: &[(usize, &str)]| {
+            let mut message = message.clone();
+            message.replay = Some(Replay {
+                phases: phases.iter().map(|(i, p)| (*i, p.to_string())).collect(),
+                ..Default::default()
+            });
+            let mut output = TurnOutput::new(false, true, Default::default());
+            output.event(AgentEvent::Provider(Event::Done(message)));
+            output.done_text
+        };
+        assert_eq!(run(&[(0, "commentary"), (1, "final_answer")]), "Fixed.");
+        // Without an answer, or without labels, everything counts.
+        let all = "Looking at the tests.Fixed.";
+        assert_eq!(run(&[(0, "commentary"), (1, "commentary")]), all);
+        assert_eq!(run(&[]), all);
     }
 }
