@@ -49,7 +49,7 @@ fn controlling_terminal() -> Result<std::fs::File> {
 }
 fn confirm(tty: std::fs::File, question: &str) -> Result<bool> {
     // A trust review can start inside a turn, while Esc is being watched.
-    super::editor::line_mode(|| {
+    let ask = || {
         let mut tty = BufReader::new(tty);
         write!(tty.get_mut(), "{question} [y/N] ")?;
         tty.get_mut().flush()?;
@@ -59,7 +59,8 @@ fn confirm(tty: std::fs::File, question: &str) -> Result<bool> {
             answer.trim().to_ascii_lowercase().as_str(),
             "y" | "yes"
         ))
-    })
+    };
+    super::ui::hidden(|| super::editor::line_mode(ask))
 }
 
 fn review(config: &Config, root: &Path, yes: bool) -> Result<bool> {
@@ -239,8 +240,7 @@ pub(super) fn approval(
         .open("/dev/tty")
         .ok()?;
     Some(Box::new(move |req| {
-        super::ui::pause_current();
-        super::editor::line_mode(|| {
+        let ask = || {
             if write!(
                 tty,
                 "[harn] allow {}: {}? ({}) [y/N] ",
@@ -278,7 +278,10 @@ pub(super) fn approval(
                     Err(_) => break,
                 }
             }
+            // Cancelled: leave the question's line.
+            let _ = tty.write_all(b"\n");
             false
-        })
+        };
+        super::ui::hidden(|| super::editor::line_mode(ask))
     }))
 }

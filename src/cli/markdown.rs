@@ -52,6 +52,16 @@ impl Markdown {
         out
     }
 
+    /// The line that is still being written.
+    pub(super) fn pending(&self) -> &str {
+        &self.pending
+    }
+
+    /// Forget a code block left open by a message that is over.
+    pub(super) fn close(&mut self) {
+        self.fence = None;
+    }
+
     fn line(&mut self, line: &str) -> String {
         let trimmed = line.trim();
         if self.fence.is_none() && trimmed.starts_with('|') {
@@ -88,9 +98,11 @@ impl Markdown {
             }
             return self.emit(format!("{DIM}│{RESET} {CODE}{line}{RESET}"));
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let mark = trimmed.chars().next().unwrap_or('`');
-            let marks: String = trimmed.chars().take_while(|&c| c == mark).collect();
+        let mark = trimmed.chars().next().unwrap_or(' ');
+        let marks: String = trimmed.chars().take_while(|&c| c == mark).collect();
+        // Backticks after the opening ones make it a code span on one line.
+        if marks.len() >= 3 && (mark == '~' || mark == '`' && !trimmed[marks.len()..].contains('`'))
+        {
             let lang = trimmed[marks.len()..].trim().to_string();
             self.fence = Some(marks);
             return if lang.is_empty() {
@@ -150,23 +162,17 @@ impl Markdown {
             return String::new();
         }
         let lines = std::mem::take(&mut self.table);
-        let cells: Vec<Vec<&str>> = lines
-            .iter()
-            .map(|l| {
-                let l = l.strip_prefix('|').unwrap_or(l);
-                let l = l.strip_suffix('|').unwrap_or(l);
-                l.split('|').map(str::trim).collect()
-            })
-            .collect();
-        let rule = |r: &Vec<&str>| {
+        let cells: Vec<Vec<String>> = lines.iter().map(|l| cells(l)).collect();
+        let rule = |r: &Vec<String>| {
             r.iter()
                 .all(|c| c.contains('-') && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
         };
         let header = cells.len() > 1 && rule(&cells[1]);
         let rows: Vec<Vec<String>> = cells
             .iter()
-            .filter(|r| !rule(r))
-            .map(|r| r.iter().map(|c| inline(c, "")).collect())
+            .enumerate()
+            .filter(|(i, _)| !(header && *i == 1))
+            .map(|(_, r)| r.iter().map(|c| inline(c, "")).collect())
             .collect();
         let mut widths = vec![0; rows.iter().map(Vec::len).max().unwrap_or(0)];
         for row in &rows {
@@ -203,6 +209,22 @@ impl Markdown {
         out.push_str(&border("└", "┴", "┘"));
         self.emit(out)
     }
+}
+
+/// The cells of a table row. `\|` is a pipe inside a cell.
+fn cells(row: &str) -> Vec<String> {
+    let mut cells = vec![String::new()];
+    let mut chars = row.strip_prefix('|').unwrap_or(row).chars().peekable();
+    while let Some(c) = chars.next() {
+        let cell = cells.last_mut().unwrap();
+        match c {
+            '\\' if chars.peek() == Some(&'|') => cell.extend(chars.next()),
+            '|' if chars.peek().is_none() => {}
+            '|' => cells.push(String::new()),
+            c => cell.push(c),
+        }
+    }
+    cells.iter().map(|cell| cell.trim().to_owned()).collect()
 }
 
 /// The marker to display and the item text, for bullets, tasks and numbers.
@@ -305,6 +327,46 @@ fn link(text: &str) -> Option<(&str, &str, usize)> {
         .then_some((label, url, end + 1))
 }
 
+/// Whether a span opened by `mark` at the start of `text`, after `prev`, is closed
+/// later on. File patterns such as `src/**/*.rs` are not spans.
+fn closed(text: &str, mark: &str, prev: char) -> bool {
+    let rest = &text[mark.len()..];
+    let next = rest.chars().next().unwrap_or(' ');
+    let pattern = match mark {
+        "**" => next == '/' && prev == '/',
+        "*" => matches!(next, '.' | '/' | '*'),
+        _ => false,
+    };
+    !next.is_whitespace()
+        && !pattern
+        && rest.match_indices(mark).any(|(at, _)| {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + mark.len()..].chars().next();
+            before.is_some_and(|c| !c.is_whitespace())
+                && !(mark == "_" && after.is_some_and(char::is_alphanumeric))
+        })
+}
+
+/// A code span at the start of `text`: the code and the bytes used. As many backticks
+/// close it as opened it.
+fn code(text: &str) -> Option<(&str, usize)> {
+    let run = |text: &str| text.bytes().take_while(|&b| b == b'`').count();
+    let marks = run(text);
+    let mut at = marks;
+    while let Some(found) = text[at..].find('`') {
+        at += found;
+        let len = run(&text[at..]);
+        if len == marks {
+            let code = &text[marks..at];
+            let inner = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
+            let inner = inner.filter(|c| !c.trim().is_empty());
+            return Some((inner.unwrap_or(code), at + marks));
+        }
+        at += len;
+    }
+    None
+}
+
 /// Style `code`, **bold**, *italic*, ~~strike~~ and links; `base` is the
 /// surrounding style, restored after each span.
 fn inline(text: &str, base: &str) -> String {
@@ -327,12 +389,16 @@ fn inline(text: &str, base: &str) -> String {
         if c == '\\' && next.is_some_and(|n| n.is_ascii_punctuation()) {
             out.extend(next);
             used += 1;
-        } else if c == '`' && rest[1..].contains('`') {
-            let end = 1 + rest[1..].find('`').unwrap_or(0);
-            out.push_str(CODE);
-            out.push_str(&rest[1..end]);
-            out.push_str(&restore(bold, italic, strike));
-            used = end + 1;
+        } else if c == '`' {
+            if let Some((code, len)) = code(rest) {
+                out.push_str(CODE);
+                out.push_str(code);
+                out.push_str(&restore(bold, italic, strike));
+                used = len;
+            } else {
+                used = rest.len() - rest.trim_start_matches('`').len();
+                out.push_str(&rest[..used]);
+            }
         } else if let Some((label, url, len)) = (c == '[').then(|| link(rest)).flatten() {
             let after = restore(bold, italic, strike);
             out.push_str(&format!("{UNDERLINE}{label}{after}"));
@@ -342,20 +408,21 @@ fn inline(text: &str, base: &str) -> String {
             used = len;
         } else if rest.starts_with("**") || rest.starts_with("~~") {
             let flag = if c == '*' { &mut bold } else { &mut strike };
-            *flag = !*flag;
-            if *flag {
+            used = 2;
+            if *flag && !prev.is_whitespace() {
+                *flag = false;
+                out.push_str(&restore(bold, italic, strike));
+            } else if !*flag && closed(rest, &rest[..2], prev) {
+                *flag = true;
                 out.push_str(if c == '*' { BOLD } else { STRIKE });
             } else {
-                out.push_str(&restore(bold, italic, strike));
+                out.push_str(&rest[..2]);
             }
-            used = 2;
         } else if (c == '*' || c == '_')
             && if italic {
                 !prev.is_whitespace() && !(c == '_' && next.is_some_and(char::is_alphanumeric))
             } else {
-                next.is_some_and(|n| !n.is_whitespace())
-                    && !(c == '_' && prev.is_alphanumeric())
-                    && rest[1..].contains(c)
+                !(c == '_' && prev.is_alphanumeric()) && closed(rest, &rest[..1], prev)
             }
         {
             italic = !italic;
@@ -467,6 +534,54 @@ mod tests {
         assert!(out.contains("\x1b[3mem\x1b[0m"), "{out:?}");
         assert_eq!(plain(&out), "an em and snake_case_name, 2 * 3 * 4, *lit*\n");
         assert!(render(0, "~~old~~\n").contains("\x1b[9mold"));
+    }
+
+    #[test]
+    fn file_patterns_and_unclosed_marks_stay_as_written() {
+        for line in [
+            "all of src/**/*.rs, then",
+            "src/**/*.rs and tests/**/*.rs",
+            "*.rs and *.toml",
+            "a ** b ** c",
+            "an open **mark",
+            "an open ` or ``` mark",
+        ] {
+            assert_eq!(render(0, &format!("{line}\n")), format!("{line}\n"));
+        }
+        let out = render(0, "**/undo** reads **src/*.rs**, ***all*** of it\n");
+        assert!(out.starts_with("\x1b[1m/undo\x1b[0m reads \x1b[1msrc/*.rs\x1b[0m"));
+        assert_eq!(plain(&out), "/undo reads src/*.rs, all of it\n");
+    }
+
+    #[test]
+    fn a_fence_closed_on_its_line_is_a_code_span() {
+        assert_eq!(
+            render(0, "```cargo test```\n**next**\n"),
+            "\x1b[36mcargo test\x1b[0m\n\x1b[1mnext\x1b[0m\n"
+        );
+        assert_eq!(plain(&render(0, "use `` a`b `` here\n")), "use a`b here\n");
+    }
+
+    #[test]
+    fn an_open_block_ends_with_its_message() {
+        let mut md = Markdown::new(0);
+        md.push("```\ncode");
+        // An answer cut at the output limit goes on inside the block.
+        assert_eq!(plain(&md.finish()), "│ code\n");
+        assert_eq!(plain(&md.push("more\n")), "│ more\n");
+        md.close();
+        assert_eq!(md.push("text\n"), "text\n");
+    }
+
+    #[test]
+    fn table_cells_keep_escaped_pipes_and_dashes() {
+        assert_eq!(
+            plain(&render(
+                0,
+                "| a | b |\n|---|---|\n| `x \\| y` | - |\n| - | - |\n"
+            )),
+            "┌───────┬───┐\n│ a     │ b │\n├───────┼───┤\n│ x | y │ - │\n│ -     │ - │\n└───────┴───┘\n"
+        );
     }
 
     #[test]

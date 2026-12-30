@@ -565,21 +565,33 @@ impl Editor {
             cursor = 2 + self.cursor;
         }
         let columns = width.saturating_sub(1);
-        let start = cursor.saturating_sub(columns);
-        let visible: String = prefix
+        let text: Vec<char> = prefix
             .chars()
             .chain(content.iter().copied())
-            .skip(start)
-            .take(columns)
             .map(|c| match c {
                 '\n' => '↵',
                 c if c.is_control() => ' ',
                 c => c,
             })
             .collect();
+        // Drop characters at the start until the cursor fits, in columns.
+        let mut place = text[..cursor].iter().map(|&c| char_width(c)).sum::<usize>();
+        let mut start = 0;
+        while place > columns {
+            place -= char_width(text[start]);
+            start += 1;
+        }
+        let mut used = 0;
+        let visible: String = text[start..]
+            .iter()
+            .take_while(|&&c| {
+                used += char_width(c);
+                used <= columns
+            })
+            .collect();
         let mut row = format!("\r\x1b[2K{visible}\r");
-        if cursor > start {
-            row.push_str(&format!("\x1b[{}C", cursor - start));
+        if place > 0 {
+            row.push_str(&format!("\x1b[{place}C"));
         }
         row
     }
@@ -615,7 +627,7 @@ impl Painter {
         let columns = term.width().saturating_sub(1);
         let mut lines = String::new();
         for line in &self.footer {
-            let line: String = line.chars().take(columns).collect();
+            let line = cut(line, columns);
             lines.push_str(&format!("\r\n\x1b[2K\x1b[2m{line}\x1b[0m"));
         }
         lines.push_str(&format!("\x1b[{}A", self.footer.len()));
@@ -768,17 +780,16 @@ fn select(
         let (height, width) = (screen.0.height(), screen.0.width().saturating_sub(1));
         let rows = height.saturating_sub(4).max(1);
         top = top.min(pos).max((pos + 1).saturating_sub(rows));
-        let mut out = format!("\x1b[H\x1b[2J\x1b[1m{title}\x1b[0m");
+        let mut out = format!("\x1b[H\x1b[2J\x1b[1m{}\x1b[0m", cut(title, width));
         if !filter.is_empty() {
-            out.push_str(&format!("  \x1b[2mfilter: {filter}\x1b[0m"));
+            let room = width.saturating_sub(view::text_width(title) + 2);
+            let filter = cut(&format!("filter: {filter}"), room);
+            out.push_str(&format!("  \x1b[2m{filter}\x1b[0m"));
         }
         out.push_str("\r\n\r\n");
         for (row, &i) in shown.iter().enumerate().skip(top).take(rows) {
             let mark = if Some(i) == current { '●' } else { ' ' };
-            let text: String = format!(" {mark} {} ", items[i])
-                .chars()
-                .take(width)
-                .collect();
+            let text = cut(&format!(" {mark} {} ", items[i]), width);
             if row == pos {
                 out.push_str(&format!("\x1b[7m{text}\x1b[0m\r\n"));
             } else {
@@ -788,8 +799,10 @@ fn select(
         if shown.is_empty() {
             out.push_str("\x1b[2m   no match\x1b[0m\r\n");
         }
+        let keys = "↑↓ select · enter choose · esc cancel · type to filter";
         out.push_str(&format!(
-            "\x1b[{height};1H\x1b[2m↑↓ select · enter choose · esc cancel · type to filter\x1b[0m"
+            "\x1b[{height};1H\x1b[2m{}\x1b[0m",
+            cut(keys, width)
         ));
         screen.0.write(&out)?;
         let event = loop {

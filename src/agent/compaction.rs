@@ -83,10 +83,23 @@ impl Agent {
                         shorten(&mut history, &mut max_tokens);
                         request.messages = vec![Message::text(Role::User, text(&history))];
                         request.max_tokens = max_tokens;
-                        send(&request)?
+                        send(&request)
                     }
-                    result => result?,
+                    result => result,
                 };
+                let mut message = match message {
+                    // The cancellation closed the connection before any answer.
+                    Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
+                    message => message?,
+                };
+                if message.stop_reason == Some(StopReason::Aborted) && message.usage.is_none() {
+                    // Like a cancelled turn: an estimate, or the session cost is lost.
+                    message.usage = Some(Usage {
+                        input: freehand::history_tokens(&request.messages),
+                        output: freehand::history_tokens(std::slice::from_ref(&message)),
+                        ..Default::default()
+                    });
+                }
                 (message, None)
             }
             Backend::ClaudeCode(backend) => {

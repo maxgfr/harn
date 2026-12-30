@@ -250,6 +250,8 @@ struct App {
     depth: usize,
     /// Lines typed during a turn, shared with every agent of this session.
     steer: Arc<Mutex<Vec<String>>>,
+    /// Text the next prompt starts with.
+    draft: String,
 }
 
 /// Deepest helper run: a helper may start helpers, theirs may not.
@@ -401,7 +403,10 @@ impl App {
         }
         session.claim()?;
         let (_, messages, model, _) = session.load()?;
-        if let Some(mode) = session_mode(&session)? {
+        // Like at startup, an explicit tool list wins over the recorded mode.
+        if self.opts.tools.is_none()
+            && let Some(mode) = session_mode(&session)?
+        {
             self.opts.freehand = mode;
         }
         if let Some(agent) = &mut self.agent {
@@ -489,6 +494,20 @@ impl App {
         Ok(())
     }
 
+    /// Select the native runtime mode and record it, so a resume without another
+    /// prompt keeps it too.
+    fn set_mode(&mut self, freehand: bool) -> Result<()> {
+        if self.opts.freehand != freehand
+            && self.model.provider != "claude-code"
+            && let Some(session) = self.session()
+            && !session.load()?.1.is_empty()
+        {
+            session.append_mode(freehand)?;
+        }
+        self.opts.freehand = freehand;
+        Ok(())
+    }
+
     fn set_reasoning(&mut self, level: &str) -> Result<()> {
         harn::config::validate_reasoning(level)?;
         self.reasoning = Some(level.into());
@@ -518,6 +537,31 @@ impl App {
         Ok(())
     }
 
+    /// Run a turn while the terminal watches for Esc and typed lines.
+    fn watched_turn(
+        &mut self,
+        tty: Option<&mut editor::Tty>,
+        text: &str,
+        compact: bool,
+    ) -> Result<ExitCode> {
+        let Some(tty) = tty else {
+            return self.turn(text, compact);
+        };
+        let steerable = !compact
+            && self
+                .agent
+                .as_ref()
+                .map_or(self.model.provider != "claude-code", |a| a.steerable());
+        let steer = self.steer.clone();
+        let turn = tty.watch(steerable.then_some(&*steer), || self.turn(text, compact));
+        // Lines the model never read return to the prompt.
+        let unread = std::mem::take(&mut *steer.lock().unwrap_or_else(|e| e.into_inner()));
+        if !unread.is_empty() {
+            self.draft = unread.join("\n");
+        }
+        turn
+    }
+
     fn turn(&mut self, text: &str, compact: bool) -> Result<ExitCode> {
         if self.model.provider == "claude-code" {
             if self.sandbox != SandboxMode::Off && !self.warned_claude_sandbox {
@@ -533,14 +577,15 @@ impl App {
                 self.warned_claude_freehand = true;
             }
         }
+        let signals = self.signals.clone();
+        // From here on Esc and Ctrl-C cancel the turn, during the snapshot too.
+        signals.begin();
         let before = (self.interactive && !compact)
             .then(|| undo::snapshot(&self.opts.cwd))
             .flatten();
         let json = self.opts.json;
         let quiet = self.opts.quiet;
         let clear = self.clear;
-        let signals = self.signals.clone();
-        signals.begin();
         let agent = match self.ensure_agent() {
             Ok(agent) => agent,
             Err(e) => {
@@ -950,10 +995,14 @@ pub fn run() -> Result<ExitCode> {
         clear: true,
         depth,
         steer: Default::default(),
+        draft: String::new(),
     };
     app.clear = app.config.display.as_deref() != Some("verbose");
     let mut code = ExitCode::SUCCESS;
     let mut keep_reading = true;
+    let mut tty = (repl && repl::use_editor())
+        .then(|| editor::Tty::new(app.signals.clone()))
+        .transpose()?;
     if let Some(name) = builtin.filter(|_| app.model.provider != "claude-code") {
         // /compact hands its text to the model. Others would act on it, as a path for instance.
         if has_piped && name != "/compact" {
@@ -962,15 +1011,15 @@ pub fn run() -> Result<ExitCode> {
             );
         }
         let mut failed = false;
-        keep_reading = repl::command(&mut app, &text, &mut failed, None)?;
+        keep_reading = repl::command(&mut app, &text, &mut failed, tty.as_mut())?;
         if failed {
             code = ExitCode::FAILURE;
         }
     } else if !text.trim().is_empty() {
-        code = app.turn(&text, false)?;
+        code = app.watched_turn(tty.as_mut(), &text, false)?;
     }
     if repl && keep_reading && !app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
-        let repl_code = repl::run(&mut app)?;
+        let repl_code = repl::run(&mut app, tty)?;
         if code == ExitCode::SUCCESS {
             code = repl_code;
         }
