@@ -6,7 +6,7 @@ use harn::{
 };
 use std::{
     fs::OpenOptions,
-    io::{BufRead, BufReader, IsTerminal, Write},
+    io::{IsTerminal, Write},
     path::Path,
 };
 
@@ -37,28 +37,58 @@ fn describe(set: &Hooks, emit: &mut dyn FnMut(&str)) {
 }
 
 fn controlling_terminal() -> Result<std::fs::File> {
-    let tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| "trust requires a controlling terminal or --yes")?;
+    let tty = open_tty().map_err(|_| "trust requires a controlling terminal or --yes")?;
     if !tty.is_terminal() {
         return Err("trust requires a controlling terminal or --yes".into());
     }
     Ok(tty)
 }
-fn confirm(tty: std::fs::File, question: &str) -> Result<bool> {
+
+fn open_tty() -> std::io::Result<std::fs::File> {
+    OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
+
+/// Whether the user answers yes, or None when `cancelled` first. The reads do not block:
+/// macOS cannot poll this device.
+fn answer(tty: &mut std::fs::File, cancelled: impl Fn() -> bool) -> Option<bool> {
+    use nix::fcntl::{FcntlArg::F_SETFL, OFlag, fcntl};
+    use std::{io::Read, time::Duration};
+    if fcntl(&*tty, F_SETFL(OFlag::O_NONBLOCK)).is_err() {
+        return Some(false);
+    }
+    let mut answer = Vec::new();
+    let mut bytes = [0; 128];
+    while !cancelled() {
+        match tty.read(&mut bytes) {
+            Ok(0) => return Some(false),
+            Ok(n) => {
+                answer.extend_from_slice(&bytes[..n]);
+                if answer.ends_with(b"\n") {
+                    let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+                    return Some(matches!(answer.trim(), "y" | "yes"));
+                }
+                if answer.len() >= 4096 {
+                    return Some(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Some(false),
+        }
+    }
+    // Leave the question's line.
+    let _ = tty.write_all(b"\n");
+    None
+}
+
+fn confirm(mut tty: std::fs::File, question: &str) -> Result<bool> {
     // A trust review can start inside a turn, while Esc is being watched.
     let ask = || {
-        let mut tty = BufReader::new(tty);
-        write!(tty.get_mut(), "{question} [y/N] ")?;
-        tty.get_mut().flush()?;
-        let mut answer = String::new();
-        tty.read_line(&mut answer)?;
-        Ok(matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "y" | "yes"
-        ))
+        write!(tty, "{question} [y/N] ")?;
+        tty.flush()?;
+        answer(&mut tty, super::signals::stopping).ok_or_else(|| "cancelled".into())
     };
     super::ui::hidden(|| super::editor::line_mode(ask))
 }
@@ -232,13 +262,7 @@ pub(super) fn doctor(config: &Config, cwd: &Path) -> bool {
 pub(super) fn approval(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<harn::agent::ApprovalCallback> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt, sync::atomic::Ordering, time::Duration};
-    let mut tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .ok()?;
+    let mut tty = open_tty().ok()?;
     Some(Box::new(move |req| {
         let ask = || {
             if write!(
@@ -251,36 +275,9 @@ pub(super) fn approval(
             {
                 return false;
             }
-            let mut answer = Vec::new();
-            let mut bytes = [0; 128];
-            while !cancel.load(Ordering::Acquire) {
-                match tty.read(&mut bytes) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        answer.extend_from_slice(&bytes[..n]);
-                        if answer.ends_with(b"\n") {
-                            return matches!(
-                                String::from_utf8_lossy(&answer)
-                                    .trim()
-                                    .to_ascii_lowercase()
-                                    .as_str(),
-                                "y" | "yes"
-                            );
-                        }
-                        if answer.len() >= 4096 {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(30))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            // Cancelled: leave the question's line.
-            let _ = tty.write_all(b"\n");
-            false
+            answer(&mut tty, || {
+                cancel.load(std::sync::atomic::Ordering::Acquire)
+            }) == Some(true)
         };
         super::ui::hidden(|| super::editor::line_mode(ask))
     }))

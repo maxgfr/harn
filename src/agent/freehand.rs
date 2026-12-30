@@ -227,24 +227,16 @@ impl Agent {
         let mut compacted = false;
         loop {
             if overflow {
-                let images = unseen_images(&self.messages);
-                let request = self.current_request();
                 self.compact_inner("Retain the task and progress.", true, on)?;
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(ProviderError::new("cancelled"));
                 }
-                let mut text = COMPACTED.to_string();
-                if let Some(request) = request {
-                    text.push_str(REQUEST);
-                    text.push_str(&request);
-                }
-                let mut note = Message::new(Role::User, vec![Block::Text { text }]);
-                note.content.extend(images);
-                if let Some(session) = &self.session {
-                    session.append_message(&note).map_err(storage_error)?;
-                }
-                self.messages.push(note);
                 compacted = true;
+                // The summary took the place of this response.
+                if self.responses >= self.max_turns {
+                    return Err(self.turn_limit());
+                }
+                self.responses += 1;
             }
             let e = match self.stream_request(req, on) {
                 Ok(message) => return Ok(message),
@@ -281,38 +273,26 @@ const COMPACTED: &str = "[harn] compacted context at the model window limit";
 const REQUEST: &str = ". The user's current request, word for word:\n";
 
 impl Agent {
-    /// The last prompt of the user with the lines typed since, for a compaction in the
-    /// middle of the work: a summary could change the request or lose it.
+    /// The prompt being worked on, for a compaction in the middle of the work: a
+    /// summary could change the request or lose it.
     pub(super) fn current_request(&self) -> Option<String> {
-        let mut lines = Vec::new();
-        for message in self.messages.iter().rev().filter(|m| m.role == Role::User) {
-            let mut found = Vec::new();
-            for block in &message.content {
-                let Block::Text { text } = block else {
-                    continue;
-                };
-                if text.starts_with(STEERED) {
-                    lines.push(text.clone());
-                } else if let Some((_, request)) = text
-                    .split_once(REQUEST)
-                    .filter(|(note, _)| *note == COMPACTED)
-                {
-                    found.push(request);
-                } else if block.note().is_none() {
-                    found.push(text);
-                }
-            }
-            if !found.is_empty() {
-                lines.push(found.join("\n"));
-                break;
-            }
-        }
-        lines.reverse();
-        let mut request = lines.join("\n");
+        let mut request = self.request.clone();
         // A request that fills the window would only overflow it again.
         let window = self.meter.prices.window(&self.model).unwrap_or(u64::MAX);
         compaction::keep_ends(&mut request, (window / 8).min(8_000) as usize);
         (!request.is_empty()).then_some(request)
+    }
+
+    /// What the model still needs next to the summary of an unfinished request.
+    pub(super) fn carry_over(&self) -> Message {
+        let mut text = COMPACTED.to_string();
+        if let Some(request) = self.current_request() {
+            text.push_str(REQUEST);
+            text.push_str(&request);
+        }
+        let mut note = Message::new(Role::User, vec![Block::Text { text }]);
+        note.content.extend(unseen_images(&self.messages));
+        note
     }
 }
 

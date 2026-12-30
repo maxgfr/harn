@@ -1,6 +1,6 @@
 //! `harn key`: save provider API keys without putting them on a command line.
 use super::args::Result;
-use harn::config::{PRESETS, store_key, stored_keys};
+use harn::config::{Config, PRESETS, store_key, stored_keys};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 const USAGE: &str = "usage: harn key list | harn key set PROVIDER | harn key rm PROVIDER";
@@ -12,6 +12,8 @@ fn read_secret(provider: &str) -> Result<String> {
         use nix::sys::termios::{LocalFlags, SetArg::TCSANOW, tcgetattr, tcsetattr};
         let stdin = io::stdin();
         let saved = tcgetattr(&stdin)?;
+        // Ctrl-C ends harn here: the echo must come back.
+        super::signals::restore_when_interrupted();
         let mut hidden = saved.clone();
         hidden.local_flags.remove(LocalFlags::ECHO);
         eprint!("API key for {provider}: ");
@@ -31,7 +33,7 @@ fn read_secret(provider: &str) -> Result<String> {
     Ok(key.into())
 }
 
-pub(super) fn command(args: &[String], providers: &[String]) -> Result<()> {
+pub(super) fn command(args: &[String], config: &Config) -> Result<()> {
     match args {
         [list] if list == "list" => {
             let stored = stored_keys()?;
@@ -39,11 +41,16 @@ pub(super) fn command(args: &[String], providers: &[String]) -> Result<()> {
                 .into_iter()
                 .chain(PRESETS.iter().map(|p| p.0))
                 .map(String::from)
-                .chain(providers.iter().cloned())
+                .chain(config.providers.keys().cloned())
                 .chain(stored.keys().cloned());
             let mut seen = std::collections::BTreeSet::new();
             for name in names.filter(|n| seen.insert(n.clone())) {
-                let env = super::doctor::variable(&name).filter(|v| super::doctor::key_present(v));
+                // A configured provider replaces a built-in one of the same name.
+                let env = match config.providers.get(&name) {
+                    Some(custom) => custom.api_key_env.as_deref(),
+                    None => super::doctor::variable(&name),
+                };
+                let env = env.filter(|v| super::doctor::key_present(v));
                 let state = match (env, stored.contains_key(&name)) {
                     (Some(var), true) => format!("{var} (overrides the saved key)"),
                     (Some(var), false) => var.into(),

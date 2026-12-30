@@ -11,6 +11,59 @@ use std::{
 
 pub const PROMPT: &str = include_str!("prompt.md");
 
+const TOOLS: [&str; 4] = ["read", "write", "edit", "bash"];
+
+/// A saved prompt, with its built-in part as it is for these tools.
+pub(crate) fn for_tools(system: &str, tools: &[&str]) -> String {
+    for set in 0..1 << TOOLS.len() {
+        let had: Vec<_> = (0..TOOLS.len())
+            .filter(|i| set & (1 << i) != 0)
+            .map(|i| TOOLS[i])
+            .collect();
+        if let Some(rest) = system.strip_prefix(&base_prompt(&had)) {
+            return base_prompt(tools) + rest;
+        }
+    }
+    system.into()
+}
+
+/// The built-in prompt for these tools: it speaks only of those the model has.
+pub(crate) fn base_prompt(tools: &[&str]) -> String {
+    let has = |name: &str| tools.contains(&name);
+    let mut prompt = PROMPT.to_string();
+    if TOOLS.into_iter().all(has) {
+        return prompt;
+    }
+    prompt = prompt.replace(
+        "You have four tools:\n",
+        if tools.is_empty() {
+            "You have no tools: answer from the conversation alone.\n"
+        } else if TOOLS.into_iter().any(has) {
+            "You have these tools:\n"
+        } else {
+            ""
+        },
+    );
+    let mut drop = |from: &str, to: &str| {
+        if let Some(start) = prompt.find(from)
+            && let Some(len) = prompt[start..].find(to)
+        {
+            prompt.replace_range(start..start + len + to.len(), "");
+        }
+    };
+    for name in TOOLS.into_iter().filter(|name| !has(name)) {
+        drop(&format!("- {name}: "), "\n");
+    }
+    if !(has("edit") && has("write")) {
+        drop("Prefer edit over write", ". ");
+    }
+    if !has("bash") {
+        drop("Verify changes by running", "claiming success. ");
+        drop(" Use harn skills to locate", "on demand.");
+    }
+    prompt
+}
+
 fn command(cwd: &Path, exe: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(exe)
         .args(args)
@@ -384,6 +437,33 @@ pub fn prompt_images(cwd: &Path, text: &str) -> std::io::Result<Vec<crate::messa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_names_only_the_tools_there_are() {
+        assert_eq!(base_prompt(&["read", "write", "edit", "bash"]), PROMPT);
+        for (tools, missing) in [
+            (&["read"][..], &["bash", "Prefer edit", "- write:"][..]),
+            (
+                &["bash"],
+                &["- read:", "- write:", "- edit:", "Prefer edit"],
+            ),
+            (&[], &["You have four", "- ", "bash"]),
+        ] {
+            let prompt = base_prompt(tools);
+            for text in missing {
+                assert!(!prompt.contains(text), "{tools:?} {text}: {prompt}");
+            }
+            for tool in tools {
+                assert!(prompt.contains(&format!("- {tool}: ")), "{prompt}");
+            }
+            assert!(!prompt.contains("four tools") && !prompt.contains("  "));
+            assert_eq!(for_tools("Mine.", tools), "Mine.");
+            // A resumed session keeps the rest of its prompt.
+            let saved = format!("{prompt} Be brief.");
+            assert_eq!(for_tools(&saved, tools), saved);
+            assert_eq!(for_tools(&saved, &TOOLS), format!("{PROMPT} Be brief."));
+        }
+    }
 
     #[test]
     fn mentions_start_a_word_and_quotes_keep_spaces() {

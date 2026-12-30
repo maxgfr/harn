@@ -63,8 +63,11 @@ pub struct TurnOutput {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     filter: harn::terminal::Filter,
     continuation: bool,
-    pub usage: Usage,
-    pub done_text: String,
+    /// The answer: text without a label, or labelled as the answer.
+    done_text: String,
+    /// All the text, which is the answer when none is labelled so.
+    progress: String,
+    answered: bool,
     needs_newline: bool,
     pub error_seen: bool,
     write_error: Option<Box<dyn std::error::Error>>,
@@ -95,8 +98,9 @@ impl TurnOutput {
             cancel,
             filter: Default::default(),
             continuation: false,
-            usage: Usage::default(),
             done_text: String::new(),
+            progress: String::new(),
+            answered: false,
             needs_newline: false,
             error_seen: false,
             write_error: None,
@@ -180,17 +184,23 @@ impl TurnOutput {
             AgentEvent::Provider(Event::Done(message)) => {
                 if !self.continuation {
                     self.done_text.clear();
+                    self.progress.clear();
+                    self.answered = false;
                 }
                 // Some models label the text before a tool call or an answer. When
-                // there is an answer, the rest is not part of it.
+                // there is an answer, the rest is not part of it, also when the output
+                // limit cut between them.
                 let phases = message.replay.as_ref().map(|r| &r.phases);
-                let phases = phases.filter(|p| p.values().any(|p| p == "final_answer"));
                 for (index, block) in message.content.iter().enumerate() {
-                    if let Block::Text { text } = block
-                        && phases.is_none_or(|p| p.get(&index).is_none_or(|p| p == "final_answer"))
-                    {
+                    let Block::Text { text } = block else {
+                        continue;
+                    };
+                    let phase = phases.and_then(|p| p.get(&index));
+                    self.answered |= phase.is_some_and(|p| p == "final_answer");
+                    if phase.is_none_or(|p| p == "final_answer") {
                         self.done_text.push_str(text);
                     }
+                    self.progress.push_str(text);
                 }
                 self.continuation = message.stop_reason == Some(StopReason::Length)
                     && !message
@@ -203,10 +213,8 @@ impl TurnOutput {
                 {
                     md.close();
                 }
-                self.usage += message.usage.unwrap_or_default();
                 self.label = THINKING.into();
             }
-            AgentEvent::TurnEnd { cumulative, .. } => self.usage = *cumulative,
             AgentEvent::Provider(Event::TextDelta(text)) if !text.is_empty() => {
                 self.needs_newline = !text.ends_with('\n');
             }
@@ -343,6 +351,14 @@ impl TurnOutput {
         }
     }
 
+    fn answer(&mut self) -> &mut String {
+        if self.answered {
+            &mut self.done_text
+        } else {
+            &mut self.progress
+        }
+    }
+
     /// `changes` counts the files and lines the turn changed.
     pub fn finish(mut self, agent: &Agent, error: bool, changes: Option<String>) -> Result<()> {
         let styled = self.spinner.take().is_some();
@@ -370,11 +386,11 @@ impl TurnOutput {
             let changes = changes.map(|c| format!(" · {c}")).unwrap_or_default();
             eprintln!("\x1b[2m· {} {what} · {time}{changes}\x1b[0m", self.calls);
         }
-        let text = self.done_text;
+        let text = std::mem::take(self.answer());
         if self.json {
             result(
                 &text,
-                self.usage,
+                agent.meter.prompt_usage(),
                 agent.session.as_ref().map(|s| s.header.id.as_str()),
                 error,
                 agent.meter.prompt_cost(),
@@ -413,12 +429,44 @@ mod tests {
             });
             let mut output = TurnOutput::new(false, true, Default::default());
             output.event(AgentEvent::Provider(Event::Done(message)));
-            output.done_text
+            output.answer().clone()
         };
         assert_eq!(run(&[(0, "commentary"), (1, "final_answer")]), "Fixed.");
         // Without an answer, or without labels, everything counts.
         let all = "Looking at the tests.Fixed.";
         assert_eq!(run(&[(0, "commentary"), (1, "commentary")]), all);
         assert_eq!(run(&[]), all);
+    }
+
+    #[test]
+    fn progress_cut_at_the_output_limit_is_not_part_of_the_answer() {
+        let part = |text: &str, phase: &str, stop| {
+            let mut message = Message::assistant(&"test/model".parse().unwrap());
+            message.content = vec![Block::Text { text: text.into() }];
+            message.stop_reason = Some(stop);
+            message.replay = Some(Replay {
+                phases: [(0, phase.to_string())].into(),
+                ..Default::default()
+            });
+            AgentEvent::Provider(Event::Done(message))
+        };
+        let run = |parts: &[(&str, &str, StopReason)]| {
+            let mut output = TurnOutput::new(false, true, Default::default());
+            for (text, phase, stop) in parts {
+                output.event(part(text, phase, *stop));
+            }
+            output.answer().clone()
+        };
+        let (cut, end) = (StopReason::Length, StopReason::Stop);
+        let progress = ("Looking.", "commentary", cut);
+        assert_eq!(run(&[progress, ("Fixed.", "final_answer", end)]), "Fixed.");
+        assert_eq!(
+            run(&[("Fix", "final_answer", cut), ("ed.", "final_answer", end)]),
+            "Fixed."
+        );
+        assert_eq!(
+            run(&[progress, ("Done.", "commentary", end)]),
+            "Looking.Done."
+        );
     }
 }

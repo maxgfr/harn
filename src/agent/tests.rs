@@ -863,3 +863,187 @@ fn the_size_of_the_history_counts_only_what_is_sent() {
         size
     );
 }
+
+struct Answer<F>(RefCell<F>);
+impl<F: FnMut(&Request) -> Result<Message, ProviderError>> Provider for Answer<F> {
+    fn stream(
+        &self,
+        req: &Request,
+        _: &mut dyn FnMut(&Event),
+        _: &AtomicBool,
+    ) -> Result<Message, ProviderError> {
+        (self.0.borrow_mut())(req)
+    }
+}
+
+fn answering(
+    dir: &tempfile::TempDir,
+    answer: impl FnMut(&Request) -> Result<Message, ProviderError> + 'static,
+) -> Agent {
+    let mut agent = agent(dir, vec![]);
+    agent.backend = Backend::Native(Box::new(Answer(RefCell::new(answer))));
+    agent
+}
+
+/// Prices of one dollar per million tokens.
+fn priced(agent: &mut Agent, dir: &tempfile::TempDir, max: Option<f64>) {
+    let mut config = crate::config::Config::default();
+    config.pricing.fetch = Some(false);
+    let rates = serde_json::from_value(json!({"input":1,"output":1})).unwrap();
+    config.pricing.models.insert("test/model".into(), rates);
+    agent.meter.prices = crate::pricing::Prices::new(&config, dir.path().into());
+    agent.meter.max_cost_usd = max;
+}
+
+#[test]
+fn refused_attempts_are_charged_and_stop_at_the_budget() {
+    for (max, requests) in [(None, 3), (Some(0.0015), 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = std::rc::Rc::new(RefCell::new(0));
+        let count = sent.clone();
+        let mut a = answering(&dir, move |_| {
+            *count.borrow_mut() += 1;
+            if *count.borrow() == 3 {
+                return Ok(assistant(StopReason::Stop, vec![]));
+            }
+            let mut e = ProviderError::new("overloaded");
+            e.status = Some(529);
+            e.retry_after = Some(std::time::Duration::ZERO);
+            e.usage = Some(Box::new(Usage {
+                input: 1000,
+                ..Default::default()
+            }));
+            Err(e)
+        });
+        priced(&mut a, &dir, max);
+        let result = a.prompt("go", &mut |_| {});
+        assert_eq!(*sent.borrow(), requests);
+        if max.is_some() {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("reached --max-cost"), "{e}");
+            assert_eq!(a.meter.prompt_usage().input, 2000);
+        } else {
+            result.unwrap();
+            assert_eq!(a.meter.prompt_usage().input, 2100);
+        }
+    }
+}
+
+#[test]
+fn a_refused_summary_is_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = answering(&dir, |req| {
+        if !req.tools.is_empty() {
+            return Ok(assistant(StopReason::Stop, vec![]));
+        }
+        let mut e = ProviderError::new("refused");
+        e.usage = Some(Box::new(Usage {
+            input: 1000,
+            ..Default::default()
+        }));
+        Err(e)
+    });
+    priced(&mut a, &dir, None);
+    a.prompt("go", &mut |_| {}).unwrap();
+    let before = a.meter.session_cost().unwrap();
+    a.compact("", &mut |_| {}).unwrap_err();
+    assert!((a.meter.session_cost().unwrap() - before - 0.001).abs() < 1e-9);
+}
+
+#[test]
+fn an_overflow_past_the_budget_is_not_compacted() {
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = std::rc::Rc::new(RefCell::new(0));
+        let count = sent.clone();
+        let mut a = answering(&dir, move |_| {
+            *count.borrow_mut() += 1;
+            let mut e = ProviderError::new("too long");
+            e.body = Some("context_length_exceeded".into());
+            e.usage = Some(Box::new(Usage {
+                input: 1000,
+                ..Default::default()
+            }));
+            Err(e)
+        });
+        a.tool_ctx.spool_dir = dir.path().join("spool");
+        priced(&mut a, &dir, Some(0.0005));
+        let result = if compact {
+            a.messages = vec![Message::text(Role::User, "long")];
+            a.compact("", &mut |_| {})
+        } else {
+            a.set_freehand(true).unwrap();
+            a.prompt("go", &mut |_| {})
+        };
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("reached --max-cost"), "{e}");
+        assert_eq!(*sent.borrow(), 1);
+    }
+}
+
+#[test]
+fn costs_reported_while_they_are_read_are_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.helpers");
+    let mut reader = agent(&dir, vec![]);
+    reader.meter.helpers_file = Some(file.clone());
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let mut helper = agent(&dir, vec![]);
+                        helper.meter.helpers_usd = 1.0;
+                        helper.meter.report_file = Some(file.clone());
+                        helper.meter.report(true);
+                    }
+                })
+            })
+            .collect();
+        while !helpers.iter().all(|h| h.is_finished()) {
+            reader.meter.collect_helpers();
+        }
+    });
+    reader.meter.collect_helpers();
+    assert_eq!(reader.meter.helpers_usd, 800.0);
+}
+
+#[test]
+fn a_resumed_prompt_follows_the_sandbox_and_helpers_of_this_run() {
+    use crate::session::Session;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let header = json!({"type":"session","version":1,"id":"abcd","cwd":dir.path(),"created":"20261210T100000","model":"test/model"});
+    std::fs::write(&path, format!("{header}\n")).unwrap();
+    let prompt = |sandbox: Option<bool>, helpers: bool, freehand: bool| {
+        let seen = std::rc::Rc::new(RefCell::new(String::new()));
+        let system = seen.clone();
+        let mut a = answering(&dir, move |req| {
+            *system.borrow_mut() = req.system.clone();
+            Ok(assistant(StopReason::Stop, vec![]))
+        });
+        a.tool_ctx.spool_dir = dir.path().join("spool");
+        a.resume(Session::open(&path).unwrap()).unwrap();
+        a.set_freehand(freehand).unwrap();
+        a.tool_ctx.sandbox = sandbox.map(crate::sandbox::Policy::fixture);
+        if helpers {
+            a.tool_ctx.extra_env = vec![("HARN".into(), "harn".into())];
+        }
+        a.prompt("go", &mut |_| {}).unwrap();
+        seen.take()
+    };
+    let first = prompt(None, false, false);
+    assert!(!first.contains("in a sandbox"));
+    assert!(prompt(Some(true), false, false).contains("network is on"));
+    let off = prompt(Some(false), false, false);
+    assert!(off.contains("network is off") && !off.contains("network is on"));
+    // Back without one, the prompt is the first again.
+    assert_eq!(prompt(None, false, false), first);
+
+    let plain = prompt(None, false, true);
+    let helped = prompt(None, true, true);
+    assert!(!plain.contains(HELPERS) && helped.contains(HELPERS));
+    assert_eq!(helped.replacen(HELPERS, "", 1), plain);
+    assert_eq!(prompt(None, true, true), helped);
+    assert_eq!(prompt(None, false, true), plain);
+}

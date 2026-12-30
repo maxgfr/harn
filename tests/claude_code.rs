@@ -448,6 +448,17 @@ fn a_failed_prompt_still_counts_what_it_cost() {
 }
 
 #[test]
+fn a_failed_prompt_without_a_total_is_kept_at_an_unknown_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.prompt("no-total", &mut |_| {}).unwrap_err();
+    let text = "Half done.".into();
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    assert_eq!(agent.meter.prompt_usage().output, 2);
+    assert_eq!(agent.meter.session_cost(), None);
+}
+
+#[test]
 fn a_failed_summary_still_counts_what_it_cost() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = agent(&dir);

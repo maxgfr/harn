@@ -3,9 +3,10 @@
 //! It serves clients of both eras: the `initialize` handshake (2025-11-25 and earlier) and
 //! per-request metadata with `server/discover` (2026-07-28).
 use super::{
-    SandboxMode, Signals,
+    SandboxMode,
     args::{Options, Result},
     doctor,
+    signals::Signals,
 };
 use harn::{config::Config, session::Session};
 use nix::{
@@ -676,12 +677,16 @@ fn stop(child: &mut Child) -> String {
     child.wait().map_or("unknown".into(), |s| s.to_string())
 }
 
-/// A run started by `harn mcp` stops when that server dies without a word.
-pub(super) fn follow_parent(signals: &Arc<Signals>) {
+/// A run started by `harn mcp` stops when that server dies without a word, also before
+/// it began.
+pub(super) fn follow_parent(signals: &Arc<Signals>) -> Result<()> {
     let parent = std::env::var(PARENT).ok().and_then(|p| p.parse().ok());
-    let Some(parent) = parent.map(Pid::from_raw).filter(|p| *p == getppid()) else {
-        return;
+    let Some(parent) = parent.map(Pid::from_raw) else {
+        return Ok(());
     };
+    if parent != getppid() {
+        return Err("the harn mcp server that started this run is gone".into());
+    }
     let cancel = signals.cancel.clone();
     thread::spawn(move || {
         loop {
@@ -691,4 +696,5 @@ pub(super) fn follow_parent(signals: &Arc<Signals>) {
             }
         }
     });
+    Ok(())
 }

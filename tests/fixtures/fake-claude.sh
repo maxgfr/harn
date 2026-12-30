@@ -63,6 +63,10 @@ case "$(cat prompt.txt)" in
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Half done."}]}}'
     printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"errors":["Reached maximum budget"],"session_id":"fixture-session","total_cost_usd":0.03,"usage":{"input_tokens":10,"output_tokens":2}}'
     exit 1 ;;
+  no-total)
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Half done."}]}}'
+    printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fixture error"],"session_id":"fixture-session","usage":{"input_tokens":10,"output_tokens":2}}'
+    exit 1 ;;
   nested)
     cat <<'JSON'
 {"type":"assistant","message":{"content":[{"type":"text","text":"Checking."}]}}

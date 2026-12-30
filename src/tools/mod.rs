@@ -25,6 +25,36 @@ pub(crate) fn kill_group(pid: u32) {
     }
 }
 
+/// Ask a command to end, so that it can end what it started in groups of its own: a
+/// helper run its command, the Claude CLI its shells. Then make it end.
+pub(crate) fn end_group(child: &mut std::process::Child) {
+    use nix::{
+        sys::signal::{Signal, killpg},
+        unistd::Pid,
+    };
+    use std::time::{Duration, Instant};
+    // A helper needs time to make its own command end, so each level waits longer
+    // than the one it started. Helpers are two levels deep at most.
+    let depth = std::env::var("HARN_DEPTH")
+        .ok()
+        .and_then(|d| d.parse().ok());
+    let grace = Duration::from_millis(1500 - 500 * depth.unwrap_or(0).min(2));
+    let start = Instant::now();
+    if let Ok(pid) = i32::try_from(child.id()).map(Pid::from_raw) {
+        let _ = killpg(pid, Signal::SIGTERM);
+        while start.elapsed() < grace {
+            // Without its first process, reaped here, an empty group no longer exists.
+            let _ = child.try_wait();
+            if killpg(pid, None).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    kill_group(child.id());
+    let _ = child.kill();
+}
+
 pub trait Tool {
     /// Opt a thread-safe implementation of the read tool into parallel read batches.
     fn concurrent_read(&self) -> Option<&(dyn Tool + Sync)> {

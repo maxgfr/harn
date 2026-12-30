@@ -80,8 +80,17 @@ impl Agent {
                     max_tokens,
                     reasoning: self.reasoning.clone(),
                 };
+                let provider = provider.as_ref();
+                let mut charge =
+                    meter::charge(&mut self.meter, &self.session, &self.model, provider);
                 let mut send = |request: &Request| {
-                    stream_with_retry(provider.as_ref(), request, &self.cancel, &mut status_only)
+                    stream_with_retry(
+                        provider,
+                        request,
+                        &self.cancel,
+                        &mut status_only,
+                        &mut charge,
+                    )
                 };
                 let message = match send(&request) {
                     // The whole conversation no longer fits, not even to be summarized.
@@ -98,15 +107,18 @@ impl Agent {
                     Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
                     message => message?,
                 };
-                if message.stop_reason == Some(StopReason::Aborted) && message.usage.is_none() {
+                if message.stop_reason == Some(StopReason::Aborted) {
                     // Like a cancelled turn: an estimate, or the session cost is lost.
-                    message.usage = Some(Usage {
-                        input: freehand::history_tokens(&request.messages, &self.model),
-                        output: freehand::history_tokens(
-                            std::slice::from_ref(&message),
-                            &self.model,
-                        ),
+                    let sent = || freehand::history_tokens(&request.messages, &self.model);
+                    let written =
+                        freehand::history_tokens(std::slice::from_ref(&message), &self.model);
+                    let known = message.usage.unwrap_or_else(|| Usage {
+                        input: sent(),
                         ..Default::default()
+                    });
+                    message.usage = Some(Usage {
+                        output: known.output.max(written),
+                        ..known
                     });
                 }
                 (message, None)
@@ -164,6 +176,7 @@ impl Agent {
         if summary.trim().is_empty() {
             return Err(ProviderError::new("empty compaction summary"));
         }
+        let carried = fallback.then(|| self.carry_over());
         if let Some(session) = &self.session {
             session
                 .append_compaction(&summary, self.messages.len())
@@ -176,6 +189,13 @@ impl Agent {
             f.estimate = None;
             f.status = Some(usage.total_input().saturating_add(usage.output));
             self.sync_context().map_err(storage_error)?;
+        }
+        // Before anything can stop the work: a hook, or the end of harn.
+        if let Some(note) = carried {
+            if let Some(session) = &self.session {
+                session.append_message(&note).map_err(storage_error)?;
+            }
+            self.messages.push(note);
         }
         if let Backend::ClaudeCode(backend) = &mut self.backend {
             backend.session_id = None;

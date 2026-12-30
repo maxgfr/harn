@@ -47,6 +47,9 @@ enum Entry {
     },
     Usage {
         turn: crate::pricing::TurnUsage,
+        /// The helper run that reported this cost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        helper: Option<String>,
     },
     ModelChange {
         model: String,
@@ -591,12 +594,12 @@ impl Session {
             }
         };
         fs::remove_file(&self.path)?;
-        match fs::remove_file(
-            self.path
-                .with_file_name(format!("{}.context.json", self.header.id)),
-        ) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+        let context = format!("{}.context.json", self.header.id);
+        for path in [self.path.with_file_name(context), self.helpers_file()] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
         Ok(())
     }

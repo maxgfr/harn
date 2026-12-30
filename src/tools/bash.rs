@@ -1,4 +1,4 @@
-use super::{Tool, ToolCtx, ToolOutput, arg, kill_group, number, spec};
+use super::{Tool, ToolCtx, ToolOutput, arg, end_group, kill_group, number, spec};
 use crate::{config::LockedFile, provider::ToolSpec};
 use serde_json::{Value, json};
 use std::{
@@ -76,6 +76,14 @@ fn is_spool(path: &Path) -> bool {
             .is_some_and(|s| s.parse::<u64>().is_ok())
 }
 
+fn expired(meta: io::Result<fs::Metadata>) -> bool {
+    meta.and_then(|m| m.modified()).is_ok_and(|time| {
+        SystemTime::now()
+            .duration_since(time)
+            .is_ok_and(|age| age > Duration::from_secs(7 * 86400))
+    })
+}
+
 /// Remove expired bash output, without following symlinks or touching other files.
 pub fn cleanup_spools(root: &Path) {
     if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -93,17 +101,14 @@ pub fn cleanup_spools(root: &Path) {
         for file in files.flatten() {
             if is_spool(&file.path())
                 && file.file_type().is_ok_and(|t| t.is_file())
-                && file
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|time| {
-                        SystemTime::now()
-                            .duration_since(time)
-                            .is_ok_and(|age| age > Duration::from_secs(7 * 86400))
-                    })
+                && expired(file.metadata())
             {
                 let _ = fs::remove_file(file.path());
             }
+        }
+        // Every run has a directory of its own. Only an empty one goes, once as old.
+        if expired(dir.metadata()) {
+            let _ = fs::remove_dir(&path);
         }
     }
 }
@@ -379,6 +384,8 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
                 && !ctx.credential_vars.iter().any(|v| name.eq(v.as_str()))
         }));
     }
+    // It names the server this run follows, not one for what the command starts.
+    cmd.env_remove("HARN_PARENT");
     cmd.envs(ctx.extra_env.iter().map(|(name, value)| (name, value)));
     if ctx.cancel.load(Ordering::Relaxed) {
         return Ok(ToolOutput::error("command cancelled"));
@@ -395,8 +402,7 @@ fn run(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
             } else {
                 "timed out"
             });
-            kill_group(child.id());
-            let _ = child.kill();
+            end_group(&mut child);
             break child.wait().map_err(|e| e.to_string())?;
         }
         let n = match capture(&mut reader, sink, &mut left, &mut truncated) {

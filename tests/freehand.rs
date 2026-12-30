@@ -285,7 +285,8 @@ fn automatic_compaction_keeps_the_request_word_for_word() {
     a.prompt("sample ".repeat(20_000), &mut |_| {}).unwrap();
     let request = "Rename only foo, and leave bar alone.";
     a.prompt(request, &mut |_| {}).unwrap();
-    let last = "Now rename bar too.";
+    // It reads like a note of harn, and is still the request.
+    let last = "[harn] is my tool: now rename bar too.";
     a.prompt(last, &mut |_| {}).unwrap();
     let sent = sent.borrow();
     for (at, request) in [(2, request), (5, last)] {
@@ -934,9 +935,15 @@ fn helper_totals_survive_a_kill_and_a_resume() {
     a.collect_helpers().unwrap();
     drop(a);
     assert_eq!(open().meter.session_cost(), None);
+    // One record for each helper that reported: a, b, a again and c.
     let usage = Session::open(&path).unwrap().usage().unwrap();
-    assert_eq!(usage.len(), 3);
-    assert_eq!(usage[0].model.to_string(), "harn/helper");
+    assert_eq!(usage.len(), 4);
+    assert!(usage.iter().all(|turn| turn.is_helper()));
+    // A helper that outlived the first run reports its whole total, not what it added.
+    let mut a = open();
+    fs::write(dir.path().join("helpers.cost"), "a 0.35\n").unwrap();
+    a.collect_helpers().unwrap();
+    assert!((a.meter.helpers_usd - 0.55).abs() < 1e-9);
 }
 
 #[test]
@@ -1450,4 +1457,378 @@ fn an_image_nobody_has_seen_survives_an_automatic_compaction() {
     assert!(a.prompt("look at @shot.png", &mut |_| {}).is_err());
     a.prompt("go on", &mut |_| {}).unwrap();
     assert!(seen.borrow()[2].is_empty());
+}
+
+/// Prices of one dollar per million tokens.
+fn priced(a: &mut Agent, dir: &Path, max: Option<f64>) {
+    let mut config = Config::default();
+    config.pricing.fetch = Some(false);
+    config.pricing.models.insert(
+        "test/model".into(),
+        serde_json::from_value(json!({"input":1,"output":1})).unwrap(),
+    );
+    a.meter.prices = Prices::new(&config, dir.into());
+    a.meter.max_cost_usd = max;
+}
+
+fn saved(dir: &Path) -> PathBuf {
+    let path = dir.join("session.jsonl");
+    let header = json!({"type":"session","version":1,"id":"abcd","cwd":dir,"created":"20261210T100000","model":"test/model"});
+    fs::write(&path, format!("{header}\n")).unwrap();
+    path
+}
+
+#[test]
+fn a_prompt_cancelled_before_it_is_sent_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved(dir.path());
+    let mut a = agent(dir.path(), |_| panic!("nothing is sent"));
+    a.resume(Session::open(&path).unwrap()).unwrap();
+    a.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    a.prompt("delete everything", &mut |_| {}).unwrap();
+    assert!(a.messages.is_empty());
+    assert!(!fs::read_to_string(&path).unwrap().contains("delete"));
+}
+
+#[test]
+fn calls_of_one_answer_share_the_budget_as_it_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("helpers.cost");
+    let first = format!("echo 'one 0.4' > '{}'", file.display());
+    let mut turn = 0;
+    let mut a = agent(dir.path(), move |req| {
+        turn += 1;
+        if turn > 1 {
+            let text = history(req);
+            assert!(text.contains("left=0.5998"), "{text}");
+            return Ok(done());
+        }
+        let mut both = bash("a", &first);
+        both.content
+            .extend(bash("b", "echo left=$HARN_MAX_COST").content);
+        Ok(both)
+    });
+    priced(&mut a, dir.path(), Some(1.0));
+    a.meter.helpers_file = Some(file);
+    a.tool_ctx.extra_env = vec![("HARN_MAX_COST".into(), "1".into())];
+    a.set_freehand(true).unwrap();
+    a.prompt("go", &mut |_| {}).unwrap();
+}
+
+#[test]
+fn an_interrupted_answer_counts_the_text_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = agent(dir.path(), |_| {
+        // Anthropic reports the input first, with one token of output.
+        let mut message = reply(Block::Text {
+            text: "word ".repeat(400),
+        });
+        message.stop_reason = Some(StopReason::Aborted);
+        message.usage = Some(Usage {
+            input: 1000,
+            output: 1,
+            ..Default::default()
+        });
+        Ok(message)
+    });
+    a.prompt("go", &mut |_| {}).unwrap();
+    let usage = a.meter.prompt_usage();
+    assert_eq!(usage.input, 1000);
+    assert!(usage.output >= 400, "{usage:?}");
+}
+
+#[test]
+fn an_unpriced_helper_only_hides_the_cost_of_its_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("helpers.cost");
+    let mut a = agent(dir.path(), |_| Ok(done()));
+    priced(&mut a, dir.path(), None);
+    a.meter.helpers_file = Some(file.clone());
+    a.prompt("one", &mut |_| {}).unwrap();
+    fs::write(&file, "x unknown\n").unwrap();
+    a.collect_helpers().unwrap();
+    assert_eq!(a.meter.prompt_cost().0, None);
+    // A helper that ends between two prompts belongs to the one that started it.
+    fs::write(&file, "y 0.5\n").unwrap();
+    a.prompt("two", &mut |_| {}).unwrap();
+    assert!(a.meter.prompt_cost().0.unwrap() < 0.01);
+    assert_eq!(a.meter.session_cost(), None);
+}
+
+#[test]
+fn a_compaction_takes_one_of_the_turns() {
+    for (turns, ends) in [(1, false), (2, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = Rc::new(RefCell::new(0));
+        let count = sent.clone();
+        let mut a = agent(dir.path(), move |req| {
+            *count.borrow_mut() += 1;
+            match req.tools.is_empty() || *count.borrow() > 2 {
+                true => Ok(done()),
+                false => Err(error("context_length_exceeded")),
+            }
+        });
+        a.set_freehand(true).unwrap();
+        a.max_turns = turns;
+        let result = a.prompt("go", &mut |_| {});
+        assert_eq!(result.is_ok(), ends, "{result:?}");
+        assert_eq!(*sent.borrow(), if ends { 3 } else { 2 });
+        // The request waits for the next prompt.
+        assert!(
+            serde_json::to_string(&a.messages)
+                .unwrap()
+                .contains("word for word:\\ngo")
+        );
+    }
+}
+
+#[test]
+fn a_session_finds_the_cost_of_a_helper_that_outlived_the_run() {
+    let home = tempfile::tempdir().unwrap();
+    let probe = "printf 'file=%s account=%s' \"$HARN_COST_FILE\" \"$HARN_ACCOUNT\"";
+    let (url, server) = mock::server(vec![
+        chat_bash(probe),
+        chat_reply("one"),
+        chat_reply("two"),
+        chat_reply("three"),
+    ]);
+    mock_config(home.path(), &url);
+    let run = |args: &[&str]| {
+        let out = cli(home.path()).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["-q", "--account", "work", "go"]);
+    let sessions = home.path().join("sessions");
+    let folder = fs::read_dir(&sessions).unwrap().next().unwrap().unwrap();
+    let find = |end: &str| {
+        let files = fs::read_dir(folder.path()).unwrap();
+        let mut paths = files.map(|f| f.unwrap().path());
+        paths.find(|p| p.to_string_lossy().ends_with(end))
+    };
+    let transcript = find(".jsonl").unwrap();
+    let session = Session::open(&transcript).unwrap();
+    let file = session.helpers_file();
+    let text = fs::read_to_string(&transcript).unwrap();
+    let place = format!("file={} account=work", file.display());
+    assert!(text.contains(&place), "{text}");
+    // It goes on in the background and reports twice, before and after a resume.
+    for (total, prompt) in [("0.5", "again"), ("0.75", "and again")] {
+        fs::write(&file, format!("late {total}\n")).unwrap();
+        run(&["-q", "-c", prompt]);
+        assert!(!file.exists());
+    }
+    server.join().unwrap();
+    let report: Value = serde_json::from_str(&run(&["usage", "model", "--json"])).unwrap();
+    let rows = report.as_array().unwrap();
+    let helper = rows.iter().find(|r| r["group"] == "harn/helper").unwrap();
+    assert_eq!(helper["cost_usd"], 0.75);
+    assert_eq!(helper["turns"], 0);
+    assert_eq!(helper["cost_sources"], json!(["helper"]));
+    let id = session.header.id.clone();
+    fs::write(&file, "late 0.8\n").unwrap();
+    run(&["sessions", "rm", &id]);
+    assert!(!file.exists() && !transcript.exists());
+}
+
+fn repl(home: &Path, args: &[&str], env: &[(&str, &str)], input: &str) -> std::process::Output {
+    use std::{io::Write, process::Stdio};
+    let mut child = cli(home)
+        .args(args)
+        .arg("--repl")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn an_explicit_mode_wins_over_the_one_of_a_resumed_session() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, server) = mock::server(vec![chat_reply("one"), chat_reply("two")]);
+    mock_config(home.path(), &url);
+    let out = cli(home.path()).args(["-q", "one"]).output().unwrap();
+    assert!(out.status.success());
+    let folder = fs::read_dir(home.path().join("sessions")).unwrap().next();
+    let mut files = fs::read_dir(folder.unwrap().unwrap().path()).unwrap();
+    let path = files
+        .find_map(|f| {
+            Some(f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        })
+        .unwrap();
+    let input = format!("/resume {}\ntwo\n/quit\n", path.display());
+    let out = repl(home.path(), &["--mode", "tools"], &[], &input);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("Resumed") && err.contains("tools mode"),
+        "{err}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn a_model_after_claude_can_start_helpers_and_the_mode_is_not_a_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, server) = mock::server(vec![
+        chat_reply("one"),
+        chat_bash("printf 'model=%s' \"$HARN_MODEL\""),
+        chat_reply("three"),
+    ]);
+    mock_config(home.path(), &url);
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let input = "one\n/model claude-code/sonnet\ntwo\n/model mock/other\nthree\n/quit\n";
+    let out = repl(
+        home.path(),
+        &[],
+        &[("HARN_CLAUDE_BIN", bin.to_str().unwrap())],
+        input,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let requests = server.join().unwrap();
+    assert!(requests[2].to_string().contains("model=mock/other"));
+    assert!(system(&requests[1]).contains("\"$HARN\" -q --no-session"));
+    // Freehand from start to end: Claude Code has its own tools, not another mode.
+    assert_eq!(requests[1]["tools"].as_array().unwrap().len(), 1);
+    let folder = fs::read_dir(home.path().join("sessions")).unwrap().next();
+    for file in fs::read_dir(folder.unwrap().unwrap().path()).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        let later = text
+            .split_once("model_change")
+            .map_or("", |(_, later)| later);
+        assert!(!later.contains(r#""mode":"tools""#), "{text}");
+    }
+}
+
+#[test]
+fn json_output_holds_only_events_and_counts_a_refused_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, server) = mock::server(vec![vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1}}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":100}}),
+    ]]);
+    let env = [
+        ("ANTHROPIC_BASE_URL", url.as_str()),
+        ("ANTHROPIC_API_KEY", "fixture-key"),
+        ("HARN_MODEL", "anthropic/test"),
+    ];
+    let out = cli(home.path()).arg("notes").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let notes = PathBuf::from(stderr.trim().rsplit_once(" at ").unwrap().1);
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::write(&notes, "build with make").unwrap();
+    let out = repl(home.path(), &["--json"], &env, "/notes\ngo\n/quit\n");
+    server.join().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("build with make"));
+    let events: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = events.iter().find(|e| e["type"] == "result").unwrap();
+    assert_eq!(result["data"]["is_error"], true);
+    assert_eq!(result["data"]["usage"]["input"], 1000);
+    assert_eq!(result["data"]["usage"]["output"], 100);
+    let out = cli(home.path())
+        .args(["--json", "skills"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn every_route_collects_the_helpers_of_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let probe = "printf 'file=%s' \"$HARN_COST_FILE\"";
+    let (url, server) = mock::server(vec![chat_reply("one"), chat_bash(probe), chat_reply("two")]);
+    mock_config(home.path(), &url);
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = cli(home.path())
+            .current_dir(cwd)
+            .env("HARN_CLAUDE_BIN", &bin)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run(home.path(), &["-q", "one"]);
+    let folder = fs::read_dir(home.path().join("sessions")).unwrap().next();
+    let mut files = fs::read_dir(folder.unwrap().unwrap().path()).unwrap();
+    let path = files
+        .find_map(|f| {
+            Some(f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        })
+        .unwrap();
+    // A relative path from another directory still means one file for everyone.
+    let copy = other.path().join("saved.jsonl");
+    fs::copy(&path, &copy).unwrap();
+    run(other.path(), &["-q", "-r", "saved.jsonl", "two"]);
+    let requests = server.join().unwrap();
+    let file = Session::open(&copy).unwrap().helpers_file();
+    let shown = other
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(file.file_name().unwrap());
+    assert!(
+        requests[2]
+            .to_string()
+            .contains(&format!("file={}", shown.display()))
+    );
+    // Claude Code starts no helpers, but one of an earlier turn may still report.
+    fs::write(&file, "late 0.5\n").unwrap();
+    run(
+        other.path(),
+        &[
+            "-q",
+            "-r",
+            "saved.jsonl",
+            "-m",
+            "claude-code/sonnet",
+            "three",
+        ],
+    );
+    assert!(!file.exists());
+    assert!(
+        fs::read_to_string(&copy)
+            .unwrap()
+            .contains(r#""helper":"late""#)
+    );
+}
+
+#[test]
+fn a_stream_that_fails_after_it_began_is_charged_before_a_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let start = json!({"type":"message_start","message":{"usage":{"input_tokens":1_000_000,"output_tokens":1}}});
+    let overloaded = json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}});
+    for events in [vec![start.clone(), overloaded], vec![start]] {
+        let (url, server) = mock::server(vec![events]);
+        let config = json!({"pricing":{"models":{"anthropic/test":{"input":1,"output":1}}}});
+        fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let out = cli(home.path())
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .args([
+                "-m",
+                "anthropic/test",
+                "--no-session",
+                "--max-cost",
+                "0.5",
+                "-q",
+                "go",
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("reached --max-cost"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
 }

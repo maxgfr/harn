@@ -109,7 +109,7 @@ fn read(args: &Value, ctx: &ToolCtx) -> Result<ToolOutput, String> {
     }
     if truncated_lines {
         suffix.push_str(
-            "[Long lines truncated at 2000 characters; use bash to inspect remaining text.]\n",
+            "[Long lines truncated at 2000 characters; use bash, if you have it, to inspect remaining text.]\n",
         );
     }
     let total_known = reader.get_ref().limit() != 0 && !suffix.starts_with("[More lines");

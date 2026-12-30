@@ -56,7 +56,7 @@ pub(super) fn available(config: &Config, current: &str, account: Option<&str>) -
     }
     if keyed("openrouter", "OPENROUTER_API_KEY") {
         add(
-            "openrouter/anthropic/claude-sonnet-5-6".into(),
+            "openrouter/anthropic/claude-sonnet-5.6".into(),
             "OpenRouter",
         );
     }

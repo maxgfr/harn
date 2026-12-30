@@ -139,7 +139,11 @@ impl Config {
         cli: Option<&str>,
     ) -> Result<Option<String>, crate::provider::ProviderError> {
         cli.map(str::to_owned)
-            .or_else(|| env::var("HARN_REASONING").ok())
+            .or_else(|| {
+                env::var("HARN_REASONING")
+                    .ok()
+                    .filter(|level| !level.is_empty())
+            })
             .or_else(|| self.reasoning.clone())
             .map(|level| {
                 validate_reasoning(&level)?;
@@ -175,6 +179,9 @@ impl Config {
     pub fn edit(key: &str, value: Option<&str>) -> io::Result<PathBuf> {
         let home = harn_home()?;
         let path = home.join("config.json");
+        // Another harn may save a setting at the same time.
+        private_dir(&home)?;
+        let _lock = locked(&home.join("config.lock"), true)?;
         let mut doc: serde_json::Value = match crate::hooks::read_config(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
@@ -254,7 +261,6 @@ impl Config {
         if let Some(problem) = problem {
             return Err(io::Error::other(problem));
         }
-        private_dir(&home)?;
         atomic_write(&path, |w| {
             use io::Write;
             w.write_all(&bytes)?;
@@ -317,13 +323,14 @@ pub fn store_key(provider: &str, key: Option<&str>) -> io::Result<PathBuf> {
     {
         return Err(io::Error::other("invalid provider name"));
     }
+    let home = harn_home()?;
+    private_dir(&home)?;
+    let _lock = locked(&home.join("keys.lock"), true)?;
     let mut keys = stored_keys()?;
     match key {
         Some(key) => keys.insert(provider.into(), key.into()),
         None => keys.remove(provider),
     };
-    let home = harn_home()?;
-    private_dir(&home)?;
     let path = home.join("keys.json");
     atomic_write(&path, |w| {
         serde_json::to_writer_pretty(w, &keys).map_err(io::Error::other)

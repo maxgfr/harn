@@ -1369,3 +1369,26 @@ fn halted_session_start_runs_again_before_the_next_prompt() {
         2
     );
 }
+
+#[test]
+fn a_halted_compaction_keeps_the_request_and_not_a_hook_reason() {
+    let p = Project::new();
+    let stop = "[ -e stopped ] || { touch stopped; echo '{\"decision\":\"block\",\"reason\":\"run the tests\"}'; }";
+    let start = "grep -q '\"source\":\"compact\"' && echo '{\"continue\":false,\"stopReason\":\"nope\"}'; exit 0";
+    p.config(json!({"hooks":{"Stop":group(stop),"SessionStart":group(start)}}));
+    let overflow = json!({"error":{"code":"context_length_exceeded","message":"too long"}});
+    let (url, mock) = mock::server(vec![text("done"), vec![overflow], text("summary")]);
+    let out = p
+        .cli(&url)
+        .args(["--mode", "freehand", "-q", "rename foo"])
+        .output()
+        .unwrap();
+    failed(out, "nope");
+    let requests = mock.join().unwrap();
+    assert!(requests[1].to_string().contains("run the tests"));
+    let records = p.records();
+    assert!(
+        records.contains("word for word:\\nrename foo\""),
+        "{records}"
+    );
+}
