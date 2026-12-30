@@ -32,6 +32,17 @@ fn directory_identity(meta: &fs::Metadata) -> (u64, u64) {
 }
 
 impl Policy {
+    /// A policy for tests of what the model is told, not of what is enforced.
+    #[cfg(test)]
+    pub(crate) fn fixture(network: bool) -> Self {
+        Self {
+            roots: vec![],
+            network,
+            helper: PathBuf::new(),
+            spool_identity: None,
+        }
+    }
+
     pub(crate) fn spool_handle(&self, path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = fs::OpenOptions::new()

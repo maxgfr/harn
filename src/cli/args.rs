@@ -104,7 +104,7 @@ Environment:
   HARN_REASONING              Default reasoning (CLI > env > config)
   HARN_DEBUG_REQUESTS         Directory for redacted native model request JSON files
   HARN_SANDBOX                off, workspace or best-effort (CLI > env > config)
-  HARN, HARN_DEPTH, HARN_MAX_COST, HARN_COST_FILE
+  HARN, HARN_DEPTH, HARN_ACCOUNT, HARN_MAX_COST, HARN_COST_FILE
                               Set for bash so the model can run helper harn runs (two levels at most)
   ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY
   ANTHROPIC_BASE_URL, OPENAI_BASE_URL, HARN_CLAUDE_BIN

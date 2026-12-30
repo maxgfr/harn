@@ -132,6 +132,8 @@ fn rejects_invalid_reasoning_settings() {
     run(&[], Some("invalid"));
     std::fs::write(config, r#"{"reasoning":"invalid"}"#).unwrap();
     run(&[], None);
+    // An empty variable is no choice: the one of the configuration counts.
+    run(&[], Some(""));
 }
 
 #[test]
@@ -696,4 +698,64 @@ fn an_open_socket_without_input_does_not_block_a_prompt() {
     drop(child.stdin.take());
     let err = child.wait_with_output().unwrap().stderr;
     assert!(String::from_utf8_lossy(&err).contains("waiting for piped input"));
+}
+
+#[test]
+fn settings_and_keys_saved_at_the_same_time_are_all_kept() {
+    use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..8).map(|n| format!("p{n}")).collect();
+    let mut children = Vec::new();
+    for name in &names {
+        let alias = format!("aliases.{name}");
+        children.push(
+            isolated(home.path())
+                .args(["config", "set", &alias, "openai/x"])
+                .spawn(),
+        );
+        let mut key = isolated(home.path());
+        let mut child = key
+            .args(["key", "set", name])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+        children.push(Ok(child));
+    }
+    for child in children {
+        assert!(child.unwrap().wait().unwrap().success());
+    }
+    for file in ["config.json", "keys.json"] {
+        let text = std::fs::read_to_string(home.path().join(".harn").join(file)).unwrap();
+        for name in &names {
+            assert!(
+                text.contains(&format!("\"{name}\"")),
+                "{file} {name}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn key_list_and_the_default_model_know_every_provider() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".harn")).unwrap();
+    std::fs::write(
+        home.path().join(".harn/config.json"),
+        r#"{"providers":{"acme":{"api":"openai-chat","base_url":"https://acme.test","api_key_env":"ACME_KEY"}}}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str], env: (&str, &str)| {
+        let out = isolated(home.path()).args(args).env(env.0, env.1).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    let list = run(&["key", "list"], ("ACME_KEY", "x"));
+    let acme = list.lines().find(|l| l.contains("acme")).unwrap();
+    assert!(acme.contains("ACME_KEY"), "{list}");
+    // OpenRouter writes this version with a dot.
+    let doctor = run(&["doctor"], ("OPENROUTER_API_KEY", "x"));
+    assert!(
+        doctor.contains("openrouter/anthropic/claude-sonnet-5.6"),
+        "{doctor}"
+    );
 }

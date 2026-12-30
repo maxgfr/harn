@@ -182,7 +182,7 @@ pub(super) fn command(
                 }
             );
         }
-        "/notes" => super::notes(&app.opts.cwd, arg)?,
+        "/notes" => super::notes(&app.opts.cwd, arg, app.opts.json)?,
         "/skills" => super::list_skills(&app.opts.cwd, io::stderr().lock())?,
         "/sessions" => sessions::list(&app.opts.cwd, arg, false, true)?,
         "/resume" if app.opts.no_session => {
@@ -529,7 +529,9 @@ pub fn run(app: &mut App, mut tty: Option<Tty>) -> Result<ExitCode> {
     let mut interrupts = app.signals.prompt_interrupts.load(Ordering::SeqCst);
     let rich = tty.is_some() && super::ui::rich();
     loop {
-        if app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
+        if app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped)
+            || super::signals::ended().is_some()
+        {
             break;
         }
         let text = if let Some(tty) = &mut tty {

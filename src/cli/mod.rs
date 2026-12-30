@@ -11,6 +11,7 @@ mod output;
 mod repl;
 mod sessions;
 mod shell;
+mod signals;
 mod ui;
 mod undo;
 mod usage;
@@ -25,30 +26,33 @@ use harn::{
     session::Session,
     tools,
 };
+use signals::Signals;
 use std::{
     io::{self, IsTerminal, Read},
     path::Path,
     process::ExitCode,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
 };
 
 /// Show (path on stderr, text on stdout) or with `rm` delete the notes the
 /// model keeps for the project that contains `cwd`.
-fn notes(cwd: &Path, arg: &str) -> Result<()> {
+fn notes(cwd: &Path, arg: &str, json: bool) -> Result<()> {
     let path = harn::context::notes_path(cwd)?;
     let shown = harn::terminal::stderr(&path.display().to_string());
     match arg {
         "" => match std::fs::read_to_string(&path) {
             Ok(text) => {
                 eprintln!("Notes: {shown}");
-                let text = harn::terminal::stdout(&text);
-                print!("{text}");
-                if !text.is_empty() && !text.ends_with('\n') {
-                    println!();
+                let end = if text.is_empty() || text.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                // Standard output is for events then.
+                if json {
+                    eprint!("{}{end}", harn::terminal::stderr(&text));
+                } else {
+                    print!("{}{end}", harn::terminal::stdout(&text));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -117,62 +121,11 @@ fn make_backend(model: &ModelRef, config: &Config, opts: &Options) -> Result<Bac
     }
 }
 
-struct Signals {
-    cancel: Arc<AtomicBool>,
-    active: AtomicBool,
-    prompt_interrupts: AtomicUsize,
-    last_idle: Mutex<Option<Instant>>,
-}
-
 /// A terminal for the full-screen picker, when input and output are styled terminals.
 fn picker() -> Option<editor::Tty> {
     (repl::use_editor() && ui::rich())
         .then(|| editor::Tty::new(Signals::detached()).ok())
         .flatten()
-}
-
-impl Signals {
-    /// Signals with no handler, for pickers whose raw mode reads Ctrl-C as a key.
-    fn detached() -> Arc<Self> {
-        Arc::new(Self {
-            cancel: Arc::new(AtomicBool::new(false)),
-            active: AtomicBool::new(false),
-            prompt_interrupts: AtomicUsize::new(0),
-            last_idle: Mutex::new(None),
-        })
-    }
-
-    fn install(interactive: bool, editor: bool) -> Result<Arc<Self>> {
-        let signals = Self::detached();
-        let handle = signals.clone();
-        ctrlc::set_handler(move || {
-            if !interactive || handle.active.load(Ordering::SeqCst) {
-                handle.cancel.store(true, Ordering::SeqCst);
-            } else if editor {
-                handle.prompt_interrupts.fetch_add(1, Ordering::SeqCst);
-            } else {
-                let mut last = handle.last_idle.lock().unwrap();
-                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                    std::process::exit(130);
-                }
-                *last = Some(Instant::now());
-                handle.prompt_interrupts.fetch_add(1, Ordering::SeqCst);
-                eprint!("\n› ");
-            }
-        })?;
-        Ok(signals)
-    }
-
-    fn begin(&self) {
-        self.cancel.store(false, Ordering::SeqCst);
-        *self.last_idle.lock().unwrap() = None;
-        self.active.store(true, Ordering::SeqCst);
-    }
-
-    fn end(&self) -> bool {
-        self.active.store(false, Ordering::SeqCst);
-        self.cancel.swap(false, Ordering::SeqCst)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -337,9 +290,6 @@ impl App {
             agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
             agent.meter.report_file = std::env::var_os("HARN_COST_FILE").map(Into::into);
             agent.steer = self.steer.clone();
-            if matches!(agent.backend, Backend::Native(_)) {
-                self.helper_env(&mut agent);
-            }
             agent.history = self.history.clone();
             agent.max_turns = self.opts.max_turns;
             agent.turn_limit_set = self.opts.max_turns_set;
@@ -358,6 +308,12 @@ impl App {
                 agent.resume(session)?;
             } else if !self.opts.no_session {
                 agent.attach_session(Session::create(&self.opts.cwd, &self.model)?)?;
+            }
+            // Next to the transcript, a later run still finds the last word of a helper,
+            // also when it can start none itself.
+            agent.meter.helpers_file = agent.session.as_ref().map(Session::helpers_file);
+            if matches!(agent.backend, Backend::Native(_)) {
+                self.helper_env(&mut agent);
             }
             self.agent = Some(agent);
         }
@@ -403,17 +359,15 @@ impl App {
         }
         session.claim()?;
         let (_, messages, model, _) = session.load()?;
-        // Like at startup, an explicit tool list wins over the recorded mode.
+        // Like at startup, an explicit mode or tool list wins over the recorded mode.
         if self.opts.tools.is_none()
+            && self.opts.mode.is_none()
             && let Some(mode) = session_mode(&session)?
         {
             self.opts.freehand = mode;
         }
-        if let Some(agent) = &mut self.agent {
-            agent.end_hooks("other", &mut hook_status);
-        }
+        self.leave("other")?;
         self.hook_source = "resume".into();
-        self.agent = None;
         self.model = model;
         eprintln!(
             "Resumed {} ({} messages, {}, {} mode)",
@@ -441,10 +395,14 @@ impl App {
         let room =
             self.depth < MAX_DEPTH && spool.is_absolute() && agent.tool_ctx.sandbox.is_none();
         if let (true, Ok(exe)) = (room, std::env::current_exe()) {
-            let file = spool.join("helpers.cost");
+            let file = agent.meter.helpers_file.clone();
+            let file = file.unwrap_or_else(|| spool.join("helpers.cost"));
             env.push(("HARN".into(), exe.to_string_lossy().into_owned()));
-            env.push(("HARN_MODEL".into(), self.model.to_string()));
+            env.push(("HARN_MODEL".into(), agent.model.to_string()));
             env.push(("HARN_COST_FILE".into(), file.to_string_lossy().into_owned()));
+            if let Some(account) = &self.opts.account {
+                env.push(("HARN_ACCOUNT".into(), account.clone()));
+            }
             if let Some(max) = agent.meter.max_cost_usd {
                 env.push(("HARN_MAX_COST".into(), max.to_string()));
             }
@@ -461,29 +419,10 @@ impl App {
 
     fn switch_model(&mut self, name: &str) -> Result<()> {
         let model = self.config.resolve_model(name)?;
-        if let Some(agent) = &mut self.agent {
-            let backend = make_backend(&model, &self.config, &self.opts)?;
-            let policy = if matches!(backend, Backend::Native(_))
-                && matches!(agent.backend, Backend::ClaudeCode(_))
-                && agent.tool_ctx.sandbox.is_none()
-            {
-                self.sandbox.policy(&agent.tool_ctx, self.network)?
-            } else {
-                agent.tool_ctx.sandbox.clone()
-            };
-            if matches!(backend, Backend::ClaudeCode(_)) {
-                agent.end_hooks("other", &mut hook_status);
-            }
-            agent.switch_model(model.clone(), backend)?;
-            agent.tool_ctx.sandbox = policy;
-            for (name, value) in &mut agent.tool_ctx.extra_env {
-                if name == "HARN_MODEL" {
-                    *value = model.to_string();
-                }
-            }
-            if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
-                agent.max_tokens = n.get();
-            }
+        if let Some(mut agent) = self.agent.take() {
+            let switched = self.switch_agent(&mut agent, &model);
+            self.agent = Some(agent);
+            switched?;
         } else if let Some(session) = &self.pending_session
             && session.load()?.2 != model
         {
@@ -494,15 +433,45 @@ impl App {
         Ok(())
     }
 
+    fn switch_agent(&self, agent: &mut Agent, model: &ModelRef) -> Result<()> {
+        let backend = make_backend(model, &self.config, &self.opts)?;
+        let policy = if matches!(backend, Backend::Native(_))
+            && matches!(agent.backend, Backend::ClaudeCode(_))
+            && agent.tool_ctx.sandbox.is_none()
+        {
+            self.sandbox.policy(&agent.tool_ctx, self.network)?
+        } else {
+            agent.tool_ctx.sandbox.clone()
+        };
+        if matches!(backend, Backend::ClaudeCode(_)) {
+            agent.end_hooks("other", &mut hook_status);
+        }
+        agent.switch_model(model.clone(), backend)?;
+        agent.tool_ctx.sandbox = policy;
+        if matches!(agent.backend, Backend::Native(_)) {
+            self.helper_env(agent);
+        }
+        if let Some(n) = self.opts.max_tokens.or(self.config.max_tokens) {
+            agent.max_tokens = n.get();
+        }
+        Ok(())
+    }
+
     /// Select the native runtime mode and record it, so a resume without another
     /// prompt keeps it too.
     fn set_mode(&mut self, freehand: bool) -> Result<()> {
         if self.opts.freehand != freehand
             && self.model.provider != "claude-code"
             && let Some(session) = self.session()
-            && !session.load()?.1.is_empty()
         {
-            session.append_mode(freehand)?;
+            // Reading the transcript also repairs it, which an open conversation does itself.
+            let started = match &self.agent {
+                Some(agent) => !agent.messages.is_empty(),
+                None => !session.load()?.1.is_empty(),
+            };
+            if started {
+                session.append_mode(freehand)?;
+            }
         }
         self.opts.freehand = freehand;
         Ok(())
@@ -518,6 +487,19 @@ impl App {
         Ok(())
     }
 
+    /// Close the conversation before another one takes its place.
+    fn leave(&mut self, reason: &str) -> Result<()> {
+        if let Some(agent) = &mut self.agent {
+            // Helpers may have finished since the last turn.
+            agent.collect_helpers()?;
+            agent.end_hooks(reason, &mut hook_status);
+        }
+        self.agent = None;
+        // /undo and /diff are about the last turn of this conversation.
+        self.undo = None;
+        Ok(())
+    }
+
     fn new_session(&mut self) -> Result<()> {
         let session = if self.opts.no_session {
             None
@@ -527,11 +509,8 @@ impl App {
             session.claim()?;
             Some(session)
         };
-        if let Some(agent) = &mut self.agent {
-            agent.end_hooks("clear", &mut hook_status);
-        }
+        self.leave("clear")?;
         self.hook_source = "clear".into();
-        self.agent = None;
         self.pending_session = session;
         eprintln!("New conversation");
         Ok(())
@@ -690,6 +669,9 @@ pub fn run() -> Result<ExitCode> {
     if depth > MAX_DEPTH {
         return Err("helper depth limit reached: a helper's helpers cannot start more".into());
     }
+    if opts.account.is_none() && !opts.new_account {
+        opts.account = std::env::var("HARN_ACCOUNT").ok().filter(|s| !s.is_empty());
+    }
     if opts.max_cost.is_none() {
         opts.max_cost = std::env::var("HARN_MAX_COST")
             .ok()
@@ -740,6 +722,9 @@ pub fn run() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if command == Some("skills") && opts.prompt.len() == 1 {
+        if opts.json {
+            return Err("--json is for conversation output".into());
+        }
         list_skills(&opts.cwd, io::stdout().lock())?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -783,15 +768,18 @@ pub fn run() -> Result<ExitCode> {
         if opts.json {
             return Err("--json is for conversation output".into());
         }
-        let custom: Vec<String> = config.providers.keys().cloned().collect();
-        keys::command(&opts.prompt[1..], &custom)?;
+        keys::command(&opts.prompt[1..], &config)?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == Some("notes") && opts.prompt.len() <= 2 {
         if opts.json {
             return Err("--json is for conversation output".into());
         }
-        notes(&opts.cwd, opts.prompt.get(1).map_or("", String::as_str))?;
+        notes(
+            &opts.cwd,
+            opts.prompt.get(1).map_or("", String::as_str),
+            false,
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == Some("model") && opts.prompt.len() <= 2 {
@@ -981,7 +969,7 @@ pub fn run() -> Result<ExitCode> {
     let sandbox = SandboxMode::resolve(&opts, &config)?;
     let network = !opts.no_network && config.network.unwrap_or(true);
     let signals = Signals::install(repl, repl::use_editor())?;
-    mcp::follow_parent(&signals);
+    mcp::follow_parent(&signals)?;
     let hook_root = harn::hooks::trust::project_root(&opts.cwd)?;
     let hook_source = if pending_session.is_some() {
         "resume"
@@ -1039,7 +1027,11 @@ pub fn run() -> Result<ExitCode> {
     } else if !text.trim().is_empty() {
         code = app.watched_turn(tty.as_mut(), &text, false)?;
     }
-    if repl && keep_reading && !app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped) {
+    if repl
+        && keep_reading
+        && signals::ended().is_none()
+        && !app.agent.as_ref().is_some_and(|a| a.meter.budget_stopped)
+    {
         let repl_code = repl::run(&mut app, tty)?;
         if code == ExitCode::SUCCESS {
             code = repl_code;
@@ -1054,7 +1046,8 @@ pub fn run() -> Result<ExitCode> {
         agent.collect_helpers()?;
         agent.meter.report(true);
     }
-    Ok(code)
+    // A signal cancelled the turn. It is closed now, so end as the signal asked.
+    Ok(signals::ended().map_or(code, ExitCode::from))
 }
 
 pub fn main() -> ExitCode {
@@ -1066,7 +1059,7 @@ pub fn main() -> ExitCode {
                 .take_while(|a| a != "--")
                 .any(|a| a == "--json");
             let _ = output::failure(&err.to_string(), json, None);
-            ExitCode::FAILURE
+            signals::ended().map_or(ExitCode::FAILURE, ExitCode::from)
         }
     }
 }

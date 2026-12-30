@@ -1,15 +1,12 @@
 use super::{Input, Prompt, ReadEvent, Terminal, edit, select};
-use crate::cli::Signals;
+use crate::cli::signals::{Signals, handle_ending};
 use nix::{
     errno::Errno,
     libc,
     poll::{PollFd, PollFlags, poll},
-    sys::{
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction},
-        termios::{
-            InputFlags, LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw,
-            tcgetattr, tcsetattr,
-        },
+    sys::termios::{
+        InputFlags, LocalFlags, SetArg::TCSANOW, SpecialCharacterIndices, Termios, cfmakeraw,
+        tcgetattr, tcsetattr,
     },
 };
 use std::{
@@ -27,41 +24,36 @@ static WATCHING: Mutex<Option<Termios>> = Mutex::new(None);
 /// Set while a prompt waits for the keyboard; the watcher yields instead of relocking.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// The settings to put back when SIGTERM ends harn, and whether a picker is open.
+/// The settings to put back when a signal ends harn, and whether a picker is open.
 static ORIGINAL: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
 static PICKING: AtomicBool = AtomicBool::new(false);
 
-/// Give the shell its terminal back, then end as the signal asks.
-extern "C" fn terminated(signal: libc::c_int) {
+/// Give the shell its terminal back when a signal ends harn. Async-signal-safe.
+pub(in crate::cli) fn restore_terminal() {
+    let saved = ORIGINAL.load(Ordering::SeqCst);
+    if saved.is_null() {
+        return;
+    }
     let restore: &[u8] = if PICKING.load(Ordering::SeqCst) {
         b"\x1b[?1049l\x1b[?2004l\x1b[?25h"
     } else {
         b"\r\n\x1b[?2004l\x1b[?25h"
     };
-    // SAFETY: tcsetattr, write and raise are async-signal-safe. ORIGINAL is set before
-    // this handler and never freed. SA_RESETHAND restored the default action.
+    // SAFETY: both calls are async-signal-safe, and ORIGINAL is never freed once set.
     unsafe {
-        libc::tcsetattr(0, libc::TCSANOW, ORIGINAL.load(Ordering::SeqCst));
+        libc::tcsetattr(0, libc::TCSANOW, saved);
         libc::write(1, restore.as_ptr().cast(), restore.len());
-        libc::raise(signal);
     }
 }
 
-fn restore_on_sigterm() {
-    let Ok(saved) = tcgetattr(io::stdin()) else {
-        return;
-    };
-    if !ORIGINAL.load(Ordering::SeqCst).is_null() {
-        return;
+/// Remember the terminal as it was, for `restore_terminal`.
+pub(in crate::cli) fn restore_when_ended() {
+    if ORIGINAL.load(Ordering::SeqCst).is_null()
+        && let Ok(saved) = tcgetattr(io::stdin())
+    {
+        ORIGINAL.store(Box::into_raw(Box::new(saved.into())), Ordering::SeqCst);
+        handle_ending();
     }
-    ORIGINAL.store(Box::into_raw(Box::new(saved.into())), Ordering::SeqCst);
-    let action = SigAction::new(
-        SigHandler::Handler(terminated),
-        SaFlags::SA_RESETHAND,
-        SigSet::empty(),
-    );
-    // SAFETY: the handler only makes async-signal-safe calls.
-    let _ = unsafe { sigaction(Signal::SIGTERM, &action) };
 }
 
 pub(in crate::cli) fn ready(fd: &impl AsFd, millis: u16) -> bool {
@@ -122,7 +114,7 @@ pub(in crate::cli) struct Tty {
 impl Tty {
     pub(in crate::cli) fn new(signals: Arc<Signals>) -> io::Result<Self> {
         let interrupts = signals.prompt_interrupts.load(Ordering::SeqCst);
-        restore_on_sigterm();
+        restore_when_ended();
         Ok(Self {
             signals,
             interrupts,
@@ -276,16 +268,43 @@ impl Tty {
 pub(super) struct Steer {
     pub(super) text: String,
     partial: Vec<u8>,
+    escape: Escape,
+}
+
+/// Where an escape sequence (an arrow, a function key) stands, from one read to the next.
+#[derive(Default, PartialEq)]
+enum Escape {
+    #[default]
+    None,
+    /// After Esc itself.
+    Started,
+    /// Until its final byte.
+    Sequence,
+}
+
+impl Escape {
+    /// Whether this byte belongs to a sequence: those have no meaning during a turn.
+    fn takes(&mut self, b: u8) -> bool {
+        let (next, taken) = match (&self, b) {
+            (_, 0x1b) => (Self::Started, true),
+            (Self::Started, b'[' | b'O') => (Self::Sequence, true),
+            (Self::Sequence, 0x20..=0x3f) => (Self::Sequence, true),
+            // One more byte ends a sequence, or is the key pressed with Alt.
+            (Self::Started | Self::Sequence, 0x20..=0x7e) => (Self::None, true),
+            _ => (Self::None, false),
+        };
+        *self = next;
+        taken
+    }
 }
 
 impl Steer {
     /// Edit the line with one read's bytes; Enter queues it for the model.
     pub(super) fn keys(&mut self, bytes: &[u8], queue: &std::sync::Mutex<Vec<String>>) {
-        // Escape sequences (arrows, function keys) have no meaning here.
-        if bytes.first() == Some(&27) {
-            return;
-        }
         for &b in bytes {
+            if self.escape.takes(b) {
+                continue;
+            }
             match b {
                 b'\r' | b'\n' => {
                     let line = std::mem::take(&mut self.text);
@@ -413,5 +432,19 @@ mod tests {
         line.keys(b"\xa9", &queue);
         assert_eq!(line.text, "café");
         assert_eq!(queue.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn steering_keeps_the_text_around_an_escape_sequence() {
+        // Together in one read, or split anywhere across two.
+        for keys in [&b"\x1b[Acheck tests\r"[..], b"check\x1b[1;5D\x1bOP tests\r"] {
+            for at in 0..keys.len() {
+                let queue = Mutex::new(Vec::new());
+                let mut line = Steer::default();
+                line.keys(&keys[..at], &queue);
+                line.keys(&keys[at..], &queue);
+                assert_eq!(*queue.lock().unwrap(), ["check tests"]);
+            }
+        }
     }
 }

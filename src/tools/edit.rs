@@ -17,35 +17,48 @@ fn lf(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-// Map each normalized character back to its original byte range.
-type OffsetMap = Vec<(Range<usize>, Range<usize>)>;
+/// A line without its end, trailing blanks and typographic variants of quotes and dashes.
+fn normal(line: &str) -> impl Iterator<Item = char> {
+    let content = line.strip_suffix('\n').unwrap_or(line);
+    let content = content.trim_end_matches([' ', '\t']);
+    content.chars().map(|c| match c {
+        '‘' | '’' | '‚' | '‛' => '\'',
+        '“' | '”' | '„' | '‟' => '"',
+        '‐' | '‑' | '‒' | '–' | '—' | '−' => '-',
+        _ => c,
+    })
+}
 
-fn fuzzy(s: &str) -> (String, OffsetMap) {
-    let mut normalized = String::new();
-    let mut map = Vec::new();
-    let mut offset = 0;
-    for line in s.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        for (i, c) in content
-            .trim_end_matches([' ', '\t'])
-            .char_indices()
-            .chain(line.ends_with('\n').then_some((content.len(), '\n')))
-        {
-            let start = normalized.len();
-            normalized.push(match c {
-                '‘' | '’' | '‚' | '‛' => '\'',
-                '“' | '”' | '„' | '‟' => '"',
-                '‐' | '‑' | '‒' | '–' | '—' | '−' => '-',
-                _ => c,
-            });
-            map.push((
-                start..normalized.len(),
-                offset + i..offset + i + c.len_utf8(),
-            ));
-        }
-        offset += line.len();
+/// Where whole lines equal those of `needle` once both are normalized.
+fn fuzzy(s: &str, needle: &str) -> Vec<Range<usize>> {
+    let mut wanted: Vec<_> = needle.split_inclusive('\n').collect();
+    // Blanks after the last newline are no line of their own.
+    if normal(wanted[wanted.len() - 1]).next().is_none() && !needle.ends_with('\n') {
+        wanted.pop();
     }
-    (normalized, map)
+    let Some(last) = wanted.last() else {
+        return vec![];
+    };
+    let ended = last.ends_with('\n');
+    let mut start = 0;
+    let mut found = Vec::new();
+    for line in s.split_inclusive('\n') {
+        let mut end = start;
+        let mut lines = s[start..].split_inclusive('\n');
+        if wanted.iter().all(|want| {
+            lines.next().is_some_and(|line| {
+                end += line.len();
+                (line.ends_with('\n') || !want.ends_with('\n')) && normal(line).eq(normal(want))
+            })
+        }) {
+            if !ended && s[..end].ends_with('\n') {
+                end -= 1;
+            }
+            found.push(start..end);
+        }
+        start += line.len();
+    }
+    found
 }
 
 fn matches(s: &str, needle: &str) -> Vec<Range<usize>> {
@@ -67,33 +80,7 @@ fn locate(original: &str, needle: &str) -> Result<Range<usize>, String> {
     }
     let mut found = matches(original, needle);
     if found.is_empty() {
-        let (haystack, map) = fuzzy(original);
-        let (needle, _) = fuzzy(needle);
-        found = matches(&haystack, &needle)
-            .into_iter()
-            .filter(|r| {
-                (r.start == 0 || haystack[..r.start].ends_with('\n'))
-                    && (needle.ends_with('\n')
-                        || r.end == haystack.len()
-                        || haystack[r.end..].starts_with('\n'))
-            })
-            .filter_map(|r| {
-                let first = map.binary_search_by_key(&r.start, |(n, _)| n.start).ok()?;
-                let last = map.binary_search_by_key(&r.end, |(n, _)| n.end).ok()?;
-                let mut end = map[last].1.end;
-                if !needle.ends_with('\n')
-                    && (end == original.len() || original[end..].starts_with([' ', '\t']))
-                {
-                    // Preserve a complete-line replacement when fuzzy matching stripped whitespace.
-                    let rest = &original[end..];
-                    let trailing = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-                    if rest[trailing..].starts_with('\n') || rest[trailing..].is_empty() {
-                        end += trailing;
-                    }
-                }
-                Some(map[first].1.start..end)
-            })
-            .collect();
+        found = fuzzy(original, needle);
     }
     match found.len() {
         0 => Err("oldText not found".into()),
@@ -279,6 +266,23 @@ mod tests {
                 .unwrap_err()
                 .contains("2 times")
         );
+    }
+    #[test]
+    fn whole_lines_match_whatever_their_blanks() {
+        for (text, old, new, want) in [
+            ("a  \nb\t\nc\n", "a\nb\n", "x\n", "x\nc\n"),
+            // Blanks after the last newline are not a line.
+            ("a \nb\n", "a\n  ", "x\n", "x\nb\n"),
+            // The blanks of an empty line go with it.
+            ("a\n  \nb \n", "\nb\n", "x\n", "a\nx\n"),
+            ("é “a” \nb", "é \"a\"", "x", "x\nb"),
+        ] {
+            assert_eq!(apply(text, &[replacement(old, new)]).unwrap().0, want);
+        }
+        for (text, old) in [("a b \n", "a \n"), ("a\nb ", "b\n"), ("a\n", " \t")] {
+            let e = apply(text, &[replacement(old, "x")]).unwrap_err();
+            assert_eq!(e, "oldText not found", "{text:?} {old:?}");
+        }
     }
     #[test]
     fn legacy_and_string() {

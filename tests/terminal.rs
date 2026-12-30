@@ -604,6 +604,43 @@ fn undo_restores_the_files_of_the_last_turn() {
 }
 
 #[test]
+fn a_new_conversation_leaves_the_files_of_the_last_one_alone() {
+    let dir = project();
+    let (url, provider) = mock::server(vec![bash("echo new > extra.txt"), text("done")]);
+    let mut session = Session::start(dir.path(), &url, &[]);
+    session.shows(&["›", STATUS, MODE]);
+    session.keys("change it\r");
+    session.shows(&["in 200 · out 4 · cache 0%", MODE]);
+    session.keys("/new\r");
+    session.until(|s| s.raw.contains("New conversation"), "the new one");
+    session.keys("/undo\r");
+    session.until(|s| s.raw.contains("nothing to undo"), "nothing to undo");
+    assert!(dir.path().join("work/extra.txt").exists());
+    provider.join().unwrap();
+}
+
+#[test]
+fn ctrl_c_at_the_key_prompt_brings_the_echo_back() {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
+    let dir = project();
+    let args = ["key", "set", "openai"];
+    let mut session = Session::with(dir.path(), "http://127.0.0.1:9", &[], &args);
+    session.until(|s| s.raw.contains("API key for openai"), "the question");
+    let echo = |session: &Session| {
+        let flags = tcgetattr(&session.terminal).unwrap().local_flags;
+        flags.contains(LocalFlags::ECHO)
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while echo(&session) {
+        assert!(Instant::now() < end, "the key is hidden");
+        thread::sleep(Duration::from_millis(5));
+    }
+    session.keys("\x03");
+    assert!(!session.child.wait().unwrap().success());
+    assert!(echo(&session));
+}
+
+#[test]
 fn pickers_filter_and_give_the_screen_back() {
     let dir = project();
     let (url, provider) = mock::server(vec![text("hello"), text("again")]);
@@ -690,17 +727,59 @@ fn sigterm_gives_the_terminal_back() {
         assert!(!during.contains(LocalFlags::ICANON));
         let pid = nix::unistd::Pid::from_raw(session.child.id() as i32);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-        session.until(
-            |s| s.raw.ends_with("\x1b[?2004l\x1b[?25h"),
-            "the restored screen",
-        );
+        let status = if prompt.is_empty() {
+            session.until(
+                |s| s.raw.ends_with("\x1b[?2004l\x1b[?25h"),
+                "the restored screen",
+            );
+            session.child.wait().unwrap()
+        } else {
+            // The turn is closed first, with what it started.
+            session.until(|s| s.raw.contains("turn cancelled"), "the closed turn");
+            session.child.wait().unwrap()
+        };
         let after = tcgetattr(&session.terminal).unwrap().local_flags;
         // The kernel sets this one while unread input waits.
         let after = after.difference(LocalFlags::PENDIN);
         assert_eq!(after, before);
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(session.child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        if prompt.is_empty() {
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+        } else {
+            assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+        }
     }
+}
+
+#[test]
+fn sigterm_ends_a_turn_that_waits_for_a_trust_review() {
+    let dir = project();
+    let config = dir.path().join("work/.harn/config.json");
+    let hook = |command: &str| {
+        let group = json!([{"hooks":[{"type":"command","command":command}]}]);
+        let text = json!({"hooks":{"Stop":group}}).to_string();
+        std::fs::write(&config, text).unwrap();
+    };
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    hook("true");
+    let mut trust = Session::with(dir.path(), "http://127.0.0.1:9", &[], &["trust", "--yes"]);
+    assert!(trust.child.wait().unwrap().success());
+    let mut session = Session::start(dir.path(), "http://127.0.0.1:9", &[]);
+    session.shows(&["›", STATUS, MODE]);
+    hook("false");
+    session.keys("go\r");
+    session.until(|s| s.raw.contains("[y/N]"), "the review");
+    let pid = nix::unistd::Pid::from_raw(session.child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = session.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "it waits for an answer");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
 }
 
 #[test]
@@ -713,7 +792,15 @@ fn the_prompt_of_the_command_line_can_be_cancelled_and_steered() {
     session.until(|s| s.raw.contains("↳ sent"), "the queued line");
     session.keys("\x1b");
     session.until(|s| s.raw.contains("harn: turn cancelled"), "turn cancelled");
-    session.shows(&["› later", STATUS, MODE]);
+    // The input was billed, and the text that was shown stays in the conversation.
+    session.shows(&["› later", STATUS, "in 100 · out 13 · cache 0%", MODE]);
+    let sessions = dir.path().join("harn/sessions");
+    let folder = std::fs::read_dir(sessions).unwrap().next().unwrap();
+    let saved = std::fs::read_dir(folder.unwrap().path())
+        .unwrap()
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap_or_default())
+        .any(|text| text.contains("waiting"));
+    assert!(saved);
 }
 
 #[test]

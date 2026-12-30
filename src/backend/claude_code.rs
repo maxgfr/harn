@@ -3,7 +3,7 @@ use crate::{
     config::ClaudeCodeConfig,
     message::{Block, Message, StopReason, Usage},
     provider::{Event, ModelRef, ProviderError},
-    tools::kill_group,
+    tools::{end_group, kill_group},
 };
 use serde_json::Value;
 use std::{
@@ -170,6 +170,8 @@ impl ClaudeCode {
         if self.strip_api_key {
             cmd.env_remove("ANTHROPIC_API_KEY");
         }
+        // It names the server this run follows, not one for what Claude starts.
+        cmd.env_remove("HARN_PARENT");
         let mut child = cmd
             .spawn()
             .map_err(|_| error("could not start claude CLI"))?;
@@ -185,9 +187,10 @@ impl ClaudeCode {
             state.event(v, on)?;
             Ok(state.completed)
         });
-        kill_group(pid);
         if result.is_err() || cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
+            end_group(&mut child);
+        } else {
+            kill_group(pid);
         }
         let status = child
             .wait()
@@ -227,8 +230,9 @@ impl ClaudeCode {
                 on(AgentEvent::Provider(Event::Done(message.clone())));
             }
             // A prompt refused before it ran, such as without a login, used nothing.
-            let used = |cost| cost > 0.0 || message.usage.is_some_and(|u| u.output > 0);
-            if state.cost.is_some_and(used) {
+            // Without a total, what it used still counts, at an unknown cost.
+            let answered = message.usage.is_some_and(|u| u.output > 0);
+            if answered || state.cost.is_some_and(|cost| cost > 0.0) {
                 let cost = state.cost;
                 self.failed = Some(Box::new(Turn { message, cost }));
             }

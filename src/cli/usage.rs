@@ -148,11 +148,14 @@ impl Options {
                     group: key,
                     ..Row::default()
                 });
-                row.turns += 1;
+                // A helper reports costs, several times while it works. Its responses are its own.
+                let helper = turn.is_helper();
+                row.turns += usize::from(!helper);
                 row.sessions += usize::from(first);
                 row.usage += turn.usage.unwrap_or_default();
                 if let Some((cost, source)) = prices.estimate(&turn) {
                     row.known_cost_usd += cost;
+                    let source = if helper { "helper" } else { source };
                     row.cost_sources.insert(source.into());
                 } else {
                     row.unknown_turns += 1;

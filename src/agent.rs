@@ -14,7 +14,7 @@ use crate::{
     backend::Backend,
     context,
     message::{Block, Message, Role, StopReason, Usage, for_model, pending_tool_results},
-    provider::{Event, ModelRef, Provider, ProviderError, Request, with_retry},
+    provider::{Event, ModelRef, Provider, ProviderError, Request, ToolSpec, with_retry},
     session::{Session, summary_message},
     tools::{Tool, ToolCtx, ToolOutput},
 };
@@ -25,6 +25,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// The built-in freehand prompt. `{helpers}` ends it.
+const FREEHAND: &str = include_str!("prompt_freehand.md");
 
 /// The freehand prompt's helper paragraph, shown when `HARN` is exported to bash.
 const HELPERS: &str = "\n\nFor a self-contained subtask, run \"$HARN\" -q --no-session \"TASK\": a helper harn with a fresh context and your model. Its stdout is its answer and its cost counts toward yours. Run several in the background for independent work, and give each one everything it needs to know.";
@@ -64,6 +67,10 @@ pub struct Agent {
     hook_turn: String,
     start_context: String,
     pending_results: Option<Message>,
+    /// The prompt being worked on, with the lines typed since.
+    request: String,
+    /// Model responses of this prompt, compactions included, for `max_turns`.
+    responses: usize,
     // The start of the freehand prompt and the context path in it, kept with the
     // session so the prefix stays cached, also when the session is resumed.
     freehand_prompt: Option<(String, PathBuf)>,
@@ -86,11 +93,13 @@ fn cancelled_tool_result(call_id: String) -> Block {
 }
 
 /// Stream attempts are independent; only publish a Done event for the accepted attempt.
+/// `charge` records what a refused attempt cost, and fails when no other may follow.
 fn stream_with_retry(
     provider: &dyn Provider,
     request: &Request,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(AgentEvent),
+    charge: &mut dyn FnMut(Usage) -> Result<(), ProviderError>,
 ) -> Result<Message, ProviderError> {
     let mut retry = None;
     let message = with_retry(cancel, || {
@@ -106,6 +115,16 @@ fn stream_with_retry(
             },
             cancel,
         );
+        if let Err(e) = &result
+            && let Some(usage) = e.usage.as_deref()
+        {
+            // The answer is refused, its cost is not.
+            let charged = charge(*usage);
+            // Both a retry and a compaction would send more.
+            if e.retryable() || e.is_context_overflow() {
+                charged?;
+            }
+        }
         if let Err(e) = &result {
             retry = Some(match e.io_kind {
                 Some(kind) => format!("[harn] retrying ({kind})…"),
@@ -205,6 +224,7 @@ impl Agent {
         self.frozen_system = accounting.system;
         self.freehand_prompt = accounting.freehand_prompt;
         self.meter.turns = accounting.turns;
+        self.meter.helpers = accounting.helper_totals;
         (self.meter.helpers_usd, self.meter.helpers_unknown) = accounting.helpers;
         self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
@@ -247,7 +267,9 @@ impl Agent {
         }
         if matches!(backend, Backend::ClaudeCode(_)) {
             self.end_hooks("other", &mut |_| {});
-            self.set_freehand(false)?;
+            // Not a choice of mode: back on a native route, the session has its own.
+            self.freehand = None;
+            self.tool_ctx.freehand = false;
         } else if matches!(self.backend, Backend::ClaudeCode(_)) {
             self.hook_source = "resume".into();
         }
@@ -342,28 +364,49 @@ impl Agent {
             hook_turn: String::new(),
             start_context: String::new(),
             pending_results: None,
+            request: String::new(),
+            responses: 0,
             freehand_prompt: None,
         }
     }
 
-    fn request_system(&mut self) -> Result<String, ProviderError> {
-        if let Some(system) = &self.frozen_system {
-            return Ok(system.clone());
+    /// The prompt of the session. It stays as it was, or the provider's cache would be
+    /// lost, except for the sandbox and the tools: a resumed session can have others.
+    fn request_system(&mut self, tools: &[ToolSpec]) -> Result<String, ProviderError> {
+        let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+        let mut system = match &self.frozen_system {
+            Some(system) => context::for_tools(system, &names),
+            None => {
+                let mut system = self.system.clone();
+                if system.starts_with(context::PROMPT) {
+                    let custom = &self.hooks.customization;
+                    let base = custom.system.clone();
+                    let base = base.unwrap_or_else(|| context::base_prompt(&names));
+                    let base = format!("{base}{}", custom.append);
+                    system.replace_range(..context::PROMPT.len(), &base);
+                }
+                system
+            }
+        };
+        let sandboxed = |network| {
+            format!(
+                "Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"
+            )
+        };
+        for line in ["on", "off"].map(sandboxed) {
+            if let Some(at) = system.rfind(&line) {
+                system.replace_range(at..at + line.len(), "");
+            }
         }
-        let mut system = self.system.clone();
         if let Some(policy) = &self.tool_ctx.sandbox {
             let at = system
                 .rfind("\n</environment>\n")
                 .map_or(system.len(), |pos| pos + 1);
             let network = if policy.network { "on" } else { "off" };
-            system.insert_str(at, &format!("Shell commands run in a sandbox: writes are limited to the workspace and temp dirs; network is {network}.\n"));
+            system.insert_str(at, &sandboxed(network));
         }
-        let custom = &self.hooks.customization;
-        if (custom.system.is_some() || !custom.append.is_empty())
-            && system.starts_with(context::PROMPT)
-        {
-            let base = custom.system.as_deref().unwrap_or(context::PROMPT);
-            system.replace_range(..context::PROMPT.len(), &format!("{base}{}", custom.append));
+        if self.frozen_system.as_ref() == Some(&system) {
+            return Ok(system);
         }
         if let Some(s) = &self.session {
             s.append_system(&system).map_err(storage_error)?;
@@ -422,7 +465,10 @@ impl Agent {
         }
         let lines = std::mem::take(&mut *self.steer.lock().unwrap_or_else(|e| e.into_inner()));
         for line in lines {
-            self.append_user(format!("{STEERED}{line}"))?;
+            let line = format!("{STEERED}{line}");
+            self.request.push('\n');
+            self.request.push_str(&line);
+            self.append_user(line)?;
         }
         Ok(())
     }
@@ -456,14 +502,16 @@ impl Agent {
             let images = context::prompt_images(&self.cwd, &text);
             content.extend(images.map_err(|e| ProviderError::new(e.to_string()))?);
         }
+        // Cancelled before anything was sent: the model must not act on it later.
+        if self.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let message = Message::new(Role::User, content);
         if let Some(session) = &self.session {
             session.append_message(&message).map_err(storage_error)?;
         }
         self.messages.push(message);
-        if self.cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
+        self.request = text.clone();
         match &mut self.backend {
             Backend::Native(_) => {}
             Backend::ClaudeCode(backend) => {
@@ -555,23 +603,17 @@ impl Agent {
         let Backend::Native(provider) = &self.backend else {
             unreachable!()
         };
+        let provider = provider.as_ref();
+        let mut charge = meter::charge(&mut self.meter, &self.session, &self.model, provider);
         let native_filter = provider.filters_history();
         req.messages = if native_filter {
             std::mem::take(&mut self.messages)
         } else {
             for_model(&self.messages, &self.model)
         };
-        let result = stream_with_retry(provider.as_ref(), req, &self.cancel, on);
+        let result = stream_with_retry(provider, req, &self.cancel, on, &mut charge);
         if native_filter {
             self.messages = std::mem::take(&mut req.messages);
-        }
-        if let Err(e) = &result
-            && let Some(usage) = e.usage.as_deref()
-        {
-            // The answer is refused, its cost is not.
-            let mut refused = Message::assistant(&self.model);
-            refused.usage = Some(*usage);
-            self.record_summary_usage(&refused, None)?;
         }
         result
     }
@@ -584,21 +626,35 @@ impl Agent {
         let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
             p.to_string_lossy().into_owned()
         });
-        // Helpers are offered only when the embedder exports `HARN`.
-        let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
-            HELPERS
-        } else {
-            ""
-        };
+        let helpers = if self.offers_helpers() { HELPERS } else { "" };
         let custom = &self.hooks.customization;
         let base = match &custom.system {
             Some(text) => text.clone(),
-            None => include_str!("prompt_freehand.md")
+            None => FREEHAND
                 .replace("{context_path}", &context_path.to_string_lossy())
                 .replace("{notes_path}", &notes_path)
                 .replace("{helpers}", helpers),
         };
         format!("{base}{}{}", custom.append, notes.unwrap_or_default())
+    }
+
+    /// Helpers are offered only when the embedder exports `HARN`.
+    fn offers_helpers(&self) -> bool {
+        self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN")
+    }
+
+    /// What a saved freehand prompt says of helpers, as this run has them.
+    fn freehand_now(&self, saved: &str) -> String {
+        match (saved.contains(HELPERS), self.offers_helpers()) {
+            (true, false) => saved.replacen(HELPERS, "", 1),
+            (false, true) => {
+                // The end of the built-in prompt. SYSTEM.md has no word on helpers.
+                let last = FREEHAND.rsplit("{notes_path}").next().unwrap_or_default();
+                let last = last.trim_end().trim_end_matches("{helpers}");
+                saved.replacen(last, &format!("{last}{HELPERS}"), 1)
+            }
+            _ => saved.into(),
+        }
     }
 
     fn native_turns(&mut self, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
@@ -615,7 +671,7 @@ impl Agent {
             .filter(|(_, s)| self.freehand.is_none() || s.name == "bash")
             .map(|(i, s)| (s.name.clone(), i))
             .collect();
-        let mut system = self.request_system()?;
+        let mut system = self.request_system(&specs)?;
         if let Some(f) = &self.freehand {
             specs.retain(|s| s.name == "bash");
             let bash = specs.first_mut().ok_or_else(|| {
@@ -629,23 +685,25 @@ impl Agent {
                 );
             }
             let path = &f.paths[0];
+            // A resumed session keeps its prompt, except for what this run changes.
             let text = match &self.freehand_prompt {
-                // Another path only after a sandboxed session was resumed.
-                Some((text, old)) if old != path => {
-                    text.replacen(&*old.to_string_lossy(), &path.to_string_lossy(), 1)
-                }
-                Some((text, _)) => text.clone(),
-                None => {
-                    let text = self.freehand_text(path);
-                    if let Some(session) = &self.session {
-                        session
-                            .append_freehand_prompt(&text, path)
-                            .map_err(storage_error)?;
-                    }
-                    self.freehand_prompt = Some((text.clone(), path.clone()));
-                    text
-                }
+                Some((text, old)) => self.freehand_now(text).replacen(
+                    &*old.to_string_lossy(),
+                    &path.to_string_lossy(),
+                    1,
+                ),
+                None => self.freehand_text(path),
             };
+            // Another path alone comes from a temporary directory: it is not worth a record.
+            let saved = self.freehand_prompt.as_ref();
+            if saved.is_none_or(|(old, _)| old.contains(HELPERS) != text.contains(HELPERS))
+                && let Some(session) = &self.session
+            {
+                session
+                    .append_freehand_prompt(&text, path)
+                    .map_err(storage_error)?;
+            }
+            self.freehand_prompt = Some((text.clone(), path.clone()));
             let end = system.find("\n<skills>\n").unwrap_or(system.len());
             system.replace_range(..end, &text);
         }
@@ -657,7 +715,9 @@ impl Agent {
             max_tokens: self.max_tokens,
             reasoning: self.reasoning.clone(),
         };
-        for turn in 1..=self.max_turns {
+        self.responses = 0;
+        while self.responses < self.max_turns {
+            self.responses += 1;
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -668,14 +728,14 @@ impl Agent {
                 .map_err(|e| ProviderError::new(e.to_string()))?;
             let start = self.meter.turns.len();
             let result = self.next_response(&mut req, on);
+            // A compaction on the way was a response too.
+            let turn = self.responses;
             for summary in &self.meter.turns[start..] {
                 cumulative += summary.usage.unwrap_or_default();
             }
             let assistant = match result {
                 Ok(mut m) => {
-                    if m.stop_reason == Some(StopReason::Aborted) && m.usage.is_none() {
-                        m.usage = Some(self.interrupted_usage(&req, &m));
-                    }
+                    self.complete_usage(&req, &mut m);
                     m
                 }
                 Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
@@ -737,8 +797,13 @@ impl Agent {
                 } else {
                     format!("max_tokens={}", req.max_tokens)
                 };
+                let example = if indices.contains_key("write") && indices.contains_key("edit") {
+                    "write a shorter file, then use edit to append"
+                } else {
+                    "write a long file with several commands"
+                };
                 let content = format!(
-                    "[harn] this tool call was cut off by the output limit ({limit}) before its arguments were complete; retry with smaller pieces (e.g. write a shorter file, then use edit to append)"
+                    "[harn] this tool call was cut off by the output limit ({limit}) before its arguments were complete; retry with smaller pieces (e.g. {example})"
                 );
                 let results = calls
                     .into_iter()
@@ -813,7 +878,6 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
-            self.share_budget();
             if self.ask_all
                 || !self.hooks.rules.is_empty()
                 || self.hooks.has(HookEvent::PreToolUse)
@@ -821,6 +885,9 @@ impl Agent {
             {
                 let mut halt = None;
                 for call in &calls {
+                    if halt.is_none() {
+                        halt = self.share_budget().err();
+                    }
                     let started = halt.is_none() && !self.cancel.load(Ordering::Acquire);
                     let output = started.then(|| {
                         self.hooked_call(call, indices.get(&call.1).copied(), &mut halt, on)
@@ -846,9 +913,16 @@ impl Agent {
             let read = indices
                 .get("read")
                 .filter(|_| calls.len() > 1 && calls.iter().all(|(_, name, _)| name == "read"))
-                .and_then(|&i| self.tools[i].concurrent_read());
+                .copied()
+                .filter(|&i| self.tools[i].concurrent_read().is_some());
             let batch_size = if read.is_some() { 8 } else { 1 };
             for batch in calls.chunks(batch_size) {
+                // The last command may have started a helper.
+                if let Err(e) = self.share_budget() {
+                    self.flush_pending_results()?;
+                    return Err(e);
+                }
+                let read = read.and_then(|i| self.tools[i].concurrent_read());
                 let outputs = tool_batch::run(
                     batch,
                     |name| indices.get(name).map(|&i| self.tools[i].as_ref()),
@@ -872,9 +946,13 @@ impl Agent {
                 return Ok(());
             }
         }
-        let e = ProviderError::new(format!("maximum turns ({}) reached", self.max_turns));
+        let e = self.turn_limit();
         on(AgentEvent::Error(e.to_string()));
         Err(e)
+    }
+
+    fn turn_limit(&self) -> ProviderError {
+        ProviderError::new(format!("maximum turns ({}) reached", self.max_turns))
     }
 }
 

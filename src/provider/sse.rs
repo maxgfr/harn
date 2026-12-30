@@ -28,7 +28,8 @@ impl<R: BufRead> Sse<R> {
         Self {
             reader,
             done: false,
-            remaining: 32 * 1024 * 1024,
+            // A long answer sent token by token has over 100 000 events of some 250 bytes.
+            remaining: 128 * 1024 * 1024,
             frames: 0,
         }
     }
@@ -61,7 +62,14 @@ impl<R: BufRead> Sse<R> {
             }
             line.clear();
             loop {
-                let bytes = self.reader.fill_buf()?;
+                let bytes = match self.reader.fill_buf() {
+                    // A cancellation closes the connection. What came before still counts.
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    bytes => bytes?,
+                };
                 if bytes.is_empty() {
                     break;
                 }
@@ -99,7 +107,7 @@ impl<R: BufRead> Sse<R> {
                 }
                 if has_data {
                     self.frames += 1;
-                    if self.frames > 100_000 {
+                    if self.frames > 1_000_000 {
                         self.done = true;
                         return Err(oversized());
                     }
