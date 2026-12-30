@@ -100,10 +100,10 @@ pub(super) fn run(
                     if !line.iter().all(u8::is_ascii_whitespace) {
                         records += 1;
                         total += line.len();
-                        if total > 32 * 1024 * 1024 {
-                            return Err(error("claude response exceeds 32 MiB"));
+                        if total > 128 * 1024 * 1024 {
+                            return Err(error("claude response exceeds 128 MiB"));
                         }
-                        if records > 100_000 {
+                        if records > 1_000_000 {
                             return Err(error("too many claude response records"));
                         }
                         let v: Value = serde_json::from_slice(&line)
