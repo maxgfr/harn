@@ -17,7 +17,7 @@ pub(crate) struct Accounting {
     pub turns: Vec<TurnUsage>,
     pub context: ContextHistory,
     pub system: Option<String>,
-    pub notes: Option<String>,
+    pub freehand_prompt: Option<(String, PathBuf)>,
     pub claude_total: f64,
     pub freehand: Option<bool>,
 }
@@ -40,7 +40,9 @@ impl Accounting {
                 });
             }
             Entry::SystemPrompt { text } => self.system = Some(text.clone()),
-            Entry::Notes { text } => self.notes = Some(text.clone()),
+            Entry::FreehandPrompt { text, context } => {
+                self.freehand_prompt = Some((text.clone(), context.clone()));
+            }
             Entry::Mode { mode } => self.freehand = Some(mode == "freehand"),
             Entry::ContextEdit(_) if self.freehand.is_none() => self.freehand = Some(true),
             Entry::Usage { turn } => self.turns.push(turn.clone()),
@@ -78,8 +80,11 @@ impl Session {
         self.append(Entry::SystemPrompt { text: text.into() })
     }
 
-    pub(crate) fn append_notes(&self, text: &str) -> io::Result<()> {
-        self.append(Entry::Notes { text: text.into() })
+    pub(crate) fn append_freehand_prompt(&self, text: &str, context: &Path) -> io::Result<()> {
+        self.append(Entry::FreehandPrompt {
+            text: text.into(),
+            context: context.into(),
+        })
     }
 
     pub(crate) fn append_usage(&self, turn: TurnUsage) -> io::Result<()> {

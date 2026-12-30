@@ -976,7 +976,7 @@ fn project_notes_load_from_harn_home_and_are_capped() {
 }
 
 #[test]
-fn a_resumed_session_keeps_the_notes_it_started_with() {
+fn a_resumed_session_keeps_the_prompt_it_started_with() {
     let home = tempfile::tempdir().unwrap();
     let out = cli(home.path()).arg("notes").output().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
@@ -995,6 +995,11 @@ fn a_resumed_session_keeps_the_notes_it_started_with() {
             ("build with cargo", &["-q", "new session"]),
         ] {
             fs::write(&path, notes).unwrap();
+            fs::write(
+                home.path().join("APPEND_SYSTEM.md"),
+                format!("rule: {notes}"),
+            )
+            .unwrap();
             let out = cli(home.path()).args(args).output().unwrap();
             assert!(out.status.success(), "{out:?}");
         }

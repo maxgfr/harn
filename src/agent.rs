@@ -64,9 +64,9 @@ pub struct Agent {
     hook_turn: String,
     start_context: String,
     pending_results: Option<Message>,
-    // The project-notes block, read once per session so the prompt prefix stays
-    // cached, also when the session is resumed.
-    notes: Option<String>,
+    // The start of the freehand prompt and the context path in it, kept with the
+    // session so the prefix stays cached, also when the session is resumed.
+    freehand_prompt: Option<(String, PathBuf)>,
 }
 
 fn compact(n: u64) -> String {
@@ -200,7 +200,7 @@ impl Agent {
         self.recorded_mode = accounting.freehand;
         self.context_history = accounting.context;
         self.frozen_system = accounting.system;
-        self.notes = accounting.notes;
+        self.freehand_prompt = accounting.freehand_prompt;
         self.meter.turns = accounting.turns;
         self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
@@ -338,7 +338,7 @@ impl Agent {
             hook_turn: String::new(),
             start_context: String::new(),
             pending_results: None,
-            notes: None,
+            freehand_prompt: None,
         }
     }
 
@@ -564,6 +564,31 @@ impl Agent {
         result
     }
 
+    /// The runtime prompt replaces the default base; SYSTEM.md still replaces it
+    /// and APPEND_SYSTEM.md parts still follow it.
+    fn freehand_text(&self, context_path: &std::path::Path) -> String {
+        let notes_path = context::notes_path(&self.cwd).ok();
+        let notes = notes_path.as_deref().map(context::notes_block);
+        let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
+            p.to_string_lossy().into_owned()
+        });
+        // Helpers are offered only when the embedder exports `HARN`.
+        let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
+            HELPERS
+        } else {
+            ""
+        };
+        let custom = &self.hooks.customization;
+        let base = match &custom.system {
+            Some(text) => text.clone(),
+            None => include_str!("prompt_freehand.md")
+                .replace("{context_path}", &context_path.to_string_lossy())
+                .replace("{notes_path}", &notes_path)
+                .replace("{helpers}", helpers),
+        };
+        format!("{base}{}{}", custom.append, notes.unwrap_or_default())
+    }
+
     fn native_turns(&mut self, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
         self.tool_ctx.cwd = self.cwd.clone();
         self.tool_ctx.cancel = self.cancel.clone();
@@ -591,42 +616,26 @@ impl Agent {
                     " The Linux PID sandbox ends background jobs when the command exits.",
                 );
             }
-            // The runtime prompt replaces the default base; SYSTEM.md still replaces
-            // it and APPEND_SYSTEM.md parts still follow it.
-            let notes_path = context::notes_path(&self.cwd).ok();
-            let notes = match &self.notes {
-                Some(notes) => notes.clone(),
+            let path = &f.paths[0];
+            let text = match &self.freehand_prompt {
+                // Another path only after a sandboxed session was resumed.
+                Some((text, old)) if old != path => {
+                    text.replacen(&*old.to_string_lossy(), &path.to_string_lossy(), 1)
+                }
+                Some((text, _)) => text.clone(),
                 None => {
-                    let notes = notes_path
-                        .as_deref()
-                        .map(context::notes_block)
-                        .unwrap_or_default();
+                    let text = self.freehand_text(path);
                     if let Some(session) = &self.session {
-                        session.append_notes(&notes).map_err(storage_error)?;
+                        session
+                            .append_freehand_prompt(&text, path)
+                            .map_err(storage_error)?;
                     }
-                    self.notes = Some(notes.clone());
-                    notes
+                    self.freehand_prompt = Some((text.clone(), path.clone()));
+                    text
                 }
             };
-            let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
-                p.to_string_lossy().into_owned()
-            });
-            // Helpers are offered only when the embedder exports `HARN`.
-            let helpers = if self.tool_ctx.extra_env.iter().any(|(k, _)| k == "HARN") {
-                HELPERS
-            } else {
-                ""
-            };
-            let custom = &self.hooks.customization;
-            let base = match &custom.system {
-                Some(text) => text.clone(),
-                None => include_str!("prompt_freehand.md")
-                    .replace("{context_path}", &f.paths[0].to_string_lossy())
-                    .replace("{notes_path}", &notes_path)
-                    .replace("{helpers}", helpers),
-            };
             let end = system.find("\n<skills>\n").unwrap_or(system.len());
-            system.replace_range(..end, &format!("{base}{}{notes}", custom.append));
+            system.replace_range(..end, &text);
         }
         let mut req = Request {
             system,
