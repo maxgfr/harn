@@ -39,7 +39,7 @@ pub(super) fn available(config: &Config, current: &str, account: Option<&str>) -
     }
     let claude = std::env::var_os("HARN_CLAUDE_BIN").unwrap_or_else(|| "claude".into());
     if executable(&claude) {
-        for alias in ["opus", "sonnet", "haiku"] {
+        for alias in ["opus", "sonnet", "haiku", "fable"] {
             add(
                 format!("claude-code/{alias}"),
                 "Claude plan via the claude CLI",
@@ -47,8 +47,8 @@ pub(super) fn available(config: &Config, current: &str, account: Option<&str>) -
         }
     }
     if keyed("anthropic", "ANTHROPIC_API_KEY") {
-        for model in ["opus", "sonnet", "haiku"] {
-            add(format!("anthropic/claude-{model}-5-5"), "Anthropic API");
+        for model in ["opus-5-6", "sonnet-5-6", "haiku-5-5"] {
+            add(format!("anthropic/claude-{model}"), "Anthropic API");
         }
     }
     if keyed("openai", "OPENAI_API_KEY") {
@@ -56,7 +56,7 @@ pub(super) fn available(config: &Config, current: &str, account: Option<&str>) -
     }
     if keyed("openrouter", "OPENROUTER_API_KEY") {
         add(
-            "openrouter/anthropic/claude-sonnet-5-5".into(),
+            "openrouter/anthropic/claude-sonnet-5-6".into(),
             "OpenRouter",
         );
     }

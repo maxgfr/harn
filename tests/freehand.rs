@@ -976,6 +976,37 @@ fn project_notes_load_from_harn_home_and_are_capped() {
 }
 
 #[test]
+fn a_resumed_session_keeps_the_notes_it_started_with() {
+    let home = tempfile::tempdir().unwrap();
+    let out = cli(home.path()).arg("notes").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let path = PathBuf::from(stderr.trim().rsplit_once(" at ").unwrap().1);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for before in ["", "build with make"] {
+        let (url, server) = mock::server(vec![
+            chat_reply("one"),
+            chat_reply("two"),
+            chat_reply("three"),
+        ]);
+        mock_config(home.path(), &url);
+        for (notes, args) in [
+            (before, &["-q", "hi"][..]),
+            ("build with cargo", &["-q", "-c", "again"]),
+            ("build with cargo", &["-q", "new session"]),
+        ] {
+            fs::write(&path, notes).unwrap();
+            let out = cli(home.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let prompts: Vec<_> = server.join().unwrap().iter().map(system).collect();
+        assert_eq!(prompts[0].contains("build with make"), !before.is_empty());
+        // The same bytes keep the provider's cache and Claude's thinking valid.
+        assert_eq!(prompts[0], prompts[1]);
+        assert!(prompts[2].contains("build with cargo"));
+    }
+}
+
+#[test]
 fn bash_can_start_helpers_up_to_two_levels_and_they_report_cost() {
     let home = tempfile::tempdir().unwrap();
     let probe = r#"printf 'depth=%s harn=%s model=%s file=%s' "$HARN_DEPTH" "${HARN:+set}" "$HARN_MODEL" "${HARN_COST_FILE:+set}"; printf ' home=%s' "${HARN_HOME:+set}""#;

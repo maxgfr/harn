@@ -95,7 +95,7 @@ pub fn default_model(config: &Config) -> String {
     } else if keyed("openai") {
         "openai/gpt-6.2-sol"
     } else if keyed("openrouter") {
-        "openrouter/anthropic/claude-sonnet-5-5"
+        "openrouter/anthropic/claude-sonnet-5-6"
     } else if executable(&claude) {
         "claude-code/sonnet"
     } else if let Some((name, _, _, model)) = PRESETS.iter().find(|p| keyed(p.0)) {

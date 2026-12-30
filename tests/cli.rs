@@ -326,7 +326,7 @@ fn model_command_lists_usable_routes_and_saves_the_default() {
     for model in ["claude-code/opus", "claude-code/haiku", "zai/glm-5.4"] {
         assert!(list.contains(model), "{list}");
     }
-    assert!(!list.contains("anthropic/claude-opus-5-5"), "{list}");
+    assert!(!list.contains("anthropic/claude-opus-5-6"), "{list}");
     let (ok, saved) = run(&["model", "zai/glm-5.4"]);
     assert!(
         ok && saved.contains("Default model: zai/glm-5.4"),

@@ -64,7 +64,8 @@ pub struct Agent {
     hook_turn: String,
     start_context: String,
     pending_results: Option<Message>,
-    // The project-notes block, read once so the prompt prefix stays cached.
+    // The project-notes block, read once per session so the prompt prefix stays
+    // cached, also when the session is resumed.
     notes: Option<String>,
 }
 
@@ -199,6 +200,7 @@ impl Agent {
         self.recorded_mode = accounting.freehand;
         self.context_history = accounting.context;
         self.frozen_system = accounting.system;
+        self.notes = accounting.notes;
         self.meter.turns = accounting.turns;
         self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
@@ -592,15 +594,20 @@ impl Agent {
             // The runtime prompt replaces the default base; SYSTEM.md still replaces
             // it and APPEND_SYSTEM.md parts still follow it.
             let notes_path = context::notes_path(&self.cwd).ok();
-            let notes = self
-                .notes
-                .get_or_insert_with(|| {
-                    notes_path
+            let notes = match &self.notes {
+                Some(notes) => notes.clone(),
+                None => {
+                    let notes = notes_path
                         .as_deref()
                         .map(context::notes_block)
-                        .unwrap_or_default()
-                })
-                .clone();
+                        .unwrap_or_default();
+                    if let Some(session) = &self.session {
+                        session.append_notes(&notes).map_err(storage_error)?;
+                    }
+                    self.notes = Some(notes.clone());
+                    notes
+                }
+            };
             let notes_path = notes_path.map_or("(unavailable: HOME is not set)".into(), |p| {
                 p.to_string_lossy().into_owned()
             });

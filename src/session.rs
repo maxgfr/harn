@@ -40,6 +40,10 @@ enum Entry {
     SystemPrompt {
         text: String,
     },
+    /// The project notes as they were when the session loaded them.
+    Notes {
+        text: String,
+    },
     Usage {
         turn: crate::pricing::TurnUsage,
     },
@@ -302,6 +306,7 @@ fn replay(entries: &[Entry], mut accounting: Option<&mut Accounting>) -> io::Res
             Entry::ClaudeSession { id } => claude = Some(id.clone()),
             Entry::ToolStarted { .. }
             | Entry::SystemPrompt { .. }
+            | Entry::Notes { .. }
             | Entry::Usage { .. }
             | Entry::Title { .. }
             | Entry::Mode { .. } => {}

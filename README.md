@@ -54,7 +54,7 @@ Run these commands in the directory you want harn to work on.
 **API key.** With `ANTHROPIC_API_KEY` set in your shell:
 
 ```sh
-harn -m anthropic/claude-sonnet-5-5 "Run the tests and explain any failures"
+harn -m anthropic/claude-sonnet-5-6 "Run the tests and explain any failures"
 ```
 
 **ChatGPT plan.** Sign in, list the models available to your account, then select one.
@@ -195,7 +195,7 @@ harn saves `<session-id>.context.json` beside the session transcript. Bash can e
 
 The meter is appended after each turn so ordinary turns share a cacheable prefix. It gives the context size and, when the window is known, its share of it, then tokens, cost and time. When you set `--max-cost` (or `max_cost_usd`) it adds the budget left, and with `--max-turns` the turns left, so the model can trim its context, delegate or wrap up before a limit stops it. harn still stops at the limit. Changing earlier messages can reduce subsequent input and also invalidate part of the provider's cache. Cost is an estimate when rates are available. ChatGPT plan costs show the API equivalent. Freehand compacts automatically only as a last resort, once, when the estimated next input exceeds a known window or the provider reports overflow.
 
-**Project notes.** The model keeps durable notes for each project, such as how to build and test, conventions and pitfalls, in `$HARN_HOME/notes/<project>.md`, where the project is the Git root or else the working directory. A freehand session loads them into its prompt once, capped at 8 KiB, so the prompt prefix stays cacheable. They live under harn's home, never in the repository, so a checkout cannot plant them, and `--sandbox` keeps that directory writable. `harn notes` prints them and `harn notes rm` deletes them.
+**Project notes.** The model keeps durable notes for each project, such as how to build and test, conventions and pitfalls, in `$HARN_HOME/notes/<project>.md`, where the project is the Git root or else the working directory. A freehand session loads them into its prompt once, capped at 8 KiB, and keeps that copy when you resume it, so the prompt prefix stays cacheable. New sessions read the latest notes. They live under harn's home, never in the repository, so a checkout cannot plant them, and `--sandbox` keeps that directory writable. `harn notes` prints them and `harn notes rm` deletes them.
 
 **Helpers.** Bash receives `$HARN`, the path of the running harn, with `HARN_MODEL`, `HARN_DEPTH`, `HARN_HOME` and the budget. For a self-contained subtask the model can run `"$HARN" -q --no-session "TASK"`: a helper with a fresh context and the same model, whose stdout is the answer. Several can run in the background. Each helper inherits `--max-cost` and adds its cost to the parent's session cost, budget included. A helper that cannot price its work makes that session cost unknown. A helper may start helpers of its own; past that depth harn refuses to start. The shell filters API-key variables, so helpers authenticate with keys saved by `harn key set`, a ChatGPT sign-in or the Claude CLI.
 
@@ -329,7 +329,7 @@ harn discovers regular UTF-8 Markdown files in user and trusted project command 
 | `lmstudio` | None | Local Chat Completions, port 1234. |
 | Custom | Optional API key environment variable or saved key | Any configured compatible endpoint. |
 
-Select a model with `-m provider/model`. Override the built-in default (`anthropic/claude-sonnet-5-5`) with `HARN_MODEL` or a config default. The command line wins over both.
+Select a model with `-m provider/model`. Override the built-in default (`anthropic/claude-sonnet-5-6`) with `HARN_MODEL` or a config default. The command line wins over both.
 
 Instead of exporting a variable, save a key once. `harn key set zai` reads it from a hidden prompt, or from stdin when piped, so it never appears on a command line. Keys live in `$HARN_HOME/keys.json` with mode 0600, and the environment variable wins when both are set. `harn key list` shows where each key comes from without printing it, and `harn key rm zai` removes it. A custom provider can use a saved key under its own name. Third-party Anthropic-compatible endpoints also receive the key as a bearer token.
 
@@ -344,9 +344,9 @@ Example model selections:
 ```sh
 harn -m chatgpt/gpt-6.2-sol --reasoning high
 harn -m openai/gpt-6.2-sol
-harn -m anthropic/claude-sonnet-5-5
-harn -m anthropic/claude-opus-5-5
-harn -m openrouter/anthropic/claude-sonnet-5.5
+harn -m anthropic/claude-sonnet-5-6
+harn -m anthropic/claude-opus-5-6
+harn -m openrouter/anthropic/claude-sonnet-5.6
 harn -m claude-code/sonnet
 harn -m zai/glm-5.3
 harn -m deepseek/deepseek-chat
@@ -356,7 +356,7 @@ harn -m ollama/qwen3
 Use `--reasoning <none|minimal|low|medium|high|xhigh|max>` to set reasoning effort.
 The command line wins over `HARN_REASONING`, which wins over the config key `"reasoning"`. If unset, the provider chooses the effort level. In the REPL, use `/reasoning high` (or any other supported level) to change the setting for subsequent turns, including after model switches or `/new`.
 
-Responses requests send effort and an automatic summary preference. Chat Completions sends `reasoning_effort`, and OpenRouter sends a `reasoning` object. On supported Claude 4.6 and later models, harn requests adaptive, summarized thinking and maps `minimal` to `low`. With `none`, Sonnet 5.5 uses between-tools thinking. Opus 5.5, Fable 5 and Mythos always think and use low effort with `none`. Mythos also supports adaptive thinking. On supported older models, a manual thinking budget starts at 1,024 and stays below the output limit. The `claude-code` route passes the level to the CLI as `--effort`, with `none` and `minimal` as `low`.
+Responses requests send effort and an automatic summary preference. Chat Completions sends `reasoning_effort`, and OpenRouter sends a `reasoning` object. On supported Claude 4.6 and later models, harn requests adaptive, summarized thinking and maps `minimal` to `low`. With `none`, Sonnet 5.5 uses between-tools thinking. Opus and Sonnet 5.6, Opus 5.5, Fable 5 and Mythos always think and use low effort with `none`. Newer models tie their thinking to the exact conversation before it: after an edited context or a mode change, harn asks the Anthropic API to leave out the thinking that no longer matches. On supported older models, a manual thinking budget starts at 1,024 and stays below the output limit. The `claude-code` route passes the level to the CLI as `--effort`, with `none` and `minimal` as `low`.
 
 Use `--max-tokens N` to override the positive integer `max_tokens` in config. Adaptive Claude models default to 64,000. Supported Claude 4 and 3.7 models and modern OpenAI models default to 32,000. Older OpenAI models use smaller limits, and unknown Chat Completions endpoints default to 8,192. The ChatGPT plan route leaves the output limit to the server.
 
@@ -410,7 +410,7 @@ harn config set mode tools
 harn config set display verbose
 ```
 
-Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-5` when it has an Anthropic key. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then an OpenAI key, an OpenRouter key, a Claude CLI on `PATH`, then a key for one of the built-in Anthropic-compatible providers. An environment variable and a key saved with `harn key set` count the same. `harn doctor` shows the result.
+Without `default_model` or `HARN_MODEL`, harn uses `anthropic/claude-sonnet-5-6` when it has an Anthropic key. Otherwise it picks the first route that works on this machine: a ChatGPT sign-in, then an OpenAI key, an OpenRouter key, a Claude CLI on `PATH`, then a key for one of the built-in Anthropic-compatible providers. An environment variable and a key saved with `harn key set` count the same. `harn doctor` shows the result.
 
 ```json
 {
@@ -586,7 +586,7 @@ harn fetches keyless pricing from models.dev with OpenRouter as fallback. It app
 {
   "pricing": {
     "models": {
-      "anthropic/claude-sonnet-5-5": {
+      "anthropic/claude-sonnet-5-6": {
         "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5
       }
     }
@@ -666,7 +666,7 @@ use harn::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = "anthropic/claude-sonnet-5-5".parse()?;
+    let model = "anthropic/claude-sonnet-5-6".parse()?;
     let provider = from_model_ref(&model, &Config::load()?)?;
     let mut agent = Agent::new(provider, model, default_tools(), std::env::current_dir()?);
     agent.prompt("Explain this project", &mut |event| {

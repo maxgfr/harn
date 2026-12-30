@@ -88,9 +88,9 @@ Examples:
   harn -c
   harn -m chatgpt/gpt-6.2-sol --reasoning high 'Explain this project'
   harn -m openai/gpt-6.2-sol 'Explain this project'
-  harn -m anthropic/claude-sonnet-5-5 'Explain this project'
-  harn -m anthropic/claude-opus-5-5 'Explain this project'
-  harn -m openrouter/anthropic/claude-sonnet-5.5 'Explain this project'
+  harn -m anthropic/claude-sonnet-5-6 'Explain this project'
+  harn -m anthropic/claude-opus-5-6 'Explain this project'
+  harn -m openrouter/anthropic/claude-sonnet-5.6 'Explain this project'
   harn -m claude-code/sonnet 'Explain this project'
   harn -m ollama/qwen3 'Explain this project'
   cat task.txt | harn --json
