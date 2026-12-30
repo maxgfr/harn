@@ -27,7 +27,6 @@ use harn::{
 };
 use std::{
     io::{self, IsTerminal, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     process::ExitCode,
     sync::{
@@ -334,6 +333,7 @@ impl App {
                 agent.tool_ctx.sandbox = self.sandbox.policy(&agent.tool_ctx, self.network)?;
             }
             agent.meter.max_cost_usd = self.opts.max_cost.or(self.config.max_cost_usd);
+            agent.meter.report_file = std::env::var_os("HARN_COST_FILE").map(Into::into);
             agent.steer = self.steer.clone();
             if matches!(agent.backend, Backend::Native(_)) {
                 self.helper_env(&mut agent);
@@ -431,7 +431,10 @@ impl App {
         let mut env = vec![("HARN_DEPTH".to_string(), (self.depth + 1).to_string())];
         // The first helper to finish creates the spool directory.
         let spool = &agent.tool_ctx.spool_dir;
-        let room = self.depth < MAX_DEPTH && spool.is_absolute();
+        // The sandbox of the shell keeps a helper from harn's home, and maybe from
+        // the network. It could not start there.
+        let room =
+            self.depth < MAX_DEPTH && spool.is_absolute() && agent.tool_ctx.sandbox.is_none();
         if let (true, Ok(exe)) = (room, std::env::current_exe()) {
             let file = spool.join("helpers.cost");
             env.push(("HARN".into(), exe.to_string_lossy().into_owned()));
@@ -563,7 +566,7 @@ impl App {
             eprintln!("harn: turn cancelled");
         }
         agent.meter.prices.poll(false);
-        agent.meter.collect_helpers();
+        let _ = agent.collect_helpers();
         let undo = before.and_then(|before| {
             let home = harn::config::harn_home().ok();
             undo::finish(before, home.as_deref())
@@ -978,29 +981,8 @@ pub fn run() -> Result<ExitCode> {
             &mut hook_status,
         );
         // A helper reports its cost, its own helpers' included, to its parent.
-        if let Some(path) = std::env::var_os("HARN_COST_FILE") {
-            agent.meter.collect_helpers();
-            let cost = agent.meter.session_cost();
-            if cost != Some(0.0) {
-                let cost = cost.map_or(harn::agent::UNKNOWN_COST.into(), |n| n.to_string());
-                use std::io::Write as _;
-                let path = std::path::PathBuf::from(path);
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(dir);
-                }
-                let file = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .open(path);
-                if let Ok(mut file) = file {
-                    let _ = writeln!(file, "{cost}");
-                }
-            }
-        }
+        agent.collect_helpers()?;
+        agent.meter.report(true);
     }
     Ok(code)
 }

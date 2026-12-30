@@ -200,16 +200,17 @@ fn string(v: &Value) -> String {
     v.as_str().unwrap_or("").to_owned()
 }
 
-fn update_usage(usage: &mut Usage, value: &Value) {
-    for (target, name) in [
-        (&mut usage.input, "input_tokens"),
-        (&mut usage.output, "output_tokens"),
-        (&mut usage.cache_read, "cache_read_input_tokens"),
-        (&mut usage.cache_write, "cache_creation_input_tokens"),
-    ] {
-        if let Some(n) = value[name].as_u64() {
-            *target = n;
-        }
+/// Usage stays unknown, not zero, with a server that never reports it.
+fn update_usage(usage: &mut Option<Usage>, value: &Value) {
+    let field = |name| value[name].as_u64();
+    let update = |target: &mut u64, n: Option<u64>| *target = n.unwrap_or(*target);
+    let (input, output) = (field("input_tokens"), field("output_tokens"));
+    if input.is_some() || output.is_some() {
+        let usage = usage.get_or_insert_default();
+        update(&mut usage.input, input);
+        update(&mut usage.output, output);
+        update(&mut usage.cache_read, field("cache_read_input_tokens"));
+        update(&mut usage.cache_write, field("cache_creation_input_tokens"));
     }
 }
 
@@ -276,7 +277,7 @@ impl Provider for Anthropic {
                 ..Default::default()
             });
             let mut blocks = BTreeMap::<u64, Pending>::new();
-            let mut usage = Usage::default();
+            let mut usage = None;
             let mut completed = false;
             while let Some(frame) = sse.next_frame(cancel).map_err(ProviderError::io)? {
                 if frame.data == "[DONE]" {
@@ -386,12 +387,14 @@ impl Provider for Anthropic {
                                             .as_str()
                                             .map(|s| format!(": {s}"))
                                             .unwrap_or_default()
-                                    )));
+                                    ))
+                                    .with_usage(usage));
                                 }
                                 reason => {
                                     return Err(ProviderError::new(format!(
                                         "Anthropic stopped: {reason}"
-                                    )));
+                                    ))
+                                    .with_usage(usage));
                                 }
                             });
                     }
@@ -407,6 +410,9 @@ impl Provider for Anthropic {
                 return Err(ProviderError::io(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
                 )));
+            }
+            if completed {
+                sse.finish();
             }
             message.content = blocks
                 .into_values()
@@ -433,7 +439,7 @@ impl Provider for Anthropic {
                     p.block
                 })
                 .collect();
-            message.usage = Some(usage);
+            message.usage = usage;
             if message.stop_reason.is_none() && !cancel.load(Ordering::Relaxed) {
                 return Err(ProviderError::new("missing Anthropic stop reason"));
             }

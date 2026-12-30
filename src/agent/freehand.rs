@@ -305,12 +305,12 @@ fn drop_stale_arguments(messages: &mut [Message]) {
     }
 }
 
-fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
+pub(super) fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
     serde_json::to_vec(value).unwrap().len().div_ceil(4) as u64
 }
 
 /// Serialized size of the history, counting each image as a fixed token cost.
-fn history_tokens(messages: &[Message]) -> u64 {
+pub(super) fn history_tokens(messages: &[Message]) -> u64 {
     let mut images = 0;
     let mut bytes = 0;
     for block in messages.iter().flat_map(|m| &m.content) {

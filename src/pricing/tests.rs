@@ -70,3 +70,18 @@ fn catalog_precedence_units_aliases_and_context_boundaries() {
     long.long_write = true;
     assert!((prices.estimate(&long).unwrap().0 - 0.001242).abs() < 1e-12);
 }
+
+#[test]
+fn presets_find_their_catalog_and_the_window_is_the_input_limit() {
+    let mut prices = Prices::default();
+    let model = json!({"cost":{"input":1,"output":1},"limit":{"context":400000,"input":272000}});
+    catalog::models_dev(
+        &json!({"moonshotai":{"models":{"m":model}},"alibaba":{"models":{"m":model}},"zai":{"models":{"m":{"cost":{"input":1,"output":1},"limit":{"context":200000}}}}}),
+        &mut prices.catalog.models,
+        "models.dev",
+    );
+    for (name, window) in [("kimi/m", 272000), ("qwen/m", 272000), ("zai/m", 200000)] {
+        assert!(prices.estimate(&turn(name, 100)).is_some(), "{name}");
+        assert_eq!(prices.window(&name.parse().unwrap()), Some(window));
+    }
+}

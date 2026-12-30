@@ -243,6 +243,19 @@ fn apply_plan_error(error: &mut ProviderError, value: &Value) {
     error.no_retry = true;
 }
 
+fn usage(u: &Value) -> Option<Usage> {
+    let details = &u["input_tokens_details"];
+    let cache = details["cached_tokens"].as_u64().unwrap_or(0);
+    let write = details["cache_write_tokens"].as_u64().unwrap_or(0);
+    let input = u["input_tokens"].as_u64().unwrap_or(0);
+    u.is_object().then(|| Usage {
+        input: input.saturating_sub(cache).saturating_sub(write),
+        output: u["output_tokens"].as_u64().unwrap_or(0),
+        cache_read: cache,
+        cache_write: write,
+    })
+}
+
 #[derive(Default)]
 struct Item {
     text: String,
@@ -427,25 +440,7 @@ impl Provider for OpenAiResponses {
                         {
                             return Err(ProviderError::new("incomplete Responses tool call"));
                         }
-                        let u = &response["usage"];
-                        if u.is_object() {
-                            let cache = u["input_tokens_details"]["cached_tokens"]
-                                .as_u64()
-                                .unwrap_or(0);
-                            let write = u["input_tokens_details"]["cache_write_tokens"]
-                                .as_u64()
-                                .unwrap_or(0);
-                            message.usage = Some(Usage {
-                                input: u["input_tokens"]
-                                    .as_u64()
-                                    .unwrap_or(0)
-                                    .saturating_sub(cache)
-                                    .saturating_sub(write),
-                                output: u["output_tokens"].as_u64().unwrap_or(0),
-                                cache_read: cache,
-                                cache_write: write,
-                            });
-                        }
+                        message.usage = usage(&response["usage"]);
                         message.stop_reason = Some(if kind == "response.incomplete" {
                             match response["incomplete_details"]["reason"].as_str() {
                                 Some("max_output_tokens") => StopReason::Length,
@@ -453,7 +448,8 @@ impl Provider for OpenAiResponses {
                                     return Err(ProviderError::new(format!(
                                         "Responses incomplete: {}",
                                         other.unwrap_or("unspecified reason")
-                                    )));
+                                    ))
+                                    .with_usage(message.usage));
                                 }
                             }
                         } else if items.values().any(|i| !i.id.is_empty()) {
@@ -475,7 +471,7 @@ impl Provider for OpenAiResponses {
                         if self.plan() {
                             apply_plan_error(&mut error, err);
                         }
-                        return Err(error);
+                        return Err(error.with_usage(usage(&v["response"]["usage"])));
                     }
                     _ => {}
                 }
@@ -484,6 +480,9 @@ impl Provider for OpenAiResponses {
                 return Err(ProviderError::io(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
                 )));
+            }
+            if message.stop_reason.is_some() {
+                sse.finish();
             }
             let mut replay = Replay {
                 api: "openai-responses".into(),

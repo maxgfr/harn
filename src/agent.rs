@@ -109,7 +109,7 @@ fn stream_with_retry(
         if let Err(e) = &result {
             retry = Some(match e.io_kind {
                 Some(kind) => format!("[harn] retrying ({kind})…"),
-                None => "[harn] retrying…".into(),
+                None => format!("[harn] retrying ({e})…"),
             });
         }
         result
@@ -202,6 +202,7 @@ impl Agent {
         self.frozen_system = accounting.system;
         self.freehand_prompt = accounting.freehand_prompt;
         self.meter.turns = accounting.turns;
+        (self.meter.helpers_usd, self.meter.helpers_unknown) = accounting.helpers;
         self.meter.prompt_start = self.meter.turns.len();
         self.meter.claude_total = if self.model == model {
             accounting.claude_total
@@ -561,6 +562,14 @@ impl Agent {
         if native_filter {
             self.messages = std::mem::take(&mut req.messages);
         }
+        if let Err(e) = &result
+            && let Some(usage) = e.usage.as_deref()
+        {
+            // The answer is refused, its cost is not.
+            let mut refused = Message::assistant(&self.model);
+            refused.usage = Some(*usage);
+            self.record_summary_usage(&refused, None)?;
+        }
         result
     }
 
@@ -650,7 +659,7 @@ impl Agent {
                 return Ok(());
             }
             // Helpers of the last commands may have used up the budget.
-            self.meter.check()?;
+            self.check_budget()?;
             self.hooks
                 .check_trust()
                 .map_err(|e| ProviderError::new(e.to_string()))?;
@@ -660,7 +669,12 @@ impl Agent {
                 cumulative += summary.usage.unwrap_or_default();
             }
             let assistant = match result {
-                Ok(m) => m,
+                Ok(mut m) => {
+                    if m.stop_reason == Some(StopReason::Aborted) && m.usage.is_none() {
+                        m.usage = Some(self.interrupted_usage(&req, &m));
+                    }
+                    m
+                }
                 Err(_) if self.cancel.load(Ordering::Relaxed) => return Ok(()),
                 Err(e) => {
                     on(AgentEvent::Error(e.to_string()));
@@ -796,6 +810,7 @@ impl Agent {
                 return Ok(());
             }
             continuations = 0;
+            self.share_budget();
             if self.ask_all
                 || !self.hooks.rules.is_empty()
                 || self.hooks.has(HookEvent::PreToolUse)

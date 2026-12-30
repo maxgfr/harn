@@ -20,6 +20,16 @@ pub(crate) struct Accounting {
     pub freehand_prompt: Option<(String, PathBuf)>,
     pub claude_total: f64,
     pub freehand: Option<bool>,
+    /// What helper runs cost, and whether one could not tell.
+    pub helpers: (f64, bool),
+    helper_turns: Vec<TurnUsage>,
+}
+
+/// Stands for helper runs in usage records: `harn usage` lists them by it.
+const HELPER: (&str, &str) = ("harn", "helper");
+
+fn is_helper(model: &ModelRef) -> bool {
+    (model.provider.as_str(), model.model.as_str()) == HELPER
 }
 
 impl Accounting {
@@ -45,6 +55,13 @@ impl Accounting {
             }
             Entry::Mode { mode } => self.freehand = Some(mode == "freehand"),
             Entry::ContextEdit(_) if self.freehand.is_none() => self.freehand = Some(true),
+            Entry::Usage { turn } if is_helper(&turn.model) => {
+                match turn.reported_usd {
+                    Some(usd) => self.helpers.0 += usd,
+                    None => self.helpers.1 = true,
+                }
+                self.helper_turns.push(turn.clone());
+            }
             Entry::Usage { turn } => self.turns.push(turn.clone()),
             Entry::Compaction { .. } | Entry::ClaudeSession { .. } | Entry::ModelChange { .. } => {
                 self.claude_total = 0.0
@@ -73,6 +90,7 @@ impl Session {
                 model = next.parse().map_err(io::Error::other)?;
             }
         }
+        state.turns.append(&mut state.helper_turns);
         Ok(state.turns)
     }
 
@@ -84,6 +102,19 @@ impl Session {
         self.append(Entry::FreehandPrompt {
             text: text.into(),
             context: context.into(),
+        })
+    }
+
+    pub(crate) fn append_helper(&self, reported_usd: Option<f64>) -> io::Result<()> {
+        self.append_usage(TurnUsage {
+            model: ModelRef {
+                provider: HELPER.0.into(),
+                model: HELPER.1.into(),
+            },
+            usage: None,
+            timestamp: timestamp(SystemTime::now()),
+            long_write: false,
+            reported_usd,
         })
     }
 

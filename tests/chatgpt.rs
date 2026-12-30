@@ -189,6 +189,25 @@ fn refresh_rotation_models_and_terminal_error() {
 }
 
 #[test]
+fn a_failed_early_refresh_keeps_the_valid_token() {
+    let dir = tempfile::tempdir().unwrap();
+    account(&dir, false);
+    let mut data = auth_file(&dir);
+    let soon = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 120;
+    data["chatgpt"]["accounts"][0]["access_token"] = json!("still-valid");
+    data["chatgpt"]["accounts"][0]["expires_at"] = json!(soon);
+    fs::write(dir.path().join("auth.json"), data.to_string()).unwrap();
+    let (base, handle) = server(vec![
+        (503, "{}".into()),
+        (200, json!({"models":[]}).to_string()),
+    ]);
+    let out = run(&dir, &base, &["models", "chatgpt"]);
+    assert!(out.status.success(), "{out:?}");
+    let headers = handle.join().unwrap()[1].headers.to_lowercase();
+    assert!(headers.contains("authorization: bearer still-valid"));
+}
+
+#[test]
 fn unreachable_signing_keys_keep_the_rotated_refresh_token() {
     let dir = tempfile::tempdir().unwrap();
     account(&dir, false);

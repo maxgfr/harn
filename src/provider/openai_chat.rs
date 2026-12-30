@@ -340,6 +340,9 @@ impl Provider for OpenAiChat {
                     std::io::ErrorKind::UnexpectedEof,
                 )));
             }
+            if completed {
+                sse.finish();
+            }
             if !thinking.is_empty() || !details.is_empty() {
                 message.content.push(Block::Thinking {
                     text: thinking,

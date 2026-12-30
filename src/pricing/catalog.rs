@@ -64,7 +64,12 @@ pub(super) fn models_dev(data: &Value, models: &mut BTreeMap<String, Price>, sou
                 format!("{provider}/{id}"),
                 Price {
                     rates: base,
-                    window: model["limit"]["context"].as_u64(),
+                    // The input limit is lower when the context includes the output.
+                    window: ["input", "context"]
+                        .iter()
+                        .filter_map(|name| model["limit"][name].as_u64())
+                        .filter(|n| *n > 0)
+                        .min(),
                     tiers,
                     source: source.into(),
                 },

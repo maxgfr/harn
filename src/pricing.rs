@@ -209,11 +209,14 @@ impl Prices {
     }
 
     fn price(&self, model: &ModelRef) -> Option<&Price> {
-        let id = if model.provider == "chatgpt" {
-            format!("openai/{}", model.model)
-        } else {
-            model.to_string()
+        // The catalogs know these providers under another name.
+        let provider = match model.provider.as_str() {
+            "chatgpt" => "openai",
+            "kimi" => "moonshotai",
+            "qwen" => "alibaba",
+            name => name,
         };
+        let id = format!("{provider}/{}", model.model);
         self.catalog
             .models
             .get(&id)
@@ -226,7 +229,7 @@ impl Prices {
 
     pub fn estimate(&self, turn: &TurnUsage) -> Option<(f64, &str)> {
         let model = &turn.model;
-        if model.provider == "claude-code" {
+        if turn.reported_usd.is_some() || model.provider == "claude-code" {
             return turn.reported_usd.map(|n| (n, "reported"));
         }
         if let Some(rate) = self.override_rates(model) {

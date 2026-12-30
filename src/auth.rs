@@ -400,6 +400,15 @@ impl ChatGptSession {
                     self.store.save(&data)?;
                     return Err(need_login());
                 }
+                // The token is renewed five minutes early. Until it really
+                // expires, a failed renewal is no reason to stop.
+                Err(_)
+                    if !account.access_token.is_empty()
+                        && account.expires_at > now().saturating_add(30)
+                        && rejected != Some(account.access_token.as_str()) =>
+                {
+                    return Ok(account.access_token.clone());
+                }
                 Err(e) => return Err(e.into_provider("ChatGPT refresh failed")),
             }
             let result = account.check_plan().map(|()| account.access_token.clone());
