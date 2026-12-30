@@ -1,3 +1,20 @@
+# [2.7.0](https://github.com/maxgfr/harn/compare/v2.6.1...v2.7.0) (2026-12-30)
+
+
+### Bug Fixes
+
+* **claude-code:** account for failed, cancelled and unfinished turns ([c79af2f](https://github.com/maxgfr/harn/commit/c79af2fa761f5cff6252e5a6e282973d9da3805e))
+* **cli:** cancel and steer every turn, and show what is typed ([1ebf766](https://github.com/maxgfr/harn/commit/1ebf76641adb5c364589796f2eb1768cd00d5a9c))
+* **freehand:** keep the whole prompt of a session when it is resumed ([767bcde](https://github.com/maxgfr/harn/commit/767bcded7f9e21bf1b87c91446b71aa4ef93b8d7))
+* keep the request when context is compacted, and never wait on an idle stdin ([8d11bf7](https://github.com/maxgfr/harn/commit/8d11bf728512456c6bcb587260182cb375bae7e0))
+* reuse connections, survive network drops and count every cost ([5269b1e](https://github.com/maxgfr/harn/commit/5269b1e614a9f9b475dc89274d9dc6e606729ac4))
+
+
+### Features
+
+* **anthropic:** support Claude 5.6 and keep thinking valid after edits ([ffe5f71](https://github.com/maxgfr/harn/commit/ffe5f71a65e63fc2b43b68f25c1bd2807ab175b5))
+* **claude-code:** pass effort and budget, wait for background work ([5c029db](https://github.com/maxgfr/harn/commit/5c029db0c37745ae822cbbb371b699e7786e7423))
+
 ## [2.6.1](https://github.com/maxgfr/harn/compare/v2.6.0...v2.6.1) (2026-12-24)
 
 
