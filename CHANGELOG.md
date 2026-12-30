@@ -1,3 +1,16 @@
+## [2.7.1](https://github.com/maxgfr/harn/compare/v2.7.0...v2.7.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* leave no process behind, count every cost and keep the request ([9c37af0](https://github.com/maxgfr/harn/commit/9c37af0452f33accd088938307e22c528e91ff11))
+* **provider:** keep and count an answer that is cancelled or cut off ([8a2f8fb](https://github.com/maxgfr/harn/commit/8a2f8fb74cd7da5b3169b15c6ff47ef80b6b0450))
+
+
+### Performance Improvements
+
+* **edit:** compare lines instead of mapping every character ([0829f88](https://github.com/maxgfr/harn/commit/0829f887d9898d53a3fe9d9605f32b2abf9ea616))
+
 # [2.7.0](https://github.com/maxgfr/harn/compare/v2.6.1...v2.7.0) (2026-12-30)
 
 
