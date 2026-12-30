@@ -92,14 +92,23 @@ impl Agent {
             Backend::ClaudeCode(backend) => {
                 backend.effort = self.reasoning.clone();
                 backend.budget_usd = budget;
-                let turn = backend.summarize(
+                let result = backend.summarize(
                     &self.model,
                     &self.cwd,
                     &text(&history),
                     &self.cancel,
                     &mut status_only,
-                )?;
-                (turn.message, turn.cost)
+                );
+                match (result, backend.failed.take()) {
+                    (Ok(turn), _) => (turn.message, turn.cost),
+                    (Err(e), failed) => {
+                        // A failed summary was paid for too.
+                        if let Some(turn) = failed {
+                            self.record_summary_usage(&turn.message, turn.cost)?;
+                        }
+                        return Err(e);
+                    }
+                }
             }
         };
         self.record_summary_usage(&message, reported)?;

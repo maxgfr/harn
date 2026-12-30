@@ -515,7 +515,12 @@ impl Agent {
                 if previous != backend.session_id {
                     self.meter.claude_total = 0.0;
                 }
-                self.save_assistant(turn.message, turn.cost)?;
+                // A cancelled prompt reports no total. The next one includes its cost.
+                let cancelled = turn.message.stop_reason == Some(StopReason::Aborted);
+                let cost = turn
+                    .cost
+                    .or_else(|| cancelled.then_some(self.meter.claude_total));
+                self.save_assistant(turn.message, cost)?;
                 let input = usage.total_input();
                 let status = format!(
                     "turn 1 · top-level in {} (cache {}) · out {}",
@@ -523,12 +528,12 @@ impl Agent {
                     compact(usage.cache_read),
                     compact(usage.output)
                 );
-                self.end_turn(1, usage, None, status, on)?;
+                let metered = self.end_turn(1, usage, None, status, on);
                 if let Some(e) = failure {
                     on(AgentEvent::Error(e.to_string()));
                     return Err(e);
                 }
-                return Ok(());
+                return metered;
             }
         };
         let result = self.native_turns(on);

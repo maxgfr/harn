@@ -67,7 +67,7 @@ impl ClaudeCode {
     }
 
     pub fn summarize(
-        &self,
+        &mut self,
         model: &ModelRef,
         cwd: &Path,
         text: &str,
@@ -85,7 +85,9 @@ impl ClaudeCode {
         .with_bin(self.bin.clone());
         backend.effort = self.effort.clone();
         backend.budget_usd = self.budget_usd;
-        backend.prompt(model, cwd, text, cancel, on)
+        let result = backend.prompt(model, cwd, text, cancel, on);
+        self.failed = backend.failed;
+        result
     }
 
     pub fn prompt(
@@ -202,6 +204,10 @@ impl ClaudeCode {
             Ok(_) => None,
         };
         let mut message = Message::assistant(model);
+        // Shown, but cut off before the CLI repeated it as a message.
+        if !state.live_text.is_empty() {
+            state.text = state.live_text;
+        }
         state.answers.push(state.text);
         state.answers.retain(|text| !text.is_empty());
         if !state.answers.is_empty() {
@@ -217,12 +223,15 @@ impl ClaudeCode {
             StopReason::Stop
         });
         if let Some(e) = failure {
-            self.failed = state.cost.filter(|n| *n > 0.0).map(|cost| {
-                Box::new(Turn {
-                    message,
-                    cost: Some(cost),
-                })
-            });
+            if !message.content.is_empty() {
+                on(AgentEvent::Provider(Event::Done(message.clone())));
+            }
+            // A prompt refused before it ran, such as without a login, used nothing.
+            let used = |cost| cost > 0.0 || message.usage.is_some_and(|u| u.output > 0);
+            if state.cost.is_some_and(used) {
+                let cost = state.cost;
+                self.failed = Some(Box::new(Turn { message, cost }));
+            }
             return Err(e);
         }
         on(AgentEvent::Provider(Event::Done(message.clone())));
@@ -269,6 +278,10 @@ impl Stream {
 
     fn event(&mut self, v: &Value, on: &mut dyn FnMut(AgentEvent)) -> Result<(), ProviderError> {
         let parent = v["parent_tool_use_id"].as_str().unwrap_or("");
+        if parent.is_empty() && matches!(v["type"].as_str(), Some("stream_event" | "assistant")) {
+            // Another turn began. It needs a result of its own.
+            self.completed = false;
+        }
         match v["type"].as_str() {
             Some("stream_event") => {
                 let e = &v["event"];
@@ -375,7 +388,7 @@ impl Stream {
                     self.text = std::mem::take(&mut self.live_text);
                 }
                 self.live_text.clear();
-                self.separate = !self.text.is_empty();
+                self.separate |= !self.text.is_empty();
                 self.answers.push(std::mem::take(&mut self.text));
                 self.completed = true;
             }

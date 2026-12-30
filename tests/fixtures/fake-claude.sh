@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 printf '%s\n' "$@" > args.txt
+cat args.txt >> all-args.txt
 cat > prompt.txt
 if [ "${ANTHROPIC_API_KEY+x}" = x ]; then
   printf 'present' > api-key-state.txt
@@ -13,6 +14,9 @@ if [ "$(cat prompt.txt)" = cancel ]; then
   exit 0
 fi
 case "$(cat prompt.txt)" in
+  *"Focus: fail"*)
+    printf '%s\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"errors":["Reached maximum budget"],"session_id":"summary-session","total_cost_usd":0.02,"usage":{"input_tokens":10,"output_tokens":2}}'
+    exit 1 ;;
   retained-pipes)
     (sleep 8; touch survived) &
     printf '%s\n' '{"type":"result","subtype":"success","result":"finished"}'
@@ -28,6 +32,23 @@ case "$(cat prompt.txt)" in
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Finished."}]}}'
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture-session","result":"Finished.","total_cost_usd":0.015,"usage":{"input_tokens":5,"output_tokens":1}}'
     exit 0 ;;
+  background-lost)
+    # The second turn ends without a result.
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Started."}]}}'
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture-session","result":"Started.","total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":2}}'
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture-session","result":"","total_cost_usd":0.01,"usage":{}}'
+    printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
+    printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Finish"}}}'
+    exit 0 ;;
+  closed-output)
+    printf '%s\n' '{"type":"result","subtype":"success","result":"finished"}'
+    exec >&-
+    sleep 30 ;;
+  slow-text)
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture-session"}'
+    printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
+    printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
+    sleep 30 ;;
   long-run)
     # 40 MiB over the run, in tool results of 4 MiB.
     head -c 4000000 /dev/zero | tr '\0' 'x' > big.txt

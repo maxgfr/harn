@@ -367,8 +367,10 @@ fn cli_reasoning_becomes_the_effort_level_of_each_turn() {
             .count(),
         1
     );
-    let args = fs::read_to_string(dir.path().join("args.txt")).unwrap();
-    assert!(args.contains("--effort\nlow\n"), "{args}");
+    let args = fs::read_to_string(dir.path().join("all-args.txt")).unwrap();
+    let levels: Vec<_> = args.split("--effort\n").skip(1).collect();
+    assert_eq!(levels.len(), 2, "{args}");
+    assert!(levels[0].starts_with("high\n") && levels[1].starts_with("low\n"));
 }
 
 #[test]
@@ -422,11 +424,90 @@ fn effort_and_the_budget_left_reach_the_cli() {
 fn a_failed_prompt_still_counts_what_it_cost() {
     let dir = tempfile::tempdir().unwrap();
     let mut agent = agent(&dir);
-    let error = agent.prompt("budget", &mut |_| {}).unwrap_err();
+    agent.meter.max_cost_usd = Some(0.025);
+    let mut done = String::new();
+    let error = agent
+        .prompt("budget", &mut |event| {
+            if let AgentEvent::Provider(Event::Done(message)) = event {
+                done = format!("{:?}", message.content);
+            }
+        })
+        .unwrap_err();
+    // The reason of the CLI, not the limit harn reached because of it.
     assert!(error.to_string().contains("maximum budget"));
+    assert!(done.contains("Half done."), "{done}");
+    let args = fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.contains("--max-budget-usd\n0.025\n"), "{args}");
     assert!((agent.meter.session_cost().unwrap() - 0.03).abs() < 1e-9);
     let text = "Half done.".into();
     assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    fs::remove_file(dir.path().join("args.txt")).unwrap();
+    let error = agent.prompt("more", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("--max-cost"), "{error}");
+    assert!(!dir.path().join("args.txt").exists());
+}
+
+#[test]
+fn a_failed_summary_still_counts_what_it_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.prompt("first", &mut |_| {}).unwrap();
+    let before = agent.messages.clone();
+    let error = agent.compact("fail", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("maximum budget"), "{error}");
+    assert_eq!(agent.messages, before);
+    assert!((agent.meter.session_cost().unwrap() - 0.0323).abs() < 1e-9);
+}
+
+#[test]
+fn a_turn_after_the_first_answer_needs_its_own_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let mut shown = String::new();
+    let error = agent
+        .prompt("background-lost", &mut |event| {
+            if let AgentEvent::Provider(Event::TextDelta(text)) = event {
+                shown.push_str(&text);
+            }
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("without a successful result"));
+    // The empty answer in between does not glue the texts together.
+    assert_eq!(shown, "Started.\n\nFinish");
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text: shown }]);
+}
+
+#[test]
+fn a_process_that_closed_its_output_is_not_awaited() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    let start = std::time::Instant::now();
+    let error = agent.prompt("closed-output", &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("did not finish promptly"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn a_cancelled_prompt_keeps_its_text_and_the_known_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent(&dir);
+    agent.meter.max_cost_usd = Some(1.0);
+    let cancel = agent.cancel.clone();
+    agent
+        .prompt("slow-text", &mut |event| {
+            if matches!(event, AgentEvent::Provider(Event::TextDelta(_))) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+    let text = "Partial".into();
+    assert_eq!(agent.messages[1].content, vec![Block::Text { text }]);
+    agent
+        .cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // A limit used to end the session here, with an unknown cost.
+    agent.prompt("next", &mut |_| {}).unwrap();
+    assert!((agent.meter.session_cost().unwrap() - 0.0123).abs() < 1e-9);
 }
 
 #[test]

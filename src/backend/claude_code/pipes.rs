@@ -118,6 +118,10 @@ pub(super) fn run(
                 }
             }
         }
+        // Nothing more can come once the output is closed, even from a live process.
+        if read == Some(0) {
+            exit.get_or_insert_with(Instant::now);
+        }
         if exited {
             if !progress {
                 if !line.is_empty() {
