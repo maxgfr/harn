@@ -222,17 +222,22 @@ impl Agent {
                 .estimate
                 .filter(|(i, _)| *i <= self.messages.len())
                 .unwrap_or((0, prefix));
-            base.saturating_add(history_tokens(&self.messages[start..])) > w
+            base.saturating_add(history_tokens(&self.messages[start..], &self.model)) > w
         });
         let mut compacted = false;
         loop {
             if overflow {
                 let images = unseen_images(&self.messages);
+                let request = self.current_request();
                 self.compact_inner("Retain the task and progress.", true, on)?;
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(ProviderError::new("cancelled"));
                 }
-                let text = "[harn] compacted context at the model window limit".into();
+                let mut text = COMPACTED.to_string();
+                if let Some(request) = request {
+                    text.push_str(REQUEST);
+                    text.push_str(&request);
+                }
                 let mut note = Message::new(Role::User, vec![Block::Text { text }]);
                 note.content.extend(images);
                 if let Some(session) = &self.session {
@@ -271,6 +276,46 @@ impl Agent {
         }
     }
 }
+/// The note after an automatic compaction, and what introduces the request in it.
+const COMPACTED: &str = "[harn] compacted context at the model window limit";
+const REQUEST: &str = ". The user's current request, word for word:\n";
+
+impl Agent {
+    /// The last prompt of the user with the lines typed since, for a compaction in the
+    /// middle of the work: a summary could change the request or lose it.
+    pub(super) fn current_request(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        for message in self.messages.iter().rev().filter(|m| m.role == Role::User) {
+            let mut found = Vec::new();
+            for block in &message.content {
+                let Block::Text { text } = block else {
+                    continue;
+                };
+                if text.starts_with(STEERED) {
+                    lines.push(text.clone());
+                } else if let Some((_, request)) = text
+                    .split_once(REQUEST)
+                    .filter(|(note, _)| *note == COMPACTED)
+                {
+                    found.push(request);
+                } else if block.note().is_none() {
+                    found.push(text);
+                }
+            }
+            if !found.is_empty() {
+                lines.push(found.join("\n"));
+                break;
+            }
+        }
+        lines.reverse();
+        let mut request = lines.join("\n");
+        // A request that fills the window would only overflow it again.
+        let window = self.meter.prices.window(&self.model).unwrap_or(u64::MAX);
+        compaction::keep_ends(&mut request, (window / 8).min(8_000) as usize);
+        (!request.is_empty()).then_some(request)
+    }
+}
+
 /// The images attached since the last answer, which a summary cannot replace.
 /// Those already carried over once are left out: they may be what does not fit.
 fn unseen_images(messages: &[Message]) -> Vec<Block> {
@@ -309,16 +354,22 @@ pub(super) fn tokens(value: &(impl Serialize + ?Sized)) -> u64 {
     serde_json::to_vec(value).unwrap().len().div_ceil(4) as u64
 }
 
-/// Serialized size of the history, counting each image as a fixed token cost.
-pub(super) fn history_tokens(messages: &[Message]) -> u64 {
+/// Size of what `model` receives of the history: not harn's own records, nor the
+/// thinking of another model. Each image has a fixed token cost.
+pub(super) fn history_tokens(messages: &[Message], model: &ModelRef) -> u64 {
     let mut images = 0;
     let mut bytes = 0;
-    for block in messages.iter().flat_map(|m| &m.content) {
-        if let Block::Image { data, .. } = block {
-            images += 1;
-            bytes += data.len() as u64;
+    for message in messages {
+        let foreign = message.model.as_ref().is_some_and(|m| m != model);
+        // The role and the punctuation around it.
+        bytes += 16;
+        for block in &message.content {
+            match block {
+                Block::Thinking { .. } if foreign => {}
+                Block::Image { .. } => images += 1,
+                block => bytes += serde_json::to_vec(block).unwrap().len() as u64,
+            }
         }
     }
-    let total = serde_json::to_vec(messages).unwrap().len() as u64;
-    (total - bytes).div_ceil(4) + images * crate::message::IMAGE_TOKENS
+    bytes.div_ceil(4) + images * crate::message::IMAGE_TOKENS
 }

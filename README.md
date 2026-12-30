@@ -157,7 +157,7 @@ Under the prompt, dim status lines show the model, reasoning, mode, directory an
 
 While a turn runs, type a line and press Enter to steer it: the last row shows what you type, also while the answer streams, and the model reads the line, marked `[user, while you work]`, before its next request. Esc cancels the turn, a skill, a custom command or `/compact`. With a `UserPromptSubmit` hook, or on the `claude-code` route, nothing is injected mid-turn: lines the model did not read come back at the next prompt, so hooks still screen every submission.
 
-Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. The default **clear** display keeps the scrollback to prompts and answers: tool calls run behind a spinner that names the current action, a failed call prints one red line, and a dim `· 3 commands · 42s · 2 files +14 −3` closes the turn, with the changed files and lines in a Git repository. The status lines replace the per-turn meter. `/verbose`, or `harn config set display verbose`, shows one line and a preview per tool call and the meters instead. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments.
+Text streams to stdout. Tool descriptions and usage meters go to stderr. When stdout and stderr are both terminals, harn renders Markdown line by line and wraps it to the terminal width: headings, bold, italics, strikethrough, inline code, links, code blocks with a gutter and their language, bullet, numbered and task lists with hanging indents, quotes and aligned tables. The default **clear** display keeps the scrollback to prompts and answers: tool calls run behind a spinner that names the current action, a failed call prints one red line, and a dim `· 3 commands · 42s · 2 files +14 −3` closes the turn, with the changed files and lines in a Git repository. The status lines replace the per-turn meter. `/verbose`, or `harn config set display verbose`, shows one line and a preview per tool call and the meters instead. Piped, `--json` and `-q` output stay plain. `-q` (`--quiet`) prints only the final assistant text. `--json` takes precedence over quiet mode. Piped stdin is combined with prompt arguments: harn reads it to the end first. When a caller leaves stdin open on a socket and sends nothing for three seconds, harn goes on without it. A silent pipe is waited for, with a note on stderr; add `</dev/null` when there is no input. `-q` and the JSON `result` leave out what a model labels as progress before its answer.
 
 `harn doctor` checks the writable home directory, default model, API key presence (not values), saved keys included, ChatGPT sign-in status, Claude CLI version, loaded Ollama context sizes, native sandbox availability, configured providers and bash. It does not make model calls, refresh credentials or validate remote API keys. Exit code 0 means at least one route appears usable; 1 means none does.
 
@@ -506,7 +506,7 @@ harn discovers `~/.claude/skills/*/SKILL.md`, `~/.agents/skills/*/SKILL.md`, Cod
 Claude Code and Codex can hand a task to harn through their shell tool, for example to run it on another model or plan:
 
 ```sh
-harn -q --no-session -m chatgpt/gpt-6.2-sol "Fix the failing parser test and run cargo test"
+harn -q --no-session -m chatgpt/gpt-6.2-sol "Fix the failing parser test and run cargo test" </dev/null
 ```
 
 Install the bundled skill so they know when and how to call harn:
@@ -516,7 +516,7 @@ npx skills add maxgfr/harn -g -a claude-code codex   # every project; drop -g fo
 npx skills update harn -g                            # later: pull the latest version
 ```
 
-In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). A sandboxed Codex run needs network access for remote models.
+In headless Claude Code, allow the command with `claude -p "…" --allowedTools "Bash(harn:*)"` (the prompt goes before `--allowedTools`). In its `workspace-write` sandbox, Codex blocks the network and writes to `~/.harn`, which harn both needs. Approve the command when Codex asks, open the sandbox with `codex -c sandbox_workspace_write.network_access=true --add-dir ~/.harn`, or use the MCP tool below.
 
 ### As an MCP tool
 
@@ -647,7 +647,7 @@ Weighting each cache read at one tenth of an uncached token, freehand used 27% l
 - No full-screen TUI. The interface is an inline, line-based prompt with styled output.
 - harn is an MCP server (`harn mcp`), not an MCP client: it does not call the tools of other servers. Run a separate MCP CLI through Bash for that.
 - `!command` works at the editor only. A piped prompt, or one typed with `--json`, stays an ordinary prompt even when it starts with `!`.
-- Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow.
+- Tools mode compacts only on `/compact`. Freehand also attempts one summary when the next request would exceed the model window or the provider reports overflow. It repeats your current request word for word after that summary, up to 16 KB.
 - `/undo` and `/diff` need a Git repository and cover only the last turn. `/undo` compares snapshots taken before and after the turn, restores the files the turn changed and removes the files it created. Ignored files, commits, the index and effects outside the repository are not reverted. Files that were ignored before the turn stay, even when the turn changed `.gitignore`. So does harn's own folder (`~/.harn` or `HARN_HOME`), which holds the running conversation, when it is inside the repository. A file you also edited after the turn returns to its state before the turn. A path whose folder was moved or replaced since the turn is left alone.
 - Images attach from `@path` in a prompt (png, jpeg, gif or webp, up to 3.75 MiB) on native routes. With `claude-code/...`, Claude Code reads the path itself.
 - No Copilot or Gemini subscription support. We do not implement unofficial OAuth integrations: users have reported [Copilot suspensions](https://github.com/orgs/community/discussions/183809) and [Gemini access restrictions](https://github.com/google-gemini/gemini-cli/issues/20813) in connection with third-party tools. Use supported API access instead.

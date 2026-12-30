@@ -153,6 +153,9 @@ fn storage_error(e: std::io::Error) -> ProviderError {
     ProviderError::new(format!("could not persist session: {e}"))
 }
 
+/// Marks the lines typed during a turn.
+const STEERED: &str = "[user, while you work] ";
+
 fn append_user(
     messages: &mut Vec<Message>,
     session: &Option<Session>,
@@ -419,7 +422,7 @@ impl Agent {
         }
         let lines = std::mem::take(&mut *self.steer.lock().unwrap_or_else(|e| e.into_inner()));
         for line in lines {
-            self.append_user(format!("[user, while you work] {line}"))?;
+            self.append_user(format!("{STEERED}{line}"))?;
         }
         Ok(())
     }

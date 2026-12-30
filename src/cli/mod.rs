@@ -636,6 +636,28 @@ impl App {
     }
 }
 
+/// Read standard input to its end. Next to a prompt it is optional, and some callers
+/// leave it open without ever writing to it.
+fn read_piped(prompted: bool) -> Result<String> {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    let mut stdin = io::stdin();
+    if prompted && !editor::ready(&stdin, 3_000) {
+        let file = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
+        // Agents and editors start commands on a socket. A shell pipe has a program at
+        // the other end, which can take its time.
+        if file.metadata()?.file_type().is_socket() {
+            output::status(
+                "[harn] standard input is open but empty; going on without it (add </dev/null to skip this wait)",
+            )?;
+            return Ok(String::new());
+        }
+        output::status("[harn] waiting for piped input (add </dev/null when there is none)")?;
+    }
+    let mut piped = String::new();
+    stdin.read_to_string(&mut piped)?;
+    Ok(piped)
+}
+
 fn hook_status(event: AgentEvent) {
     if let AgentEvent::HookMessage(line) = event {
         let _ = output::status(&line);
@@ -894,8 +916,7 @@ pub fn run() -> Result<ExitCode> {
         .map(str::to_owned);
     let mut has_piped = false;
     if !repl && !io::stdin().is_terminal() {
-        let mut piped = String::new();
-        io::stdin().read_to_string(&mut piped)?;
+        let piped = read_piped(!text.trim().is_empty())?;
         if !piped.trim().is_empty() {
             has_piped = true;
             if !text.is_empty() {

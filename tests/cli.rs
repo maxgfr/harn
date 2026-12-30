@@ -651,3 +651,49 @@ fn saved_keys_count_as_usable_routes() {
     assert!(run(&["key", "set", "anthropic"], "secret").0);
     default("anthropic/claude-");
 }
+
+#[test]
+fn an_open_socket_without_input_does_not_block_a_prompt() {
+    use std::{
+        io::Write,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::Stdio,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let run = |stdin: Stdio| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_harn"))
+            .args(["-q", "--no-session", "hello"])
+            .env("HARN_HOME", home.path())
+            .env("HOME", home.path())
+            .env("HARN_MODEL", "ollama/none")
+            .env("OLLAMA_HOST", "http://127.0.0.1:9")
+            .env("HARN_OFFLINE", "1")
+            .current_dir(home.path())
+            .stdin(stdin)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // The way agents start commands: the other end stays open and silent.
+    let (_open, socket) = UnixStream::pair().unwrap();
+    let out = run(OwnedFd::from(socket).into())
+        .wait_with_output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("going on without it"), "{err}");
+    // A socket that does send something is read, without a word.
+    let (mut open, socket) = UnixStream::pair().unwrap();
+    let child = run(OwnedFd::from(socket).into());
+    open.write_all(b"more").unwrap();
+    drop(open);
+    let err = child.wait_with_output().unwrap().stderr;
+    assert!(!String::from_utf8_lossy(&err).contains("standard input"));
+    // A pipe is waited for: its program can be slow.
+    let mut child = run(Stdio::piped());
+    std::thread::sleep(std::time::Duration::from_millis(3_500));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take());
+    let err = child.wait_with_output().unwrap().stderr;
+    assert!(String::from_utf8_lossy(&err).contains("waiting for piped input"));
+}

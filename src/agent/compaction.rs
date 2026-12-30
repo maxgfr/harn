@@ -27,9 +27,15 @@ impl Agent {
         } else {
             focus.into()
         };
-        let instruction = format!(
+        let mut instruction = format!(
             "Summarize the earlier conversation into a concise handoff note. Include goals, decisions, progress, files, and remaining work. Do not perform tasks or use tools. Focus: {focus}"
         );
+        // The shortened conversation can miss the request in progress.
+        if fallback && let Some(request) = self.current_request() {
+            instruction.push_str(&format!(
+                "\n\nThe user's current request, not finished yet:\n{request}"
+            ));
+        }
         // Render history as data, not protocol tool calls (which some providers
         // reject when the request intentionally has no tool definitions).
         let mut history = self.messages.clone();
@@ -95,8 +101,11 @@ impl Agent {
                 if message.stop_reason == Some(StopReason::Aborted) && message.usage.is_none() {
                     // Like a cancelled turn: an estimate, or the session cost is lost.
                     message.usage = Some(Usage {
-                        input: freehand::history_tokens(&request.messages),
-                        output: freehand::history_tokens(std::slice::from_ref(&message)),
+                        input: freehand::history_tokens(&request.messages, &self.model),
+                        output: freehand::history_tokens(
+                            std::slice::from_ref(&message),
+                            &self.model,
+                        ),
                         ..Default::default()
                     });
                 }
@@ -189,7 +198,7 @@ impl Agent {
 
 /// Keep the first and last `half` bytes. Bytes follow tokens more closely than
 /// characters do: a Chinese character takes three bytes and about one token.
-fn keep_ends(text: &mut String, half: usize) {
+pub(super) fn keep_ends(text: &mut String, half: usize) {
     if text.len() <= half.saturating_mul(2) {
         return;
     }

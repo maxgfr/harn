@@ -64,7 +64,7 @@ fn restore_on_sigterm() {
     let _ = unsafe { sigaction(Signal::SIGTERM, &action) };
 }
 
-fn ready(fd: &impl AsFd, millis: u16) -> bool {
+pub(in crate::cli) fn ready(fd: &impl AsFd, millis: u16) -> bool {
     let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
     matches!(poll(&mut fds, millis), Ok(n) if n > 0)
 }

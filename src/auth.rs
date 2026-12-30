@@ -28,8 +28,12 @@ type Result<T> = std::result::Result<T, ProviderError>;
 fn error(msg: impl Into<String>) -> ProviderError {
     ProviderError::new(msg)
 }
-fn disk(_: io::Error) -> ProviderError {
-    error("could not access harn credential storage")
+fn disk(e: io::Error) -> ProviderError {
+    // The kind says why, and never quotes the file.
+    error(format!(
+        "could not access harn credential storage: {}",
+        e.kind()
+    ))
 }
 fn need_login() -> ProviderError {
     error("ChatGPT sign-in required; run harn login chatgpt")

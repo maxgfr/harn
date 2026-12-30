@@ -231,7 +231,7 @@ impl Agent {
     /// cancelled one, or the session cost would be unknown from then on.
     pub(super) fn interrupted_usage(&self, req: &Request, answer: &Message) -> Usage {
         let prefix = req.system.len().div_ceil(4) as u64 + freehand::tokens(&req.tools);
-        let input = prefix + freehand::history_tokens(&self.messages);
+        let input = prefix + freehand::history_tokens(&self.messages, &self.model);
         let last = self.meter.turns.last();
         let cached = last
             .filter(|t| t.model == self.model)
@@ -241,7 +241,7 @@ impl Agent {
         Usage {
             input: input - cached,
             cache_read: cached,
-            output: freehand::history_tokens(std::slice::from_ref(answer)),
+            output: freehand::history_tokens(std::slice::from_ref(answer), &self.model),
             ..Default::default()
         }
     }

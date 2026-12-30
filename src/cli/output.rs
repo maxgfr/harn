@@ -181,8 +181,14 @@ impl TurnOutput {
                 if !self.continuation {
                     self.done_text.clear();
                 }
-                for block in &message.content {
-                    if let Block::Text { text } = block {
+                // Some models label the text before a tool call or an answer. When
+                // there is an answer, the rest is not part of it.
+                let phases = message.replay.as_ref().map(|r| &r.phases);
+                let phases = phases.filter(|p| p.values().any(|p| p == "final_answer"));
+                for (index, block) in message.content.iter().enumerate() {
+                    if let Block::Text { text } = block
+                        && phases.is_none_or(|p| p.get(&index).is_none_or(|p| p == "final_answer"))
+                    {
                         self.done_text.push_str(text);
                     }
                 }
@@ -385,5 +391,34 @@ impl TurnOutput {
             out.flush()?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harn::message::{Message, Replay};
+
+    #[test]
+    fn the_final_text_leaves_out_what_was_said_on_the_way() {
+        let mut message = Message::assistant(&"test/model".parse().unwrap());
+        message.content = ["Looking at the tests.", "Fixed."]
+            .map(|text| Block::Text { text: text.into() })
+            .into();
+        let run = |phases: &[(usize, &str)]| {
+            let mut message = message.clone();
+            message.replay = Some(Replay {
+                phases: phases.iter().map(|(i, p)| (*i, p.to_string())).collect(),
+                ..Default::default()
+            });
+            let mut output = TurnOutput::new(false, true, Default::default());
+            output.event(AgentEvent::Provider(Event::Done(message)));
+            output.done_text
+        };
+        assert_eq!(run(&[(0, "commentary"), (1, "final_answer")]), "Fixed.");
+        // Without an answer, or without labels, everything counts.
+        let all = "Looking at the tests.Fixed.";
+        assert_eq!(run(&[(0, "commentary"), (1, "commentary")]), all);
+        assert_eq!(run(&[]), all);
     }
 }

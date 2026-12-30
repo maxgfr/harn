@@ -267,6 +267,42 @@ fn compacts_once_above_catalog_window_or_on_provider_overflow() {
 }
 
 #[test]
+fn automatic_compaction_keeps_the_request_word_for_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let seen = sent.clone();
+    let mut a = agent(dir.path(), move |req| {
+        let mut sent = seen.borrow_mut();
+        sent.push(history(req));
+        // The second and third prompts do not fit, whatever came before.
+        let turns = sent.iter().filter(|h| !h.contains("handoff")).count();
+        match req.tools.is_empty() || !matches!(turns, 2 | 4) {
+            true => Ok(done()),
+            false => Err(error("context_length_exceeded")),
+        }
+    });
+    a.set_freehand(true).unwrap();
+    a.prompt("sample ".repeat(20_000), &mut |_| {}).unwrap();
+    let request = "Rename only foo, and leave bar alone.";
+    a.prompt(request, &mut |_| {}).unwrap();
+    let last = "Now rename bar too.";
+    a.prompt(last, &mut |_| {}).unwrap();
+    let sent = sent.borrow();
+    for (at, request) in [(2, request), (5, last)] {
+        assert!(
+            sent[at].contains(&format!("not finished yet:\\n{request}")),
+            "{}",
+            sent[at]
+        );
+        let compacted = format!(
+            "compacted context at the model window limit. The user's current request, word for word:\\n{request}"
+        );
+        assert!(sent[at + 1].contains(&compacted), "{}", sent[at + 1]);
+        assert_eq!(sent[at + 1].matches(request).count(), 1);
+    }
+}
+
+#[test]
 fn wire_prefix_and_default_mode_roundtrip() {
     let tool = |id| {
         vec![
